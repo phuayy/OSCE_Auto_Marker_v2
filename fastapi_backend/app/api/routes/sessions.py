@@ -41,10 +41,11 @@ async def rename_session(
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     try:
-        session = await container.sessions.rename_session(session_id, payload.name)
-        return {"session": container.sessions.public_session(session)}
-    except FileExistsError as error:
-        raise HTTPException(status_code=409, detail=str(error)) from error
+        session, result = await container.sessions.rename_session_detailed(session_id, payload.name)
+        return {
+            "session": container.sessions.public_session(session),
+            "renamedChildren": [{"id": child_id, "name": new} for child_id, _old, new in result.renamed_children],
+        }
     except Exception as error:
         raise http_error(error, fallback_message="Failed to rename session.", not_found_message="Session not found.") from error
 

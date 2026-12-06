@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, SessionNameConflictError
 from app.core.locks import KeyedLocks
 from app.core.logging_utils import log_context
 from app.domain.actors import PROVENANCE_KEY, Actor, provenance_of
@@ -1376,15 +1376,42 @@ class ClipService:
         current_clip = find_clip(session, clip_id)
         next_label = self.media.sanitize_clip_label(label, str(current_clip.get("label") or "Student"))
 
+        changed_from: list[str] = []
+
         def rename(current: dict[str, Any]) -> Any:
+            changed_from.clear()
             clip = find_clip(current, clip_id)
             if clip.get("label") == next_label:
                 return False
+            changed_from.append(str(clip.get("label") or ""))
             clip["label"] = next_label
             return None
 
         await self._commit(session, rename)
+        if changed_from:
+            await self._follow_label_in_child_names(session_id, clip_id, changed_from[0], next_label)
         return {"session": self.sessions.public_session(session), "clip": self._public_clip(find_clip(session, clip_id))}
+
+    async def _follow_label_in_child_names(self, session_id: str, clip_id: str, old: str, new: str) -> None:
+        """Carry a clip-label change into the clip's auto-named child sessions.
+
+        Deliberately separate from the label commit: the label is the user's
+        primary intent, so if a child's new name collides with another
+        session the label change stands, the child names are left as they
+        were (the repository rolls the cascade back as one) and a warning is
+        logged. A store without the cascade (a test double) is skipped.
+        """
+        cascade = getattr(getattr(self.sessions, "repository", None), "rename_clip_children", None)
+        if not callable(cascade):
+            return
+        try:
+            await cascade(session_id, str(clip_id), old, new)
+        except SessionNameConflictError as error:
+            logger.warning(
+                "Clip %s relabelled but its child session keeps its old name: %s",
+                clip_id, error.message,
+                extra=log_context(session_id, "clip_rename_child_conflict", clip_id=clip_id),
+            )
 
     async def clip_summaries(self, parent_id: str) -> dict[str, Any]:
         try:

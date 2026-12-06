@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,16 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import SessionWriteContractError, StaleSessionError
+from app.core.exceptions import (
+    SessionNameConflictError,
+    SessionNotFoundError,
+    SessionWriteContractError,
+    StaleSessionError,
+)
 from app.core.json_utils import read_json_file
 from app.core.utils import parse_iso
-from app.domain.session_names import session_name_key
-from app.database.models import SessionRecord, utc_now
+from app.domain.session_names import normalize_session_name, session_name_key
+from app.database.models import AssessmentSessionRecord, SessionRecord, StudentRecord, utc_now
 from app.database.orm import OrmDatabase
 from app.domain.actors import PROVENANCE_KEY, provenance_of, provenance_user_id
 from app.domain.sessions import SESSION_PAYLOAD_SCHEMA_VERSION, SessionStatus, validate_session_payload
@@ -35,6 +41,16 @@ LOADED_VERSION_KEY = "_loadedUpdatedAt"
 # Keys that map to dedicated columns (or are transient) and therefore must not
 # be duplicated into the flexible ``payload`` JSON column.
 _NON_PAYLOAD_KEYS = ("id", "name", "status", "parentSessionId", "clipSource", "createdAt", LOADED_VERSION_KEY)
+
+
+@dataclass
+class RenameResult:
+    """What one rename changed: the session and every clip child that followed it."""
+
+    session_id: str
+    old_name: str | None
+    new_name: str
+    renamed_children: list[tuple[str, str, str]] = field(default_factory=list)  # (id, old, new)
 
 
 @dataclass
@@ -158,7 +174,7 @@ class SessionRepository:
             except IntegrityError as error:
                 if "name_key" not in str(error.orig):
                     raise
-                raise FileExistsError("Session name must be unique.") from error
+                raise SessionNameConflictError(str(session.get("name") or "")) from error
             return
         known: set[str] = set()
         for _attempt in range(_ALLOCATION_ATTEMPTS):
@@ -171,7 +187,7 @@ class SessionRepository:
                 # Another writer took the name between our check and insert;
                 # remember it so the next allocation moves past it.
                 known.add(session_name_key(session.get("name")))
-        raise FileExistsError("Session name must be unique.")
+        raise SessionNameConflictError(str(session.get("name") or ""))
 
     async def _write_once(
         self,
@@ -289,20 +305,109 @@ class SessionRepository:
             if taken is None or taken == str(session["id"]):
                 return name
             used.add(key)
-        raise FileExistsError("Session name must be unique.")
+        raise SessionNameConflictError(str(session.get("name") or ""))
 
-    async def rename(self, session_id: str, name: str) -> None:
-        try:
-            async with self.database.transaction() as db_session:
-                result = await db_session.execute(
-                    update(SessionRecord)
-                    .where(SessionRecord.id == session_id)
-                    .values(name=name, name_key=session_name_key(name) or None, updated_at=utc_now())
+    async def rename(self, session_id: str, name: str) -> RenameResult:
+        """Rename a session and every live copy of its name, atomically.
+
+        One unit of work: the row, the auto-named clip children (those whose
+        name is still ``"<old name> - ..."``; a hand-renamed child is left
+        alone), the ``assessment_sessions`` snapshots and the derived
+        ``students.display_name``. Any collision rolls all of it back and
+        raises :class:`SessionNameConflictError` naming the colliding name.
+        """
+        async with self.database.unit_of_work() as db:
+            old_name = await db.scalar(select(SessionRecord.name).where(SessionRecord.id == session_id))
+            exists = old_name is not None or await db.scalar(
+                select(SessionRecord.id).where(SessionRecord.id == session_id)
+            ) is not None
+            if not exists:
+                raise SessionNotFoundError(session_id)
+            result = RenameResult(session_id=session_id, old_name=old_name, new_name=name)
+            if old_name == name:
+                return result
+            await self._apply_name_change(db, session_id, old_name, name)
+            if old_name:
+                prefix = f"{old_name} - "
+                children = await db.execute(
+                    select(SessionRecord.id, SessionRecord.name).where(SessionRecord.parent_session_id == session_id)
                 )
-                if result.rowcount != 1:
-                    raise FileNotFoundError("Session not found.")
+                for child_id, child_name in children.all():
+                    if not child_name or not child_name.startswith(prefix):
+                        continue
+                    new_child = normalize_session_name(name + child_name[len(old_name):])
+                    if new_child == child_name:
+                        continue
+                    await self._apply_name_change(db, child_id, child_name, new_child)
+                    result.renamed_children.append((child_id, child_name, new_child))
+            return result
+
+    async def rename_clip_children(
+        self, parent_session_id: str, clip_id: str, old_label: str, new_label: str,
+    ) -> list[tuple[str, str, str]]:
+        """Follow a clip-label change in the clip's auto-named child sessions.
+
+        A child named ``"<parent> - <old label>"`` (optionally with the
+        collision suffix `` 2``, `` 3`` ...) becomes ``"<parent> - <new label>"``
+        with the same suffix; a child renamed by hand is untouched. Same
+        atomic cascade as :meth:`rename`; a collision raises
+        :class:`SessionNameConflictError` and changes nothing.
+        """
+        renamed: list[tuple[str, str, str]] = []
+        async with self.database.unit_of_work() as db:
+            parent_name = await db.scalar(select(SessionRecord.name).where(SessionRecord.id == parent_session_id))
+            if not parent_name:
+                return renamed
+            pattern = re.compile(rf"^{re.escape(f'{parent_name} - {old_label}')}( \d+)?$")
+            rows = await db.execute(
+                select(SessionRecord.id, SessionRecord.name).where(
+                    SessionRecord.parent_session_id == parent_session_id,
+                    SessionRecord.clip_source["clipId"].as_string() == str(clip_id),
+                )
+            )
+            for child_id, child_name in rows.all():
+                match = pattern.match(child_name or "")
+                if match is None:
+                    continue
+                new_child = normalize_session_name(f"{parent_name} - {new_label}{match.group(1) or ''}")
+                if new_child == child_name:
+                    continue
+                await self._apply_name_change(db, child_id, child_name, new_child)
+                renamed.append((child_id, child_name, new_child))
+        return renamed
+
+    @staticmethod
+    async def _apply_name_change(db: AsyncSession, session_id: str, old: str | None, new: str) -> None:
+        """Every copy of one session's name, inside the caller's transaction.
+
+        The row (name, key, ``updated_at`` so a stale whole-document writer
+        retries), its assessment snapshot, and the student whose display name
+        was derived from the old name (an explicit ``studentName`` differs
+        from it and is never overwritten).
+        """
+        now = utc_now()
+        try:
+            await db.execute(
+                update(SessionRecord)
+                .where(SessionRecord.id == session_id)
+                .values(name=new, name_key=session_name_key(new) or None, updated_at=now)
+            )
+            await db.flush()
         except IntegrityError as error:
-            raise FileExistsError("Session name must be unique.") from error
+            if "name_key" not in str(error.orig):
+                raise
+            raise SessionNameConflictError(new) from error
+        await db.execute(
+            update(AssessmentSessionRecord)
+            .where(AssessmentSessionRecord.id == session_id)
+            .values(session_name=new, updated_at=now)
+        )
+        if old:
+            await db.execute(
+                update(StudentRecord)
+                .where(StudentRecord.external_id == session_id, StudentRecord.display_name == old)
+                .values(display_name=new, updated_at=now)
+            )
 
     async def read_name_entries(self) -> list[SessionEntry]:
         async with self.database.session() as db_session:

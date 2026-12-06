@@ -5,13 +5,15 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+
+from app.core.exceptions import SessionNameConflictError, SessionNotFoundError
 from alembic import command
 from sqlalchemy import create_engine, event, inspect, text
 
 from app.database.change_tracking import verify_change_tracking
 from app.database.migration_runner import _build_config, to_sync_url
 from app.database.orm import OrmDatabase
-from app.repositories.session_repository import SessionRepository
+from app.repositories.session_repository import RenameResult, SessionRepository
 
 
 def _sync_url(path) -> str:
@@ -95,14 +97,14 @@ def test_rename_to_taken_key_is_refused_and_row_unchanged(tmp_path) -> None:
         try:
             await repo.write({"id": "a", "name": "Run 1"})
             await repo.write({"id": "b", "name": "Other"})
-            with pytest.raises(FileExistsError):
+            with pytest.raises(SessionNameConflictError):
                 await repo.rename("b", "  RUN   1 ")
             assert (await repo.read("b"))["name"] == "Other"
             assert await repo.update_name("b", "Other", "run 1") is False
             assert (await repo.read("b"))["name"] == "Other"
             await repo.rename("b", "Fresh")
             assert await repo.update_name("b", "Fresh", "Fresher") is True
-            with pytest.raises(FileNotFoundError):
+            with pytest.raises(SessionNotFoundError):
                 await repo.rename("missing", "Whatever")
         finally:
             await db.engine.dispose()
@@ -121,8 +123,8 @@ def test_concurrent_renames_to_one_key_exactly_one_wins(tmp_path) -> None:
             results = await asyncio.gather(
                 repo_a.rename("a", "Target"), repo_b.rename("b", "TARGET"), return_exceptions=True,
             )
-            assert sum(r is None for r in results) == 1
-            assert sum(isinstance(r, FileExistsError) for r in results) == 1
+            assert sum(isinstance(r, RenameResult) for r in results) == 1
+            assert sum(isinstance(r, SessionNameConflictError) for r in results) == 1
         finally:
             await db_a.engine.dispose()
             await db_b.engine.dispose()

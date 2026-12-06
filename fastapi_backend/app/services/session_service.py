@@ -10,13 +10,13 @@ from app.core.artifacts import read_artifact_payload
 from app.core.config import Settings
 from app.core.exceptions import AppError, StaleSessionError
 from app.core.utils import parse_iso
-from app.domain.session_names import normalize_session_name, session_name_key
+from app.domain.session_names import normalize_session_name, session_name_key, validate_session_name
 from app.core.versioned_cache import VersionedCache
 from app.core.session_cursor import decode_cursor, encode_cursor
 from app.domain.actors import PROVENANCE_KEY, provenance_of
 from app.domain.constants import SESSION_NAME_ADJECTIVES, SESSION_NAME_NOUNS
 from app.domain.sessions import validate_session_payload
-from app.repositories.session_repository import SessionEntry, SessionRepository
+from app.repositories.session_repository import RenameResult, SessionEntry, SessionRepository
 from app.services.change_feed_service import ChangeFeedService
 
 logger = logging.getLogger(__name__)
@@ -234,11 +234,19 @@ class SessionService:
         return False
 
     async def rename_session(self, session_id: str, next_name: str) -> dict[str, Any]:
-        next_name_raw = normalize_session_name(next_name)[: self.settings.session_name_max_length]
-        if not next_name_raw:
-            raise ValueError("Session name is required.")
-        await self.repository.rename(str(session_id), next_name_raw)
-        return await self.read(session_id)
+        session, _result = await self.rename_session_detailed(session_id, next_name)
+        return session
+
+    async def rename_session_detailed(self, session_id: str, next_name: str) -> tuple[dict[str, Any], RenameResult]:
+        """Validate, rename atomically (children and snapshots included), read once.
+
+        ``ValueError`` (422) for a blank or control-character name;
+        ``SessionNameConflictError`` (409) and ``SessionNotFoundError`` (404)
+        come from the repository.
+        """
+        name = validate_session_name(next_name)
+        result = await self.repository.rename(str(session_id), name)
+        return await self.read(session_id), result
 
     def reserve_unique_session_name(self, used_keys: set[str], preferred_name: str = "") -> str:
         base_preferred = normalize_session_name(preferred_name)[: self.settings.session_name_max_length]
