@@ -54,7 +54,6 @@ async def rename_session(
 async def get_session(session_id: str, container: AppContainer = Depends(get_container)) -> dict[str, object]:
     try:
         session = await container.sessions.read(session_id)
-        session = await container.sessions.ensure_session_name(session_id, session)
         # Generate the browser subtitle track (VTT file + in-memory metadata) for
         # the response, but do NOT persist from this read path: the worker may be
         # mid-processing and a write from a stale read here would clobber its

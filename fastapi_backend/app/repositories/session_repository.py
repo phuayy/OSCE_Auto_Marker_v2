@@ -21,7 +21,7 @@ from app.core.exceptions import (
 )
 from app.core.json_utils import read_json_file
 from app.core.utils import parse_iso
-from app.domain.session_names import normalize_session_name, session_name_key
+from app.domain.session_names import fallback_session_name, normalize_session_name, session_name_key
 from app.database.models import AssessmentSessionRecord, SessionRecord, StudentRecord, utc_now
 from app.database.orm import OrmDatabase
 from app.domain.actors import PROVENANCE_KEY, provenance_of, provenance_user_id
@@ -479,6 +479,7 @@ class SessionRepository:
             SessionRecord.parent_session_id,
             SessionRecord.clip_source,
             SessionRecord.created_at,
+            payload["files", "video", "originalName"].as_string().label("video_name"),
             payload["workflow"].as_string().label("workflow"),
             payload["segmentation"].as_string().label("segmentation"),
             payload["pipeline", "currentStep"].as_string().label("current_step"),
@@ -516,7 +517,12 @@ class SessionRepository:
             projections.append(
                 {
                     "id": row.id,
-                    "name": row.name or None,
+                    # A legacy unnamed row is shown under a derived name, never
+                    # written back: startup backfill is the only writer.
+                    "name": row.name or fallback_session_name({
+                        "createdAt": created_at.isoformat() if created_at else None,
+                        "files": {"video": {"originalName": row.video_name}},
+                    }) or None,
                     "createdAt": created_at.isoformat().replace("+00:00", "Z") if created_at else None,
                     "status": row.status or None,
                     "workflow": row.workflow or None,

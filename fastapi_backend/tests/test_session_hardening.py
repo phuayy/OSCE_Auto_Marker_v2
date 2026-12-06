@@ -55,6 +55,7 @@ def test_name_backfill_and_rename_preserve_outputs_without_full_scan(tmp_path):
         try:
             output = {"scores": {"payload": {"large": "x" * 100_000}}}
             await service.write({"id": "s1", "outputs": output, "files": {"video": {"originalName": "Station.mp4"}}})
+            await service.backfill_missing_names()
             index = await service.list_sessions()
             assert index[0]["name"] == "Station"
             stale = await service.read("s1")

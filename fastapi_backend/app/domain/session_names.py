@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from pathlib import Path
+from typing import Any
+
+from app.core.utils import parse_iso
 
 SESSION_NAME_MAX_LENGTH = 80
 
@@ -38,3 +42,15 @@ def validate_session_name(raw: object) -> str:
         if char not in _ALLOWED_CONTROLS and unicodedata.category(char) in {"Cc", "Cf"}:
             raise ValueError("Session name cannot contain control characters.")
     return name
+
+
+def fallback_session_name(session: dict[str, Any]) -> str:
+    """Deterministic display name for a session that has none, computed at read
+    time and never stored: the uploaded video's file name without its extension,
+    else the creation date."""
+    video = (session.get("files") or {}).get("video") or {}
+    stem = Path(str(video.get("originalName") or "")).stem.strip()
+    if stem:
+        return stem
+    created = parse_iso(session.get("createdAt"))
+    return f"Session {created.strftime('%Y-%m-%d %H:%M')}" if created else ""

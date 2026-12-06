@@ -191,7 +191,7 @@ def test_reserve_unique_session_name_handles_conflicts(tmp_path) -> None:
     assert "case 2" in used
 
 
-def test_ensure_names_keeps_historical_name_and_suffixes_newer_duplicate(tmp_path) -> None:
+def test_backfill_keeps_historical_name_and_suffixes_newer_duplicate(tmp_path) -> None:
     """On a name collision the historical session keeps its name; the newer
     duplicate gets a numeric suffix — never a random rename."""
     service = _make_service(tmp_path)
@@ -207,21 +207,16 @@ def test_ensure_names_keeps_historical_name_and_suffixes_newer_duplicate(tmp_pat
         # legacy row that predates the key (name set, key null).
         async with service.repository.database.transaction() as db:
             await db.execute(text("UPDATE sessions SET name = 'Case', name_key = NULL WHERE id = 'new'"))
-        entries, _used = await service.ensure_names_for_index(await service.read_all_entries())
-        order = [str(entry.session["id"]) for entry in entries]
-        names = {str(entry.session["id"]): entry.session["name"] for entry in entries}
+        changed = await service.backfill_missing_names()
         persisted = {sid: (await service.read(sid))["name"] for sid in ("old", "new")}
-        return order, names, persisted
+        return changed, persisted
 
-    order, names, persisted = asyncio.run(scenario())
-    assert names["old"] == "Case"
-    assert names["new"] == "Case 2"
+    changed, persisted = asyncio.run(scenario())
+    assert changed == 1
     assert persisted == {"old": "Case", "new": "Case 2"}
-    # Callers (list projection) still receive newest-first ordering.
-    assert order == ["new", "old"]
 
 
-def test_ensure_names_derives_meaningful_fallback_for_unnamed_sessions(tmp_path) -> None:
+def test_backfill_derives_meaningful_fallback_for_unnamed_sessions(tmp_path) -> None:
     """Unnamed (historical) sessions are named after their uploaded video file,
     falling back to the creation date — not a random adjective-noun pair."""
     service = _make_service(tmp_path)
@@ -240,8 +235,8 @@ def test_ensure_names_derives_meaningful_fallback_for_unnamed_sessions(tmp_path)
         await service.write(
             {"id": "s-bare", "name": None, "createdAt": "2026-03-02T08:15:00Z", "status": "uploaded", "outputs": {}}
         )
-        entries, _used = await service.ensure_names_for_index(await service.read_all_entries())
-        return {str(entry.session["id"]): entry.session["name"] for entry in entries}
+        await service.backfill_missing_names()
+        return {sid: (await service.read(sid))["name"] for sid in ("s-video", "s-bare")}
 
     names = asyncio.run(scenario())
     assert names["s-video"] == "OSCE Station 3"

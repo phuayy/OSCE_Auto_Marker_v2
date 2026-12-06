@@ -253,7 +253,7 @@ def test_analytics_rows_name_the_recording_they_belong_to(tmp_path) -> None:
 
         assert rows["standard-1"]["rootSessionId"] == "standard-1"
         assert rows["standard-1"]["rootSessionName"] == "Asthma run 3 (renamed)"
-        assert rows["standard-1"]["sessionName"] == "Asthma run 3"
+        assert rows["standard-1"]["sessionName"] == "Asthma run 3 (renamed)"
 
         assert rows["orphan-1"]["rootSessionId"] == "recording-gone"
         assert rows["orphan-1"]["rootSessionName"] is None
