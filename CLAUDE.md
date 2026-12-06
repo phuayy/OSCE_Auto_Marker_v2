@@ -2085,6 +2085,8 @@ usage errors, which the job queue does not retry.
 
 Content scorer has checkpoint/repair: saves after each LLM call, up to 2 repair passes on bad JSON output, resumes from checkpoint on crash.
 
+**An answer names the criterion it scores; its position does not.** Both prompts hand each criterion an `id` (content: its 1-based rubric position, added at prompt time, so the cached rubric is unchanged; communication: the rubric's own id), and each answer echoes it. `match_criteria_answers` in [core/scorer_utils.py](fastapi_backend/app/core/scorer_utils.py) is the one place either scorer pairs an answer with a criterion. It matches by `id`, and the answer's `label` must agree with that criterion (case and whitespace folded). An answer with no id is matched by an exact label, which is how a sheet written before `content-marking-v3` still re-validates. Position is never used. An answer that names no criterion, contradicts its own label, or repeats a criterion is a validation issue, so the repair loop runs. A criterion still unmatched after the repairs is written as "No" / "None" with the issue in `warnings`. The validator used to pair the i-th answer with the i-th criterion and overwrite its label, so a reordered reply moved a critical "No" onto another criterion and the student passed with no issue raised. The adjudicator's resolutions were always keyed by index; a disputed index answered twice is now an issue too, not "the last one wins".
+
 **The rubric is extracted from the case-study PDF once, not once per marker.**
 Pulling the clinical context, the rubric section and the criteria out of a PDF
 is a pure function of that file's bytes, so `scripts/case_study_rubric.py`

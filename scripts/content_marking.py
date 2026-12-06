@@ -18,12 +18,17 @@ import re
 from pathlib import Path
 from typing import Any
 
-from llm_bootstrap import normalize_timestamp, read_generic_text, read_json_transcript_text
+from llm_bootstrap import (
+    match_criteria_answers,
+    normalize_timestamp,
+    read_generic_text,
+    read_json_transcript_text,
+)
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 
 # Bump on any change to build_system_prompt / build_user_prompt wording.
-PROMPT_VERSION = "content-marking-v2"
+PROMPT_VERSION = "content-marking-v3"
 # Bump on any change to the adjudication or feedback-merge wording. Recorded on
 # a panel's adjudication record, separately from the markers' prompt version.
 ADJUDICATION_PROMPT_VERSION = "content-adjudication-v2"
@@ -242,11 +247,22 @@ LENIENCY_POLICY = """Leniency policy (very important — markers are generally l
   counts as "Yes"."""
 
 
+def criteria_for_prompt(rubric_criteria: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rubric as the model sees it: each criterion numbered by its 1-based
+    position, the id every answer must echo so it is scored against the
+    criterion it names rather than the slot it landed in."""
+    return [
+        {"id": index, "label": item.get("label"), "is_critical": bool(item.get("is_critical"))}
+        for index, item in enumerate(rubric_criteria, start=1)
+    ]
+
+
 def build_system_prompt(rubric_criteria: list[dict[str, Any]]) -> str:
-    rubric_criteria_text = json.dumps(rubric_criteria, ensure_ascii=False, indent=2)
+    rubric_criteria_text = json.dumps(criteria_for_prompt(rubric_criteria), ensure_ascii=False, indent=2)
 
     rubric_requirement = (
-        "Use exactly the rubric criteria list below, preserve order, preserve critical flags, and output exactly one item per criterion."
+        "Use exactly the rubric criteria list below, preserve order, preserve critical flags, and output exactly one item per criterion, "
+        "copying that criterion's id and label exactly."
         if rubric_criteria
         else "Infer criteria and critical criteria from the rubric section at the end of the CASE STUDY content only."
     )
@@ -291,7 +307,8 @@ Required JSON shape:
     "rubric_file": "embedded_in_case_study_pdf",
   "criteria": [
     {{
-      "label": "full criterion label",
+      "id": 1,
+      "label": "full criterion label, exactly as listed",
             "is_critical": true,
       "value": "Yes",
             "timestamp": "HH:MM:SS",
@@ -327,7 +344,7 @@ def build_user_prompt(
     rubric_section_text: str,
 ) -> str:
     rubric_criteria_block = (
-        json.dumps(rubric_criteria, ensure_ascii=False, indent=2)
+        json.dumps(criteria_for_prompt(rubric_criteria), ensure_ascii=False, indent=2)
         if rubric_criteria
         else "[No structured extraction available: infer from rubric section only.]"
     )
@@ -346,6 +363,7 @@ Scoring source of truth:
 - Do not use any external rubric file.
 - Include only criteria that are marked Yes/No in that rubric section.
 - Preserve the parsed criteria list order and critical flags exactly when provided.
+- Give every criterion item the "id" and "label" of the parsed criterion it answers, exactly as listed.
 - Provide a "timestamp" for every criterion using the transcript timestamps (format HH:MM:SS).
 
 Parsed rubric criteria (if available):
@@ -459,12 +477,28 @@ def validate_output(
                 f"Expected {expected_count}, got {len(criteria)}."
             )
 
-        for index, expected_item in enumerate(rubric_criteria, start=1):
-            source_item = criteria[index - 1] if index - 1 < len(criteria) else {}
+        expected = [
+            (index, str(item.get("label", f"Criterion {index}")).strip() or f"Criterion {index}")
+            for index, item in enumerate(rubric_criteria, start=1)
+        ]
+        matched, match_issues = match_criteria_answers(criteria, expected)
+        issues.extend(match_issues)
 
-            if not isinstance(source_item, dict):
-                issues.append(f"criteria[{index}] must be an object.")
-                source_item = {}
+        for (index, label), expected_item, source_item in zip(expected, rubric_criteria, matched, strict=True):
+            if source_item is None:
+                # Unanswered or ambiguous: the issue above already says so and
+                # drives the repair; the placeholder credits nothing.
+                normalized_criteria.append(
+                    {
+                        "id": index,
+                        "label": label,
+                        "is_critical": bool(expected_item.get("is_critical")),
+                        "value": "No",
+                        "timestamp": "00:00:00",
+                        "reason": "No explicit evidence provided.",
+                    }
+                )
+                continue
 
             normalized_value = normalize_yes_no(source_item.get("value"))
             if normalized_value is None:
@@ -484,7 +518,8 @@ def validate_output(
 
             normalized_criteria.append(
                 {
-                    "label": str(expected_item.get("label", f"Criterion {index}")).strip() or f"Criterion {index}",
+                    "id": index,
+                    "label": label,
                     "is_critical": bool(expected_item.get("is_critical")),
                     "value": normalized_value,
                     "timestamp": normalized_timestamp,
@@ -727,6 +762,7 @@ def validate_adjudication_output(
         return {}, ["Field 'resolutions' must be a non-empty array."]
 
     resolutions: dict[int, dict[str, Any]] = {}
+    answered_twice: set[int] = set()
     for item in raw:
         if not isinstance(item, dict):
             issues.append("Every resolution must be an object.")
@@ -738,6 +774,12 @@ def validate_adjudication_output(
             continue
         if index not in expected:
             issues.append(f"Resolution index {index} was not a disputed criterion.")
+            continue
+        if index in resolutions or index in answered_twice:
+            if index not in answered_twice:
+                issues.append(f"Disputed criterion {index} was resolved more than once; resolve it exactly once.")
+            answered_twice.add(index)
+            resolutions.pop(index, None)
             continue
         value = normalize_yes_no(item.get("value"))
         if value is None:
