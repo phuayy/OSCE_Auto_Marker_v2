@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import SessionWriteContractError, StaleSessionError
 from app.core.json_utils import read_json_file
-from app.core.utils import parse_iso, session_name_key
+from app.core.utils import parse_iso
+from app.domain.session_names import session_name_key
 from app.database.models import SessionRecord, utc_now
 from app.database.orm import OrmDatabase
 from app.domain.actors import PROVENANCE_KEY, provenance_of, provenance_user_id

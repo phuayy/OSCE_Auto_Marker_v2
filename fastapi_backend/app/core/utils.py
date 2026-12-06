@@ -86,14 +86,6 @@ def sanitize_file_name(original_name: str | None) -> str:
     return f"{base or 'file'}{extension}"
 
 
-def normalize_session_name(raw_name: str | None) -> str:
-    return str(raw_name or "").strip()
-
-
-def session_name_key(name: str | None) -> str:
-    return normalize_session_name(name).lower()
-
-
 def clamp_number(value: float | int | str | None, minimum: float, maximum: float) -> float:
     try:
         numeric = float(value if value is not None else minimum)

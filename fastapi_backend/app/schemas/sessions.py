@@ -5,18 +5,16 @@ from typing import Annotated, Any
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.domain.enums import ClipKind
+from app.domain.session_names import SESSION_NAME_MAX_LENGTH, validate_session_name
 
 
 class RenameSessionRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=80)
+    name: str = Field(min_length=1, max_length=SESSION_NAME_MAX_LENGTH)
 
     @field_validator("name", mode="before")
     @classmethod
     def trim_non_empty_name(cls, value: str) -> str:
-        cleaned = str(value or "").strip()
-        if not cleaned:
-            raise ValueError("Session name is required.")
-        return cleaned[:80]
+        return validate_session_name(value)
 
 
 class ManualClipsRequest(BaseModel):

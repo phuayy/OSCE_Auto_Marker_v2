@@ -9,7 +9,8 @@ from typing import Any, Callable
 from app.core.artifacts import read_artifact_payload
 from app.core.config import Settings
 from app.core.exceptions import AppError, StaleSessionError
-from app.core.utils import normalize_session_name, parse_iso, session_name_key
+from app.core.utils import parse_iso
+from app.domain.session_names import normalize_session_name, session_name_key
 from app.core.versioned_cache import VersionedCache
 from app.core.session_cursor import decode_cursor, encode_cursor
 from app.domain.actors import PROVENANCE_KEY, provenance_of
