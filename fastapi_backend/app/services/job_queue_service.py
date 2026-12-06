@@ -27,7 +27,14 @@ from app.domain.session_lifecycle import cancel_session, fail_session
 from app.domain.sessions import JOB_DRIVEN_STATUSES, SessionStatus
 from app.repositories.job_repository import DISPATCH_PAYLOAD_KEY, LEGACY_DISPATCH_RUN_ID_KEY, JobRepository
 from app.services.event_service import EventService
-from app.services.job_tasks import get_task_spec, queue_mirrors_session_job, queue_owns_session_status
+from app.services.job_tasks import (
+    OCCUPYING_TASK_TYPES,
+    get_task_spec,
+    occupies_session,
+    queue_mirrors_session_job,
+    queue_owns_session_status,
+    session_busy_message,
+)
 from app.services.session_service import SessionService
 from app.storage import ObjectStorage
 
@@ -229,6 +236,10 @@ class JobQueueService:
             existing = await self.repository.find_active(session_id, task_type)
             if existing and str(existing.get("status")) in IN_PROGRESS_JOB_STATUSES:
                 return existing
+            # The backstop under every admission check: whichever request loses
+            # a race to the same session is refused here, before its job exists.
+            if occupies_session(task_type):
+                await self.ensure_session_unoccupied(session_id)
 
             job = existing or {
                 "id": str(uuid4()),
@@ -266,11 +277,23 @@ class JobQueueService:
             await self._dispatch(job)
         return job
 
+    async def ensure_session_unoccupied(self, session_id: str) -> None:
+        """Refuse (409) while a job that occupies the session is queued or running.
+
+        The job rows are the authority, not ``session.status``: an
+        ``export_clips`` job never moves the status, and a Re-run admitted
+        under one used to wipe the export's record out from under it. See
+        ``app.services.job_tasks`` for which task types occupy a session.
+        """
+        blocking = await self.repository.find_in_progress(session_id, OCCUPYING_TASK_TYPES)
+        if blocking is not None:
+            raise AppError(session_busy_message(str(blocking.get("taskType"))), status_code=409)
+
     async def rerun(self, job_id: str) -> dict[str, Any]:
         # The repository strips the old dispatch metadata inside the same
         # transaction that requeues the row, so there is no second write here
         # for a concurrent claim to be undone by.
-        job = await self.repository.rerun(job_id)
+        job = await self.repository.rerun(job_id, occupying_task_types=OCCUPYING_TASK_TYPES)
         session_id = str(job.get("sessionId"))
         await self.repository.append_event(job_id, "rerun", "Job manually requeued.", {"sessionId": session_id})
         await self._sync_session_job(job)

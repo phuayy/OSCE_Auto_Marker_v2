@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,6 +19,7 @@ from app.database.models import JobAttemptRecord, JobEventRecord, JobRecord
 from app.database.orm import OrmDatabase
 from app.domain.jobs import (
     ACTIVE_JOB_STATUSES,
+    IN_PROGRESS_JOB_STATUSES,
     TERMINAL_JOB_STATUSES,
     JobStatus,
 )
@@ -212,6 +214,25 @@ class JobRepository:
                     JobRecord.session_id == session_id,
                     JobRecord.task_type == task_type,
                     JobRecord.status.in_(sorted(ACTIVE_JOB_STATUSES)),
+                )
+                .order_by(JobRecord.created_at.desc())
+                .limit(1)
+            )
+            return _to_job_dict(row) if row is not None else None
+
+    async def find_in_progress(self, session_id: str, task_types: Collection[str]) -> dict[str, Any] | None:
+        """The newest queued or running job of one of ``task_types`` for a session.
+
+        Queued or running only: a job still waiting for its upload is not
+        working on the session, and ``enqueue`` adopts it rather than refusing.
+        """
+        async with self.database.session() as db:
+            row = await db.scalar(
+                select(JobRecord)
+                .where(
+                    JobRecord.session_id == session_id,
+                    JobRecord.task_type.in_(sorted(task_types)),
+                    JobRecord.status.in_(sorted(IN_PROGRESS_JOB_STATUSES)),
                 )
                 .order_by(JobRecord.created_at.desc())
                 .limit(1)
@@ -587,7 +608,13 @@ class JobRepository:
                 return None
             return _to_job_dict(row)
 
-    async def rerun(self, job_id: str, *, reset_attempts: bool = True) -> dict[str, Any]:
+    async def rerun(
+        self,
+        job_id: str,
+        *,
+        reset_attempts: bool = True,
+        occupying_task_types: Collection[str] = (),
+    ) -> dict[str, Any]:
         """Return a finished job to ``queued`` for a fresh start.
 
         Only a terminal row may be rerun: requeueing a ``queued`` one is what
@@ -608,11 +635,16 @@ class JobRepository:
             row = await self._require(db, job_id)
             if row.status in ACTIVE_JOB_STATUSES:
                 raise AppError(f"Job is already {row.status}; only a finished job can be rerun.", status_code=409)
+            # A job that occupies its session is also refused while any other
+            # occupying job is queued or running for it (app.services.job_tasks).
+            blocking_types = {row.task_type}
+            if row.task_type in occupying_task_types:
+                blocking_types |= set(occupying_task_types)
             sibling = await db.scalar(
-                select(JobRecord.id)
+                select(JobRecord.task_type)
                 .where(
                     JobRecord.session_id == row.session_id,
-                    JobRecord.task_type == row.task_type,
+                    JobRecord.task_type.in_(sorted(blocking_types)),
                     JobRecord.id != job_id,
                     JobRecord.status.in_(sorted(ACTIVE_JOB_STATUSES)),
                 )
@@ -620,7 +652,7 @@ class JobRepository:
             )
             if sibling is not None:
                 raise AppError(
-                    f"Another {row.task_type} job for this session is already in progress.", status_code=409
+                    f"Another {sibling} job for this session is already in progress.", status_code=409
                 )
             payload = _load_json(str(row.payload_json or "{}"))
             if _strip_dispatch(payload):

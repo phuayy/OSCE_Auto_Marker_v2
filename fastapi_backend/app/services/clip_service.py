@@ -23,7 +23,6 @@ from app.domain.enums import (
     StepStatus,
     TaskType,
 )
-from app.domain.jobs import ACTIVE_JOB_STATUSES
 from app.domain.notifications import NotificationType
 from app.domain.session_lifecycle import fail_session, record_progress, sync_current_step
 from app.domain.sessions import (
@@ -62,7 +61,6 @@ EXPORT_QUEUED = ClipExportStatus.QUEUED
 EXPORT_RUNNING = ClipExportStatus.RUNNING
 EXPORT_COMPLETED = ClipExportStatus.COMPLETED
 EXPORT_FAILED = ClipExportStatus.FAILED
-LIVE_EXPORT_STATUSES = frozenset({EXPORT_QUEUED, EXPORT_RUNNING})
 
 # What one export job was asked to cut, recorded on ``session.clipExport``.
 # A recrop is an export of a single clip: same job, same progress record, same
@@ -482,15 +480,10 @@ class ClipService:
         while the MP4s are still being cut.
         """
         session = await self.sessions.read(session_id)
-        if session.get("status") == SessionStatus.PROCESSING:
-            raise AppError("This session is already being processed.", status_code=409)
+        _refuse_if_in_flight(session)
         if self.jobs is None:
             raise RuntimeError("Durable job queue is not configured for clip export.")
-        if await self._has_live_export(session):
-            raise AppError(
-                "A clip export is already running for this session. Wait for it to finish before re-splitting.",
-                status_code=409,
-            )
+        await self.jobs.ensure_session_unoccupied(session_id)
 
         video_path = session_video_path(session)
         video_duration = await self.media.get_video_duration_seconds(video_path)
@@ -535,6 +528,9 @@ class ClipService:
         requested_at = self.pipeline.now_iso()
 
         def plan(current: dict[str, Any]) -> Any:
+            # Re-checked in the write itself: a run admitted since the checks
+            # above owns the session now (see ``SessionMaintenanceService._admit``).
+            _refuse_if_in_flight(current)
             current.setdefault("outputs", {})["videoClips"] = clips
             current["clipExport"] = {
                 "planId": plan_id,
@@ -886,36 +882,6 @@ class ClipService:
                 extra=log_context(session_id, "clip_plan_prune"),
             )
 
-    @staticmethod
-    def _active_export(session: dict[str, Any]) -> dict[str, Any] | None:
-        """The clip export this session believes is in flight, if any."""
-        export = session.get("clipExport")
-        if isinstance(export, dict) and str(export.get("status")) in LIVE_EXPORT_STATUSES:
-            return export
-        return None
-
-    async def _has_live_export(self, session: dict[str, Any]) -> bool:
-        """Whether an export is genuinely still running for this session.
-
-        The session's own record is only a claim. A worker killed between
-        starting a clip and finishing one leaves ``clipExport`` reading
-        "running" forever, and trusting that alone would lock the user out of
-        re-exporting with a 409 they can never clear. The job row is the
-        authority: an export whose job has reached a terminal state (or vanished)
-        is stale, and a fresh request is allowed to replace it.
-        """
-        export = self._active_export(session)
-        if export is None:
-            return False
-        job_id = str(export.get("jobId") or "")
-        if not job_id:
-            return True
-        try:
-            job = await self.jobs.repository.read(job_id)
-        except Exception:
-            return False
-        return str(job.get("status") or "") in ACTIVE_JOB_STATUSES
-
     async def request_clip_recrop(self, session_id: str, clip_id: str, start: float, end: float) -> dict[str, Any]:
         """Move one clip's boundaries and queue the job that re-cuts its MP4.
 
@@ -944,13 +910,10 @@ class ClipService:
             )
         if end <= start:
             raise AppError("`end` must be greater than `start`.", status_code=400)
-        if session.get("status") == SessionStatus.PROCESSING:
-            raise AppError("This session is already being processed.", status_code=409)
-        if await self._has_live_export(session):
-            raise AppError(
-                "A clip export is already running for this session. Wait for it to finish before re-cutting.",
-                status_code=409,
-            )
+        _refuse_if_in_flight(session)
+        if self.jobs is None:
+            raise RuntimeError("Durable job queue is not configured for clip export.")
+        await self.jobs.ensure_session_unoccupied(session_id)
 
         video_path = session_video_path(session)
         video_duration = await self.media.get_video_duration_seconds(video_path)
@@ -967,6 +930,7 @@ class ClipService:
             # here resolved every such clip to the same file name (see
             # ``MediaPipeline.materialize_clip``) and one clip adopted another's.
             def move_draft(current: dict[str, Any]) -> Any:
+                _refuse_if_in_flight(current)
                 target = find_clip(current, clip_id)
                 target["start"] = start_seconds
                 target["end"] = end_seconds
@@ -990,9 +954,6 @@ class ClipService:
                 status_code=409,
             )
 
-        if self.jobs is None:
-            raise RuntimeError("Durable job queue is not configured for clip export.")
-
         # The recrop stays inside the clip's own plan directory, so the plan
         # remains the unit of ownership for pruning and for child sessions that
         # play a clip from it.
@@ -1000,6 +961,7 @@ class ClipService:
         requested_at = self.pipeline.now_iso()
 
         def replan(current: dict[str, Any]) -> Any:
+            _refuse_if_in_flight(current)
             target = find_clip(current, clip_id)
             target["start"] = start_seconds
             target["end"] = end_seconds
@@ -1457,3 +1419,10 @@ class ClipService:
                 extra=log_context("", "clip_summary_read", path=str(path)),
             )
             return None
+
+
+def _refuse_if_in_flight(session: dict[str, Any]) -> None:
+    """A session its own run has claimed (queued, processing) takes no export:
+    segmentation replaces the clip list the export would cut."""
+    if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES:
+        raise AppError("This session is already being processed.", status_code=409)

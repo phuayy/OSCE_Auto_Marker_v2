@@ -315,7 +315,7 @@ class SessionMaintenanceService:
         """
         session = await self._ready_to_start(session_id)
         return await self._queue_job(
-            session_id,
+            session,
             TaskType.PROCESS_SESSION,
             {
                 "parentSessionId": session.get("parentSessionId"),
@@ -328,7 +328,7 @@ class SessionMaintenanceService:
         """Queue segmentation (bells or person detection) for a long recording."""
         session = await self._ready_to_start(session_id)
         return await self._queue_job(
-            session_id,
+            session,
             TaskType.AUTO_CROP,
             {"workflow": session.get("workflow"), "segmentation": session.get("segmentation")},
             stage="session_auto_crop",
@@ -336,10 +336,13 @@ class SessionMaintenanceService:
 
     async def _ready_to_start(self, session_id: str) -> dict[str, Any]:
         """The session, once it is safe to queue work on it: not already in
-        flight, and with its source video where the job will look for it."""
+        flight, no other job occupying it (a clip export never moves
+        ``status``, so the job rows are asked), and with its source video
+        where the job will look for it."""
         session = await self.sessions.read(session_id)
         if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES:
             raise AppError("This session is already being processed.", status_code=409)
+        await self.jobs.ensure_session_unoccupied(session_id)
         session_video_path(session)
         return session
 
@@ -363,7 +366,12 @@ class SessionMaintenanceService:
             return TaskType.AUTO_CROP
         return TaskType.PROCESS_SESSION
 
-    async def _admit(self, session_id: str, *, reset: SessionMutator | None = None) -> dict[str, Any]:
+    async def _admit(
+        self,
+        session: dict[str, Any],
+        *,
+        reset: SessionMutator | None = None,
+    ) -> dict[str, Any]:
         """Atomically claim the session for a run: one ``sessions.update``
         mutator that refuses (409) a session already in flight and otherwise
         flips it to ``queued``, applying ``reset`` (a rerun's outputs/pipeline
@@ -380,11 +388,25 @@ class SessionMaintenanceService:
         ``rerun_session``, after this call) safe to run unconditionally once
         it returns: nothing can be running the session while it has no job,
         because this write is what makes the job possible.
+
+        ``session`` is the snapshot ``_ready_to_start`` judged. A clip export
+        does not move ``status``, so its claim is ``clipExport``: an export
+        request writes its plan there before it enqueues its job. If that
+        record is no longer the one judged, an export landed between the
+        check and this write, and the run is refused rather than reset on
+        top of it.
         """
+        session_id = str(session["id"])
+        judged_export = session.get("clipExport")
 
         def admit(current: dict[str, Any]) -> Any:
             if str(current.get("status") or "").lower() in IN_FLIGHT_STATUSES:
                 raise AppError("This session is already being processed.", status_code=409)
+            if current.get("clipExport") != judged_export:
+                raise AppError(
+                    "A clip export was started on this session. Wait for it to finish, then try again.",
+                    status_code=409,
+                )
             current["status"] = SessionStatus.QUEUED
             current["error"] = None
             if reset is not None:
@@ -426,6 +448,9 @@ class SessionMaintenanceService:
             )
 
             await self._release_admission(session_id, "Could not queue this session's job; try again.")
+            if isinstance(error, AppError) and error.status_code == 409:
+                # The queue refused it: another job occupies the session.
+                raise
             raise AppError(
                 "Could not queue this session's job; try again.", status_code=503, retryable=True,
             ) from error
@@ -477,7 +502,7 @@ class SessionMaintenanceService:
 
     async def _queue_job(
         self,
-        session_id: str,
+        session: dict[str, Any],
         task_type: str,
         payload: dict[str, Any],
         *,
@@ -488,8 +513,8 @@ class SessionMaintenanceService:
         have no reset to fold into the admission and no destructive cleanup to
         run in between — see :meth:`rerun_session` for the case that does.
         """
-        await self._admit(session_id)
-        return await self._enqueue_and_attach(session_id, task_type, payload, stage=stage)
+        await self._admit(session)
+        return await self._enqueue_and_attach(str(session["id"]), task_type, payload, stage=stage)
 
     async def rerun_session(self, session_id: str) -> dict[str, Any]:
         """Re-run a session's own run in place under the SAME id.
@@ -541,7 +566,7 @@ class SessionMaintenanceService:
             current["pipeline"] = dict(reset_pipeline)
             # status/error are set by ``_admit`` itself in the same write.
 
-        await self._admit(session_id, reset=reset)
+        await self._admit(session, reset=reset)
 
         # From here on this call has won the run: nothing else can be scoring
         # this session while it holds no job (``_admit`` is what makes a job

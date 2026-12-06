@@ -1049,6 +1049,24 @@ guarantees keep that true across restarts:
   (`_release_admission`: `queued` → `failed`, guarded on it still being
   `queued`), so the session is re-runnable at once instead of waiting for a
   restart's reconciliation.
+
+**A job that rewrites a session occupies it, whatever `status` says.**
+`process_session`, `auto_crop` and `export_clips` each rewrite the session
+(outputs, clip list, `clipExport`), and `export_clips` never moves
+`session.status`, so admission also asks the job rows:
+`JobQueueService.ensure_session_unoccupied` answers 409 while one of them is
+queued or running (`JobTaskSpec.occupies_session`). `prepare_media` occupies
+nothing and runs beside all three, and a Re-run keeps
+`output/playback/<id>/` with the source video it was made from. Every door
+asks: start, auto-crop, Re-run, Export clips, recrop, and
+`POST /api/jobs/{id}/rerun` (inside the repository's requeue transaction);
+`enqueue` asks again under its lock. The writes that start each kind re-check
+the other kind's claim, so a race admits one: `_admit` refuses when
+`clipExport` moved since the check (an export writes its plan before its job
+exists) and an export's plan write refuses an in-flight `status`. A Re-run
+used to be admitted under a running export; it reset `clipExport` to null
+and the export crashed on its next checkpoint.
+
 **The GPU is leased, the queue is not enough.** `JOB_WORKER_CONCURRENCY` bounds
 jobs, which are mostly network-bound and cheap to overlap. The one step that is
 not is the accelerator: transcription (any engine, fallback included) and
