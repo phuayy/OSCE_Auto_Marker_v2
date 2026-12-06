@@ -57,6 +57,20 @@ import { describeClipExportOutcome } from '@/lib/clipExportOutcome';
 import { MEDIA_POLL_INTERVAL_MS, describeVideoMedia, effectiveVideoDuration, mergeSessionFiles } from '@/lib/videoMedia';
 import { creatorName } from '@/lib/provenance';
 import { canMutateSession } from '@/lib/authz';
+import { SESSION_NAME_MAX_LENGTH } from '@/lib/sessionName';
+import {
+  beginEdit,
+  cancelEdit,
+  commitPlan,
+  createRenameState,
+  displayValue,
+  editDraft,
+  isSaving,
+  markSaving,
+  resolveFailed,
+  resolveSaved,
+  rowError,
+} from '@/lib/sessionRename';
 import { indexClipAssessments } from '@/lib/clipAssessments';
 import { describeRerunAction } from '@/lib/rerunAction';
 import { describeStartAction } from '@/lib/sessionStartAction';
@@ -206,8 +220,7 @@ export default function OSCEAiMarkerMockup({
   const [sessionIndexError, setSessionIndexError] = useState('');
   // Shared reachability state, fed by every API call and by the change stream.
   const connection = useConnectionStatus();
-  const [sessionNameDrafts, setSessionNameDrafts] = useState({});
-  const [renamingSessionId, setRenamingSessionId] = useState(null);
+  const [renameState, setRenameState] = useState(createRenameState);
   const [deletingSessionId, setDeletingSessionId] = useState(null);
   const [rerunningSessionId, setRerunningSessionId] = useState(null);
   const [startingSessionId, setStartingSessionId] = useState(null);
@@ -961,15 +974,6 @@ export default function OSCEAiMarkerMockup({
       setHasMoreSessions(body.hasMore);
       setSessionIndex(sessions);
       setHasLoadedSessionIndex(true);
-      setSessionNameDrafts((previous) => {
-        const next = { ...previous };
-        sessions.forEach((sessionEntry) => {
-          if (!next[sessionEntry.id]) {
-            next[sessionEntry.id] = sessionEntry.name || '';
-          }
-        });
-        return next;
-      });
       // Cleared on success rather than on entry: clearing up front made the
       // banner flicker on every background write, and left a real error
       // looking resolved for as long as the next request took.
@@ -1262,35 +1266,38 @@ export default function OSCEAiMarkerMockup({
   }
 
   async function renameSessionName(sessionId, nextName) {
-    const trimmed = String(nextName || '').trim();
-    if (!trimmed) {
-      return;
-    }
-
-    setRenamingSessionId(sessionId);
-    setSessionIndexError('');
+    setRenameState((previous) => markSaving(previous, sessionId));
     try {
       const body = await apiJson(`/api/sessions/${sessionId}/name`, {
         method: 'PATCH',
-        json: { name: trimmed },
+        json: { name: nextName },
         fallbackMessage: 'Failed to rename session.',
       });
-
-      if (body?.session?.name) {
+      const savedName = body?.session?.name;
+      if (savedName) {
         setSessionIndex((previous) =>
-          previous.map((entry) =>
-            entry.id === sessionId ? { ...entry, name: body.session.name } : entry
-          )
+          previous.map((entry) => (entry.id === sessionId ? { ...entry, name: savedName } : entry))
         );
-        setSessionNameDrafts((previous) => ({ ...previous, [sessionId]: body.session.name }));
-        if (session?.id === sessionId) {
-          setSession((previousSession) => ({ ...previousSession, name: body.session.name }));
-        }
+        setSession((previousSession) =>
+          previousSession?.id === sessionId ? { ...previousSession, name: savedName } : previousSession
+        );
       }
+      setRenameState((previous) => resolveSaved(previous, sessionId));
     } catch (error) {
-      setSessionIndexError(error.message || 'Failed to rename session.');
-    } finally {
-      setRenamingSessionId(null);
+      setRenameState((previous) =>
+        resolveFailed(previous, sessionId, error.message || 'Failed to rename session.')
+      );
+    }
+  }
+
+  function commitSessionRename(sessionEntry) {
+    const plan = commitPlan(renameState, sessionEntry.id, sessionEntry.name);
+    if (plan.action === 'save') {
+      renameSessionName(sessionEntry.id, plan.name);
+    } else if (plan.action === 'invalid') {
+      setRenameState((previous) => resolveFailed(previous, sessionEntry.id, plan.error, { keepDraft: true }));
+    } else {
+      setRenameState((previous) => cancelEdit(previous, sessionEntry.id));
     }
   }
 
@@ -2776,30 +2783,42 @@ export default function OSCEAiMarkerMockup({
                           <div className="min-w-0 flex-1">
                             <input
                               type="text"
-                              value={sessionNameDrafts[sessionEntry.id] ?? sessionEntry.name ?? ''}
-                              onChange={(event) =>
-                                setSessionNameDrafts((previous) => ({
-                                  ...previous,
-                                  [sessionEntry.id]: event.target.value,
-                                }))
+                              value={displayValue(renameState, sessionEntry.id, sessionEntry.name)}
+                              maxLength={SESSION_NAME_MAX_LENGTH}
+                              onFocus={() =>
+                                setRenameState((previous) => beginEdit(previous, sessionEntry.id, sessionEntry.name))
                               }
-                              onBlur={(event) => {
-                                const nextValue = event.target.value.trim();
-                                const currentValue = String(sessionEntry.name || '').trim();
-                                if (nextValue && nextValue !== currentValue) {
-                                  renameSessionName(sessionEntry.id, nextValue);
-                                }
-                              }}
+                              onChange={(event) =>
+                                setRenameState((previous) => editDraft(previous, sessionEntry.id, event.target.value))
+                              }
+                              onBlur={() => commitSessionRename(sessionEntry)}
                               onKeyDown={(event) => {
                                 if (event.key === 'Enter') {
                                   event.preventDefault();
                                   event.currentTarget.blur();
+                                } else if (event.key === 'Escape') {
+                                  event.preventDefault();
+                                  setRenameState((previous) => cancelEdit(previous, sessionEntry.id));
+                                  event.currentTarget.blur();
                                 }
                               }}
-                              disabled={renamingSessionId === sessionEntry.id}
+                              disabled={
+                                isSaving(renameState, sessionEntry.id) || !canMutateSession(authUser, sessionEntry)
+                              }
+                              title={
+                                canMutateSession(authUser, sessionEntry)
+                                  ? undefined
+                                  : 'Only the uploader or an administrator can rename this session.'
+                              }
                               aria-label="Session name"
-                              className="w-full rounded-lg border border-transparent bg-white px-2 py-1.5 text-sm font-semibold text-slate-800 shadow-sm focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/30"
+                              aria-invalid={rowError(renameState, sessionEntry.id) ? 'true' : undefined}
+                              className="w-full rounded-lg border border-transparent bg-white px-2 py-1.5 text-sm font-semibold text-slate-800 shadow-sm focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/30 disabled:cursor-not-allowed disabled:opacity-70"
                             />
+                            {rowError(renameState, sessionEntry.id) ? (
+                              <p role="alert" className="mt-1 text-[11px] text-rose-700">
+                                {rowError(renameState, sessionEntry.id)}
+                              </p>
+                            ) : null}
                             <div className="mt-1 truncate text-[11px] text-slate-500" title={sessionEntry.id}>
                               {sessionEntry.id}
                               {/* Who uploaded it (the list projection carries the
