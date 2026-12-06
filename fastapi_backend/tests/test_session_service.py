@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 
+from sqlalchemy import text
+
 from app.core.config import Settings
 from app.database.orm import OrmDatabase
 from app.repositories.session_repository import SessionRepository
@@ -199,8 +201,12 @@ def test_ensure_names_keeps_historical_name_and_suffixes_newer_duplicate(tmp_pat
             {"id": "old", "name": "Case", "createdAt": "2026-01-01T00:00:00Z", "status": "uploaded", "outputs": {}}
         )
         await service.write(
-            {"id": "new", "name": "Case", "createdAt": "2026-02-01T00:00:00Z", "status": "uploaded", "outputs": {}}
+            {"id": "new", "name": "Case tmp", "createdAt": "2026-02-01T00:00:00Z", "status": "uploaded", "outputs": {}}
         )
+        # The unique name_key forbids a duplicate through the API; imitate a
+        # legacy row that predates the key (name set, key null).
+        async with service.repository.database.transaction() as db:
+            await db.execute(text("UPDATE sessions SET name = 'Case', name_key = NULL WHERE id = 'new'"))
         entries, _used = await service.ensure_names_for_index(await service.read_all_entries())
         order = [str(entry.session["id"]) for entry in entries]
         names = {str(entry.session["id"]): entry.session["name"] for entry in entries}
