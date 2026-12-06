@@ -249,6 +249,7 @@ export default function OSCEAiMarkerMockup({
   // The confirm dialog hands focus to the name field; the field is what the
   // user came to fill in, and the dialog's Escape/Tab handling needs a ref.
   const sessionNameInputRef = useRef(null);
+  const cancelledRenameRef = useRef(null);
   // Session whose transfer this tab is currently driving, so the failure path
   // can mark the right track without threading the id through every throw.
   const activeUploadSessionIdRef = useRef(null);
@@ -1291,6 +1292,13 @@ export default function OSCEAiMarkerMockup({
   }
 
   function commitSessionRename(sessionEntry) {
+    // Escape marks the row before blurring, because the blur it triggers runs
+    // in this same render and still sees the draft in renameState.
+    if (cancelledRenameRef.current === sessionEntry.id) {
+      cancelledRenameRef.current = null;
+      setRenameState((previous) => cancelEdit(previous, sessionEntry.id));
+      return;
+    }
     const plan = commitPlan(renameState, sessionEntry.id, sessionEntry.name);
     if (plan.action === 'save') {
       renameSessionName(sessionEntry.id, plan.name);
@@ -2798,7 +2806,7 @@ export default function OSCEAiMarkerMockup({
                                   event.currentTarget.blur();
                                 } else if (event.key === 'Escape') {
                                   event.preventDefault();
-                                  setRenameState((previous) => cancelEdit(previous, sessionEntry.id));
+                                  cancelledRenameRef.current = sessionEntry.id;
                                   event.currentTarget.blur();
                                 }
                               }}

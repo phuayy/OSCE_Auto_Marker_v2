@@ -117,3 +117,18 @@ test('the dashboard input is gated by ownership and limited in length', () => {
   assert.match(src, /maxLength=\{SESSION_NAME_MAX_LENGTH\}/);
   assert.match(src, /!canMutateSession\(authUser, sessionEntry\)\s*\}\s*title=/);
 });
+
+test('Escape cancels without the blur it triggers saving the draft', () => {
+  // Found in a browser pass: Escape queued cancelEdit, then blur() ran
+  // synchronously with the render's stale renameState and saved the draft.
+  // The cancel has to be visible to that blur without waiting for a render.
+  const src = readFileSync(new URL('../src/OSCEAiMarkerMockup.jsx', import.meta.url), 'utf8');
+  const field = src.indexOf('onBlur={() => commitSessionRename(sessionEntry)}');
+  assert.ok(field > 0, 'the rename field commits on blur');
+  const at = src.indexOf("event.key === 'Escape'", field);
+  const escape = src.slice(at, at + 400);
+  assert.match(escape, /cancelledRenameRef\.current = sessionEntry\.id/);
+  assert.ok(escape.indexOf('cancelledRenameRef.current') < escape.indexOf('.blur()'), 'mark before blurring');
+  const commit = src.slice(src.indexOf('function commitSessionRename'), src.indexOf('function commitSessionRename') + 400);
+  assert.match(commit, /cancelledRenameRef\.current === sessionEntry\.id/);
+});
