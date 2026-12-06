@@ -14,7 +14,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.exceptions import AppError
-from app.domain.enums import OutputKey
+from app.domain.enums import ClipExportStatus, MediaPreparationStatus, OutputKey
 
 
 SESSION_PAYLOAD_SCHEMA_VERSION = 1
@@ -96,13 +96,77 @@ def empty_outputs() -> dict[str, Any]:
     return {key: None for key in OUTPUT_KEYS}
 
 
+# A clip export / a ``prepare_media`` job that is still expected to read the
+# source video (``session.clipExport.status`` / ``files.video.media.status``).
+LIVE_CLIP_EXPORT_STATUSES: frozenset[str] = frozenset({ClipExportStatus.QUEUED, ClipExportStatus.RUNNING})
+PENDING_MEDIA_STATUSES: frozenset[str] = frozenset(
+    {MediaPreparationStatus.QUEUED, MediaPreparationStatus.RUNNING}
+)
+
+
+def _video_record(session: dict[str, Any]) -> dict[str, Any] | None:
+    video = (session.get("files") or {}).get("video")
+    return video if isinstance(video, dict) else None
+
+
+def source_video(session: dict[str, Any]) -> dict[str, Any] | None:
+    """The session's source-video record while it still has one.
+
+    ``None`` when there is no stored video, and also once the retention sweep
+    has claimed it: ``purgedAt`` is written *before* the file is deleted, so a
+    record carrying it names a file that is going, whatever its path says.
+    """
+    video = _video_record(session)
+    if video is None or not video.get("absolutePath") or video.get("purgedAt"):
+        return None
+    return video
+
+
+def ensure_source_video_kept(session: dict[str, Any]) -> None:
+    """409 once the retention sweep has claimed this session's source video.
+
+    Called inside every admission write that queues work reading the source
+    (``SessionMaintenanceService._admit``, a clip export's plan, a recrop,
+    ``mark_media_queued``), so it is atomic with the sweep's own claim write:
+    whichever lands first wins, and the other sees it.
+    """
+    video = _video_record(session)
+    if video is not None and video.get("purgedAt"):
+        raise AppError(
+            "This session's video was deleted under the video-retention policy.",
+            status_code=409,
+            retryable=False,
+        )
+
+
+def source_video_in_use(session: dict[str, Any]) -> bool:
+    """Whether the session's own record says something may be reading its
+    source video: a run in flight, a clip export, or a playable copy being made.
+
+    The retention sweep claims a video only when this is false, in the same
+    write. Each of these states is written before its job is enqueued, so the
+    window between "admitted" and "job row exists" is covered here; the job
+    rows themselves are checked after the claim (see
+    ``SessionMaintenanceService.purge_expired_video``).
+    """
+    if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES:
+        return True
+    export = session.get("clipExport")
+    if isinstance(export, dict) and str(export.get("status")) in LIVE_CLIP_EXPORT_STATUSES:
+        return True
+    media = (_video_record(session) or {}).get("media")
+    return isinstance(media, dict) and str(media.get("status")) in PENDING_MEDIA_STATUSES
+
+
 def session_video_path(session: dict[str, Any]) -> Path:
-    """The session's source video on local disk, or a 400 when it is not there.
+    """The session's source video on local disk, or a 400 when it is not there
+    (a 409 once retention has claimed it).
 
     Every clip operation and the auto-crop job start with this lookup; the
     message names the problem the user can act on (re-upload) rather than the
     ffmpeg error a phantom path would produce later.
     """
+    ensure_source_video_kept(session)
     raw = ((session.get("files") or {}).get("video") or {}).get("absolutePath")
     path = Path(str(raw or ""))
     if not raw or not path.exists():
@@ -145,15 +209,20 @@ def find_clip(session: dict[str, Any], clip_id: str) -> dict[str, Any]:
 __all__ = [
     "IN_FLIGHT_STATUSES",
     "JOB_DRIVEN_STATUSES",
+    "LIVE_CLIP_EXPORT_STATUSES",
     "OUTPUT_KEYS",
+    "PENDING_MEDIA_STATUSES",
     "SESSION_PAYLOAD_SCHEMA_VERSION",
     "SessionPayload",
     "SessionStatus",
     "TERMINAL_STATUSES",
     "empty_outputs",
+    "ensure_source_video_kept",
     "existing_file",
     "find_clip",
     "session_clips",
     "session_video_path",
+    "source_video",
+    "source_video_in_use",
     "validate_session_payload",
 ]

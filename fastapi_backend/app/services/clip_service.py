@@ -29,6 +29,7 @@ from app.domain.sessions import (
     IN_FLIGHT_STATUSES,
     SessionStatus,
     empty_outputs,
+    ensure_source_video_kept,
     existing_file,
     find_clip,
     session_clips,
@@ -531,6 +532,7 @@ class ClipService:
             # Re-checked in the write itself: a run admitted since the checks
             # above owns the session now (see ``SessionMaintenanceService._admit``).
             _refuse_if_in_flight(current)
+            ensure_source_video_kept(current)
             current.setdefault("outputs", {})["videoClips"] = clips
             current["clipExport"] = {
                 "planId": plan_id,
@@ -962,6 +964,7 @@ class ClipService:
 
         def replan(current: dict[str, Any]) -> Any:
             _refuse_if_in_flight(current)
+            ensure_source_video_kept(current)
             target = find_clip(current, clip_id)
             target["start"] = start_seconds
             target["end"] = end_seconds

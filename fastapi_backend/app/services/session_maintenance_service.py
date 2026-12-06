@@ -12,7 +12,15 @@ from app.core.exceptions import AppError
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
 from app.domain.enums import TaskType, Workflow
-from app.domain.sessions import IN_FLIGHT_STATUSES, SessionStatus, session_clips, session_video_path
+from app.domain.sessions import (
+    IN_FLIGHT_STATUSES,
+    SessionStatus,
+    ensure_source_video_kept,
+    session_clips,
+    session_video_path,
+    source_video,
+    source_video_in_use,
+)
 from app.repositories.notification_repository import NotificationRepository
 from app.repositories.video_repository import VideoRepository
 from app.services.assessment_service import AssessmentService
@@ -224,38 +232,72 @@ class SessionMaintenanceService:
         """Delete one top-level session's stored video file, leaving its
         transcript, scores and every other artifact untouched.
 
+        Admitted the way a run is (``_admit``): one ``sessions.update``
+        mutator claims the video by writing ``purgedAt`` — only when
+        ``source_video_in_use`` is false, in the same write — before anything
+        is deleted. From that write on, every path that queues work on the
+        source refuses it (``ensure_source_video_kept``), so a run can never
+        be admitted between the decision and the delete. The job rows are
+        checked after the claim, because they are the authority on side tasks
+        the session record no longer shows (an export's retry waiting out its
+        backoff); a claim this call made and then cannot act on is released.
+
         Idempotent and safe to call speculatively: a session with no video on
-        disk, one already purged, or a clip-assessment child (whose
-        ``files.video`` is its parent's exported clip, not its own) is a
-        no-op that returns ``False``.
+        disk, one already purged, one in use, or a clip-assessment child
+        (whose ``files.video`` is its parent's exported clip, not its own) is
+        a no-op that returns ``False``. A claim left by an interrupted purge
+        (``purgedAt`` set, path still recorded) is finished, never undone.
         """
-        session = await self.sessions.read(session_id)
-        if session.get("parentSessionId"):
+        claimed_at = utc_now_iso()
+        claim: dict[str, Any] = {}
+
+        def claim_video(current: dict[str, Any]) -> Any:
+            claim.clear()
+            files = current.get("files")
+            video = files.get("video") if isinstance(files, dict) else None
+            if current.get("parentSessionId") or not isinstance(video, dict) or not video.get("absolutePath"):
+                return False
+            if source_video_in_use(current):
+                return False
+            claim["video"] = dict(video)
+            if video.get("purgedAt"):
+                claim["inherited"] = True
+                return False
+            video["purgedAt"] = claimed_at
+            return None
+
+        await self.sessions.update(session_id, claim_video)
+        video = claim.get("video")
+        if video is None:
             return False
-        video = (session.get("files") or {}).get("video")
-        absolute_path = video.get("absolutePath") if isinstance(video, dict) else None
-        if not absolute_path:
+        inherited = bool(claim.get("inherited"))
+
+        if await self.jobs.has_job_in_progress(session_id):
+            if not inherited:
+                await self._release_video_claim(session_id, claimed_at)
             return False
 
         # Same removal the delete/re-run paths already use for this same
         # field (`_delete_artifacts` below), plus the committed object in
         # object storage under STORAGE_BACKEND=gcs (or any other backend
         # ``ObjectStorage.delete_committed_object`` is wired for). That call
-        # is deliberately awaited BEFORE ``purgedAt`` is recorded, and its
-        # exception is left to propagate: a failure here must stop the
-        # purge, not report a video gone that the bucket still holds — the
-        # sweep already retries a failed candidate on its next run.
-        storage_ref = video.get("storageRef") if isinstance(video, dict) else None
+        # runs first and its exception propagates: a failure stops the
+        # purge before any local file goes, and the sweep retries on its next run.
+        storage_ref = video.get("storageRef")
         if self.storage is not None and isinstance(storage_ref, dict):
-            await self.storage.delete_committed_object(storage_ref)
-        self._unlink(absolute_path)
+            try:
+                await self.storage.delete_committed_object(storage_ref)
+            except Exception:
+                if not inherited:
+                    await self._release_video_claim(session_id, claimed_at)
+                raise
+        self._unlink(video.get("absolutePath"))
         # The browser playback copy and the poster frame are the same footage;
         # retention covers them.
         for derived_key in ("playback", "poster"):
-            derived = video.get(derived_key) if isinstance(video, dict) else None
+            derived = video.get(derived_key)
             if isinstance(derived, dict) and derived.get("absolutePath"):
                 self._unlink(derived["absolutePath"])
-        purged_at = utc_now_iso()
 
         def mark_purged(current: dict[str, Any]) -> Any:
             files = current.get("files")
@@ -266,7 +308,7 @@ class SessionMaintenanceService:
             current_video["url"] = None
             current_video["playback"] = None
             current_video["poster"] = None
-            current_video["purgedAt"] = purged_at
+            current_video["purgedAt"] = current_video.get("purgedAt") or claimed_at
             return None
 
         await self.sessions.update(session_id, mark_purged)
@@ -277,6 +319,25 @@ class SessionMaintenanceService:
             extra=log_context(session_id, "session_video_retention"),
         )
         return True
+
+    async def _release_video_claim(self, session_id: str, claimed_at: str) -> None:
+        """Undo a retention claim this call made and did not act on. Guarded on
+        the claim still being this call's own, so a finished purge is never
+        un-marked."""
+
+        def release(current: dict[str, Any]) -> Any:
+            files = current.get("files")
+            video = files.get("video") if isinstance(files, dict) else None
+            if (
+                not isinstance(video, dict)
+                or video.get("purgedAt") != claimed_at
+                or not video.get("absolutePath")
+            ):
+                return False
+            video.pop("purgedAt", None)
+            return None
+
+        await self.sessions.update(session_id, release)
 
     # ------------------------------------------------------------------
     # Starting work on an existing session
@@ -299,8 +360,7 @@ class SessionMaintenanceService:
         job runs beside whatever else the session is doing.
         """
         session = await self.sessions.read(session_id)
-        video = (session.get("files") or {}).get("video")
-        if not isinstance(video, dict) or not video.get("absolutePath") or video.get("purgedAt"):
+        if source_video(session) is None:
             raise AppError("This session has no stored video to prepare.", status_code=409, retryable=False)
         session = await self.sessions.update(session_id, mark_media_queued())
         job = await self.jobs.enqueue(session_id, TaskType.PREPARE_MEDIA, {"requestedAt": utc_now_iso()})
@@ -402,6 +462,7 @@ class SessionMaintenanceService:
         def admit(current: dict[str, Any]) -> Any:
             if str(current.get("status") or "").lower() in IN_FLIGHT_STATUSES:
                 raise AppError("This session is already being processed.", status_code=409)
+            ensure_source_video_kept(current)
             if current.get("clipExport") != judged_export:
                 raise AppError(
                     "A clip export was started on this session. Wait for it to finish, then try again.",

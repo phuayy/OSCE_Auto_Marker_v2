@@ -19,10 +19,12 @@ import hashlib
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from google.api_core.exceptions import NotFound
 
 from app.schemas.uploads import CompleteUploadRequest, InitiateUploadRequest
 from app.services.container import create_container
+from app.services.media_preparation import update_media
 from app.storage import GcsObjectStorageService
 from tests.test_session_maintenance import _init, _settings
 
@@ -143,6 +145,16 @@ async def _until_settled(container, session_id: str) -> dict:
     raise AssertionError(f"upload never settled: {session['status']}")
 
 
+async def _media_preparation_settled(container, session_id: str) -> None:
+    """Every upload queues ``prepare_media``, which reads the source video, and
+    retention rightly waits for it. Nothing runs that job here, so end it the
+    way a cancelled one ends before asking retention to purge."""
+    for job in await container.jobs.list_jobs(session_id):
+        if job["taskType"] == "prepare_media":
+            await container.jobs.cancel(job["id"], "Not run in this test.")
+    await container.sessions.update(session_id, update_media(status="failed", error="Not run in this test."))
+
+
 def test_a_direct_upload_completes_and_its_objects_survive_the_commit(tmp_path, monkeypatch) -> None:
     async def _run() -> None:
         container, bucket = _gcs_container(tmp_path, monkeypatch)
@@ -209,6 +221,7 @@ def test_retention_deletes_the_bucket_object_and_records_it_only_after(tmp_path,
         await container.async_uploads.complete(upload_id, CompleteUploadRequest())
         await _until_settled(container, session_id)
         generation = bucket.objects[keys["video"]].generation
+        await _media_preparation_settled(container, session_id)
 
         assert await container.session_maintenance.purge_expired_video(session_id) is True
         assert keys["video"] not in bucket.objects
@@ -230,15 +243,14 @@ def test_a_failed_bucket_delete_is_not_recorded_as_purged(tmp_path, monkeypatch)
         upload_id, session_id, keys = await _upload_directly(container, bucket)
         await container.async_uploads.complete(upload_id, CompleteUploadRequest())
         await _until_settled(container, session_id)
+        await _media_preparation_settled(container, session_id)
 
         def _refuse(name, if_generation_match=None, **_kwargs):
             raise RuntimeError("simulated bucket outage")
 
         bucket.delete_blob = _refuse
-        try:
+        with pytest.raises(RuntimeError, match="simulated bucket outage"):
             await container.session_maintenance.purge_expired_video(session_id)
-        except Exception:
-            pass
         session = await container.sessions.read(session_id)
         assert not session["files"]["video"].get("purgedAt")
         assert keys["video"] in bucket.objects

@@ -28,6 +28,7 @@ from app.domain.sessions import JOB_DRIVEN_STATUSES, SessionStatus
 from app.repositories.job_repository import DISPATCH_PAYLOAD_KEY, LEGACY_DISPATCH_RUN_ID_KEY, JobRepository
 from app.services.event_service import EventService
 from app.services.job_tasks import (
+    JOB_TASK_TYPES,
     OCCUPYING_TASK_TYPES,
     get_task_spec,
     occupies_session,
@@ -288,6 +289,12 @@ class JobQueueService:
         blocking = await self.repository.find_in_progress(session_id, OCCUPYING_TASK_TYPES)
         if blocking is not None:
             raise AppError(session_busy_message(str(blocking.get("taskType"))), status_code=409)
+
+    async def has_job_in_progress(self, session_id: str) -> bool:
+        """Whether a job of any task type, a side task included, is queued or
+        running for the session. Stricter than ``ensure_session_unoccupied``: a
+        ``prepare_media`` job occupies nothing but still reads the source video."""
+        return await self.repository.find_in_progress(session_id, JOB_TASK_TYPES) is not None
 
     async def rerun(self, job_id: str) -> dict[str, Any]:
         # The repository strips the old dispatch metadata inside the same

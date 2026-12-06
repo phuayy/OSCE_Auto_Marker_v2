@@ -187,7 +187,9 @@ that many days after the session was created, on a timer
 (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default every 6 hours; see
 `core/config.py`). It never touches the transcript, scores or feedback a run
 produced, so the assessment record a deployment needs to keep — the marks,
-not the recording — outlives the video indefinitely. It runs automatically;
+not the recording — outlives the video indefinitely. A session whose video is in use (a run, a
+clip export, a playable copy being made) is skipped and purged by a later
+sweep. It runs automatically;
 the only decision an operator makes is the window (or turning it off for a
 deployment with its own, longer-lived policy). A request to erase a session
 entirely — video, transcript, scores, everything — is `DELETE
