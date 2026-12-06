@@ -11,6 +11,7 @@ import {
   buildMarkingPayload,
   describePanel,
   effectiveMarkingDiffers,
+  markerKey,
   panelWarnings,
   resolvePanelState,
   validatePanel,
@@ -120,6 +121,38 @@ test('panel mode refuses too few, duplicate or model-less markers and a missing 
   assert.match(validatePanel({ ...good, markers: [good.markers[0], { providerId: 'ghost', model: 'x' }] }).marker1, /not available/);
   assert.match(validatePanel({ ...good, adjudicator: { providerId: '', model: '' } }).adjudicator, /Choose an adjudicator/);
   assert.match(validatePanel({ ...good, adjudicator: { providerId: 'deepseek', model: '' } }).adjudicator, /Choose a model/);
+});
+
+test('panel mode refuses two markers whose ids would write one sheet', () => {
+  // The server names each marker's sheet scores/panel/<id>/<markerKey>.json,
+  // a lowercase slug: these pairs differ as ids but share one file.
+  const base = {
+    description: DESCRIPTION,
+    mode: MarkingMode.PANEL,
+    adjudicator: { providerId: 'deepseek', model: 'c' },
+  };
+  for (const [first, second] of [
+    ['vendor/model.v2', 'vendor-model-v2'],
+    ['Llama-3.1-70B', 'llama-3.1-70b'],
+  ]) {
+    const errors = validatePanel({
+      ...base,
+      markers: [{ providerId: 'nvidia', model: first }, { providerId: 'nvidia', model: second }],
+    });
+    assert.match(errors.markers || '', /same sheet/, `${first} vs ${second}`);
+  }
+});
+
+test('markerKey spells the file name the server writes a marker sheet to', () => {
+  // Same golden values as test_panel_config.py's marker_key test: the browser
+  // copy of the slug must not drift from app/llm/panel.py.
+  assert.equal(markerKey({ providerId: 'gemini', model: 'gemini-2.5-pro' }), 'gemini__gemini-2-5-pro');
+  assert.equal(
+    markerKey({ providerId: 'nvidia', model: 'nvidia/nemotron-3-super-120b-a12b' }),
+    'nvidia__nvidia-nemotron-3-super-120b-a12b',
+  );
+  assert.equal(markerKey({ providerId: 'gemini', model: '' }), 'gemini__default');
+  assert.equal(markerKey({ providerId: 'Campus Gateway', model: 'GPT 4.1' }), 'campus-gateway__gpt-4-1');
 });
 
 test('warnings name keyless markers, shared vendors and a self-judging adjudicator', () => {

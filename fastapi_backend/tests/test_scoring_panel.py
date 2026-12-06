@@ -30,6 +30,7 @@ from app.pipeline.scoring import ScoringPipeline
 from app.services.pipeline_service import PipelineService
 from app.services.session_service import SessionService
 
+from tests.test_marking_plan import ALL_KEY_VARS, ONE_SHEET_PANEL, build_service
 from tests.test_pipeline_service import FakeEvents, FakeMedia, FakeSessions, build_settings
 
 RUBRIC = [("Introduces self", True), ("Asks about allergies", False), ("Explains the plan", False)]
@@ -462,6 +463,31 @@ def test_a_single_mode_plan_still_runs_one_marker_to_the_final_path(tmp_path: Pa
 
     assert [call["script"] for call in runner.calls] == ["nvidia_osce_assessor.py"]
     assert Path(result["absolutePath"]) == tmp_path / "storage" / "output" / "scores" / "s1.json"
+
+
+def test_a_stored_panel_whose_markers_would_write_one_sheet_never_runs_as_a_panel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``vendor/model.v2`` and ``vendor-model-v2`` share one marker key. Run as
+    a panel, both markers wrote ``scores/panel/s1/openrouter__vendor-model-v2.json``
+    and the adjudicator was handed that one file twice: a model agreeing with
+    itself, reported as 100% agreement."""
+    for name in ALL_KEY_VARS:
+        monkeypatch.delenv(name, raising=False)
+    service = build_service(tmp_path, openrouter="openrouter-key", deepseek="deepseek-key")
+    asyncio.run(service.preferences.app_settings.set_values({"llmMarkingMode": "panel", "llmPanel": ONE_SHEET_PANEL}))
+    plan = asyncio.run(service.marking_plan())
+    runner = FakeScorerRunner()
+    pipeline = build_pipeline(tmp_path, runner, plan)
+
+    asyncio.run(pipeline.run_content_marking(build_session(tmp_path), plan))
+
+    outputs = [runner._flag(call["args"], "--output") for call in runner.spawned("nvidia_osce_assessor.py")]
+    assert outputs, "no marker ran"
+    assert len(outputs) == len(set(outputs)), f"two markers wrote one sheet: {outputs}"
+    for adjudicator in runner.spawned("osce_panel_adjudicator.py"):
+        sheets = runner._flags(adjudicator["args"], "--marker")
+        assert len(sheets) == len(set(sheets)), f"the adjudicator was handed one sheet twice: {sheets}"
 
 
 # --- the cache predicate -------------------------------------------------------

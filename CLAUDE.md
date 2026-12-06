@@ -2279,6 +2279,18 @@ plan decides whether the sheet on disk still counts and what runs if it does
 not; a toggle flipped mid-run applies to the next run. `MarkingMode` and
 `TieBreak` are in the generated browser enums (`scripts/generate_enums.py`).
 
+**A marker's sheet is named by `marker_key`, which is readable, not
+injective.** `scores/panel/<id>/<markerKey>.json` lowercases provider and model
+and collapses punctuation (`vendor/model.v2` and `vendor-model-v2` are both
+`openrouter__vendor-model-v2`), and that spelling is the layout of every sheet
+already on disk, so it stays. Two markers sharing a key would share a file — one
+model reconciled against itself, reported as full agreement — so
+`PanelConfig.validate` compares markers by `marker_key`, not `target.key`: the
+settings route refuses such a panel (422), a row stored before the check runs
+single mode with the reason as a warning, and the settings form refuses it first
+(`markerKey` in `src/lib/llmProviders.js`). The same rule as the
+`OSCE_LLM_KEY_<ID>` collision in **Operator-defined providers**.
+
 **Every subprocess gets an environment that names only its own target and
 carries only its own key** — `subprocess_env_for(config, resolved)`, cut from
 the one `resolve()` snapshot. Markers have **no fallback chain**: a fallback
