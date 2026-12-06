@@ -23,7 +23,7 @@ from app.domain.jobs import (
     TERMINAL_JOB_STATUSES,
     JobStatus,
 )
-from app.domain.session_lifecycle import fail_session
+from app.domain.session_lifecycle import cancel_session, fail_session
 from app.domain.sessions import JOB_DRIVEN_STATUSES, SessionStatus
 from app.repositories.job_repository import DISPATCH_PAYLOAD_KEY, LEGACY_DISPATCH_RUN_ID_KEY, JobRepository
 from app.services.event_service import EventService
@@ -1107,7 +1107,14 @@ class JobQueueService:
 
     async def _sync_session_job(self, job: dict[str, Any]) -> None:
         """Mirror the job row onto its session — through ``update``, because the
-        pipeline in this or another process may be writing the same document."""
+        pipeline in this or another process may be writing the same document.
+
+        For a task that owns the session's status, ``running``, ``queued`` and
+        ``cancelled`` are decided by the queue alone and mirrored here.
+        ``succeeded`` is the handler's to write (it knows what the run
+        produced) and ``failed`` is ``_fail_session``'s (it knows whether a
+        retry is pending).
+        """
         task_type = str(job.get("taskType") or "")
         if not queue_mirrors_session_job(task_type):
             # A side task (see app.services.job_tasks) reports on its own record
@@ -1131,6 +1138,8 @@ class JobQueueService:
             elif job_status == JobStatus.QUEUED and session.get("status") != SessionStatus.COMPLETED:
                 session["status"] = SessionStatus.QUEUED
                 session["error"] = None
+            elif job_status == JobStatus.CANCELLED:
+                cancel_session(session, str(job.get("error") or "Job cancelled."))
             return None
 
         try:

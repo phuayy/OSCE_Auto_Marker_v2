@@ -3,19 +3,36 @@ from typing import Any
 
 from app.core.utils import runtime_seconds, utc_now_iso
 from app.domain.enums import PipelineStep, StepStatus
-from app.domain.sessions import SessionStatus
+from app.domain.sessions import JOB_DRIVEN_STATUSES, SessionStatus
 
 
 def fail_session(session: dict, message: str, *, expected_status: SessionStatus | None = None) -> bool | None:
     if expected_status is not None and session.get("status") != expected_status:
         return False
-    session["status"] = SessionStatus.FAILED
+    _end_run(session, SessionStatus.FAILED, message)
+    return None
+
+
+def cancel_session(session: dict, message: str) -> bool | None:
+    """End the run a cancelled job was driving.
+
+    Only a session still in a job-driven status moves: one another actor has
+    already settled (an aborted or expired upload, a run that finished before
+    the cancel landed) keeps its own outcome.
+    """
+    if session.get("status") not in JOB_DRIVEN_STATUSES:
+        return False
+    _end_run(session, SessionStatus.CANCELLED, message)
+    return None
+
+
+def _end_run(session: dict, status: SessionStatus, message: str) -> None:
+    session["status"] = status
     session["error"] = message
     pipeline = session.setdefault("pipeline", {})
     pipeline["endedAt"] = utc_now_iso()
     if pipeline.get("startedAt"):
         pipeline["runtimeSeconds"] = runtime_seconds(pipeline["startedAt"], pipeline["endedAt"])
-    return None
 
 
 # The standard pipeline's step order, used only to rank steps against one

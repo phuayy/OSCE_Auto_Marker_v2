@@ -1023,6 +1023,16 @@ guarantees keep that true across restarts:
   run elsewhere. The list projection carries `error` so the card shows the
   reason, and a failed session's card offers **Re-run**
   (`POST /sessions/{id}/rerun`) right there.
+* A cancel ends the run it cancels. `JobQueueService.cancel` marks the row
+  `cancelled`, and for a task that owns session status `_sync_session_job`
+  moves a session still `queued`/`processing` to `cancelled` with the cancel
+  reason as its `error` (`cancel_session` in
+  [domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py)).
+  A session another actor already settled — an aborted upload's `cancelled`,
+  an expired upload's `failed`, a run that completed first — keeps its
+  outcome. A cancel is not a failure: no `session.failed` notification, and
+  the session is re-runnable at once. It used to mirror only `running` and
+  `queued`, so a cancelled job left its session in flight until a restart.
 * Admission is one `SessionService.update` mutator (`SessionMaintenanceService
   ._admit`): it refuses with 409 if the *freshly read* status is in flight,
   else sets `queued` (plus a re-run's reset) in the same write, so two
