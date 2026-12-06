@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,7 +40,10 @@ LEGACY_DISPATCH_RUN_ID_KEY = "hatchetRunId"
 class JobClaim:
     """Outcome of trying to take a queued job for execution.
 
-    ``claimed``    — ``job`` is now ``running`` under this worker.
+    ``claimed``    — ``job`` is now ``running`` under ``lease``, minted for this
+                     one claim; every later owner write (heartbeat, finish,
+                     interruption requeue) presents it, so the row belongs to
+                     this run and not merely to this worker process.
     ``not_queued`` — the row is no longer queued (it was cancelled, or it
                      already finished); ``job`` is the current row.
     ``held``       — the row is ``running`` under another worker: a second
@@ -53,6 +57,7 @@ class JobClaim:
 
     outcome: str
     job: dict[str, Any]
+    lease: str | None = None
 
     @property
     def claimed(self) -> bool:
@@ -312,16 +317,27 @@ class JobRepository:
             )
             return [_to_job_dict(row) for row in await db.scalars(_queued_in_order())]
 
-    async def requeue_interrupted_job(self, job_id: str, reason: str) -> dict[str, Any]:
+    async def requeue_interrupted_job(self, job_id: str, reason: str, *, lease: str | None) -> dict[str, Any]:
+        """Return a ``running`` row to ``queued`` — only while ``lease`` still holds it.
+
+        The caller names the claim it is ending (``None`` for a row locked by
+        nobody). A row re-claimed since — by another process, or by another run
+        in this one — holds a different lease and is left alone, and its open
+        attempt with it.
+        """
         now = utc_now_iso()
         async with self.database.transaction() as db:
             await self.database.ensure_write_locked(db)
             row = await self._require(db, job_id)
             if row.status == JobStatus.RUNNING:
                 attempt_number = int(row.attempts or 0)
-                await db.execute(
+                result = await db.execute(
                     update(JobRecord)
-                    .where(JobRecord.id == job_id, JobRecord.status == JobStatus.RUNNING)
+                    .where(
+                        JobRecord.id == job_id,
+                        JobRecord.status == JobStatus.RUNNING,
+                        JobRecord.locked_by == lease,
+                    )
                     .values(
                         status=JobStatus.QUEUED,
                         queued_at=func.coalesce(JobRecord.queued_at, now),
@@ -335,25 +351,26 @@ class JobRepository:
                     )
                     .execution_options(synchronize_session=False)
                 )
-                await self._close_open_attempt(
-                    db, job_id, attempt_number, status=ATTEMPT_INTERRUPTED, ended_at=now, error=reason
-                )
+                if result.rowcount == 1:
+                    await self._close_open_attempt(
+                        db, job_id, attempt_number, status=ATTEMPT_INTERRUPTED, ended_at=now, error=reason
+                    )
                 await db.refresh(row)
             return _to_job_dict(row)
 
     async def prepare_retry_attempt(
-        self, job_id: str, reason: str, *, worker_id: str, stale_after_seconds: int
+        self, job_id: str, reason: str, *, stale_after_seconds: int
     ) -> dict[str, Any]:
-        """Return a failed job — or a dead worker's ``running`` one — to ``queued``.
+        """Return a failed job — or a dead run's ``running`` one — to ``queued``.
 
-        A ``running`` row is only requeued when it is provably not alive: it is
-        locked by ``worker_id`` itself (the retrying worker's own previous
-        attempt is over, or it would not be asking), or its heartbeat is older
-        than ``stale_after_seconds`` (the reaper's own staleness rule, see
-        :meth:`list_stale_running`). A *fresh* row locked by another worker is
-        a live run — a duplicate Hatchet run retrying must not requeue it, or
-        the pipeline executes twice. The rule is part of the ``UPDATE``'s
-        predicate, so it is judged at write time, not on a snapshot.
+        A ``running`` row is only requeued when it is provably not alive: its
+        heartbeat is older than ``stale_after_seconds`` (the reaper's own
+        staleness rule, see :meth:`list_stale_running`). A *fresh* row is a
+        live run, whichever process holds it — another worker's, or this
+        retrying run's own process, which may be executing the job in another
+        slot — and requeuing it would execute the pipeline twice. The rule is
+        part of the ``UPDATE``'s predicate, so it is judged at write time, not
+        on a snapshot.
         """
         now = utc_now_iso()
         cutoff = _iso_seconds_ago(stale_after_seconds)
@@ -369,10 +386,7 @@ class JobRepository:
                     JobRecord.attempts < JobRecord.max_attempts,
                     or_(
                         JobRecord.status == JobStatus.FAILED,
-                        and_(
-                            JobRecord.status == JobStatus.RUNNING,
-                            or_(JobRecord.locked_by == worker_id, JobRecord.locked_at < cutoff),
-                        ),
+                        and_(JobRecord.status == JobStatus.RUNNING, JobRecord.locked_at < cutoff),
                     ),
                 )
                 .values(
@@ -396,6 +410,13 @@ class JobRepository:
             return _to_job_dict(row)
 
     async def claim_queued(self, job_id: str, worker_id: str) -> JobClaim:
+        """Take a queued job for ``worker_id``, under a lease minted for this claim.
+
+        The lease (``<worker_id>/<hex>``) is what ``locked_by`` holds, so the
+        row belongs to this one run: a second run in the same process gets a
+        different lease and cannot act as its owner.
+        """
+        lease = f"{worker_id}/{uuid4().hex}"
         now = utc_now_iso()
         async with self.database.transaction() as db:
             await self.database.ensure_write_locked(db)
@@ -434,7 +455,7 @@ class JobRepository:
                     started_at=now,
                     ended_at=None,
                     error=None,
-                    locked_by=worker_id,
+                    locked_by=lease,
                     locked_at=now,
                     updated_at=now,
                 )
@@ -444,7 +465,7 @@ class JobRepository:
             if (
                 result.rowcount != 1
                 or row.status != JobStatus.RUNNING
-                or str(row.locked_by or "") != worker_id
+                or str(row.locked_by or "") != lease
             ):
                 return _unclaimed(row)
 
@@ -457,11 +478,11 @@ class JobRepository:
                     started_at=now,
                 )
             )
-            return JobClaim("claimed", _to_job_dict(row))
+            return JobClaim("claimed", _to_job_dict(row), lease)
 
-    async def touch_heartbeat(self, job_id: str, worker_id: str) -> bool:
-        """Refresh ``locked_at`` for a job this worker is still actively
-        running. Returns whether the row still matched — a job cancelled or
+    async def touch_heartbeat(self, job_id: str, lease: str) -> bool:
+        """Refresh ``locked_at`` for a job the run holding ``lease`` is still
+        executing. Returns whether the row still matched — a job cancelled or
         reclaimed out from under a stale heartbeat loop should stop quietly,
         not keep touching a row it no longer owns.
 
@@ -476,7 +497,7 @@ class JobRepository:
                 .where(
                     JobRecord.id == job_id,
                     JobRecord.status == JobStatus.RUNNING,
-                    JobRecord.locked_by == worker_id,
+                    JobRecord.locked_by == lease,
                 )
                 .values(locked_at=now, updated_at=now)
                 .execution_options(synchronize_session=False)
@@ -616,13 +637,13 @@ class JobRepository:
             row.updated_at = now
             return _to_job_dict(row)
 
-    async def mark_succeeded(self, job_id: str, *, worker_id: str) -> dict[str, Any] | None:
-        """Finish a job its executing worker ran to the end; ``None`` when the
-        worker no longer owns it (see :meth:`_finish`)."""
-        return await self._finish(job_id, JobStatus.SUCCEEDED, None, worker_id=worker_id)
+    async def mark_succeeded(self, job_id: str, *, lease: str) -> dict[str, Any] | None:
+        """Finish a job the run holding ``lease`` ran to the end; ``None`` when
+        that run no longer owns it (see :meth:`_finish`)."""
+        return await self._finish(job_id, JobStatus.SUCCEEDED, None, lease=lease)
 
-    async def mark_failed(self, job_id: str, error: str, *, worker_id: str) -> dict[str, Any] | None:
-        return await self._finish(job_id, JobStatus.FAILED, error or "Job failed.", worker_id=worker_id)
+    async def mark_failed(self, job_id: str, error: str, *, lease: str) -> dict[str, Any] | None:
+        return await self._finish(job_id, JobStatus.FAILED, error or "Job failed.", lease=lease)
 
     async def mark_cancelled(self, job_id: str, reason: str) -> dict[str, Any]:
         """Cancel comes from the API, not from a worker, so it is never fenced."""
@@ -651,7 +672,7 @@ class JobRepository:
     # --- internals -----------------------------------------------------------
 
     async def _finish(
-        self, job_id: str, status: str, error: str | None, *, worker_id: str | None = None
+        self, job_id: str, status: str, error: str | None, *, lease: str | None = None
     ) -> dict[str, Any] | None:
         """Move a job to a terminal status — unless it is already at one.
 
@@ -663,10 +684,10 @@ class JobRepository:
         check-then-write race: whichever caller's statement matches a
         non-terminal row is the one whose outcome sticks.
 
-        With ``worker_id`` (an executing worker reporting its own outcome) the
+        With ``lease`` (an executing run reporting its own outcome) the
         predicate also demands ``status = 'running'`` and ``locked_by =
-        worker_id``: a worker whose row was requeued and claimed by another run
-        no longer owns it, and finishing it would end work somebody else is
+        lease``: a run whose row was requeued and claimed by another run — in
+        another process or this one — no longer owns it, and finishing it would end work somebody else is
         doing. Such a call changes nothing and returns ``None``, so the caller
         can tell "my outcome was recorded" from "the row is not mine" and avoid
         announcing one it did not write.
@@ -676,11 +697,11 @@ class JobRepository:
             await self.database.ensure_write_locked(db)
             row = await self._require(db, job_id)
             if row.status in TERMINAL_JOB_STATUSES:
-                return None if worker_id is not None else _to_job_dict(row)
+                return None if lease is not None else _to_job_dict(row)
 
             conditions = [JobRecord.id == job_id, JobRecord.status.notin_(sorted(TERMINAL_JOB_STATUSES))]
-            if worker_id is not None:
-                conditions += [JobRecord.status == JobStatus.RUNNING, JobRecord.locked_by == worker_id]
+            if lease is not None:
+                conditions += [JobRecord.status == JobStatus.RUNNING, JobRecord.locked_by == lease]
             attempt_number = int(row.attempts or 0)
             result = await db.execute(
                 update(JobRecord)
@@ -697,7 +718,7 @@ class JobRepository:
             )
             await db.refresh(row)
             if result.rowcount != 1:
-                return None if worker_id is not None else _to_job_dict(row)
+                return None if lease is not None else _to_job_dict(row)
             if attempt_number > 0:
                 await self._close_open_attempt(
                     db, job_id, attempt_number, status=status, ended_at=now, error=error

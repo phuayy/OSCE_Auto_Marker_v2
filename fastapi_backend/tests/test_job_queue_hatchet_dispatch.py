@@ -87,7 +87,7 @@ def test_dispatch_does_not_undo_a_claim_that_lands_before_the_metadata_write(tmp
 
     assert enqueue.calls == [row["id"]]
     assert row["status"] == "running", "a stale queued snapshot must never overwrite a live claim"
-    assert row["lockedBy"] == "worker-1"
+    assert row["lockedBy"].startswith("worker-1/")
     assert row["lockedAt"] is not None
     assert row["attempts"] == 1
     assert row["payload"]["workflow"] == "standard"
@@ -147,8 +147,8 @@ def test_rerun_clears_old_dispatch_metadata_and_records_the_new_run(tmp_path, mo
         job = await service.enqueue("session-1", "process_session", {}, auto_start=False)
         job_id = str(job["id"])
         await service.repository.record_dispatch(job_id, {"runId": "run-first", "dispatchedAt": _stale_iso(0)})
-        await service.repository.claim_queued(job_id, "worker-1")
-        await service.repository.mark_failed(job_id, "boom", worker_id="worker-1")
+        claim = await service.repository.claim_queued(job_id, "worker-1")
+        await service.repository.mark_failed(job_id, "boom", lease=claim.lease)
         await service.rerun(job_id)
         return await service.repository.read(job_id)
 
@@ -194,7 +194,7 @@ def test_redispatch_stale_leaves_a_job_claimed_after_the_scan_alone(tmp_path, mo
 
     assert enqueue.calls == []
     assert row["status"] == "running"
-    assert row["lockedBy"] == "worker-live"
+    assert row["lockedBy"].startswith("worker-live/")
     assert row["payload"]["hatchet"]["runId"] == "run-slow"
 
 
@@ -232,8 +232,8 @@ def test_reap_stale_leaves_a_job_reclaimed_after_the_requeue_alone(tmp_path, mon
 
     original_requeue = service.repository.requeue_interrupted_job
 
-    async def requeue_then_claim(job_id: str, reason: str) -> dict[str, Any]:
-        requeued = await original_requeue(job_id, reason)
+    async def requeue_then_claim(job_id: str, reason: str, *, lease: str | None) -> dict[str, Any]:
+        requeued = await original_requeue(job_id, reason, lease=lease)
         claim = await service.repository.claim_queued(job_id, "worker-2")
         assert claim.claimed
         return requeued
@@ -254,7 +254,7 @@ def test_reap_stale_leaves_a_job_reclaimed_after_the_requeue_alone(tmp_path, mon
     assert reaped == []
     assert enqueue.calls == []
     assert row["status"] == "running"
-    assert row["lockedBy"] == "worker-2"
+    assert row["lockedBy"].startswith("worker-2/")
 
 
 def test_reap_stale_strips_metadata_and_redispatches_an_orphaned_job(tmp_path, monkeypatch) -> None:

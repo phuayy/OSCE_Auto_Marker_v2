@@ -434,9 +434,10 @@ class JobQueueService:
         task; the caller (``process_job``) now reads ``False`` as "nothing left
         to do" and stops without running the job or raising.
 
-        A ``running`` row is requeued only when its worker is provably gone
-        (see ``JobRepository.prepare_retry_attempt``); a duplicate run's retry
-        therefore leaves a live run's row alone.
+        A ``running`` row is requeued only when its heartbeat is stale (see
+        ``JobRepository.prepare_retry_attempt``), even one this same process is
+        executing; a duplicate run's retry therefore leaves a live run's row
+        alone.
         """
         if retry_count <= 0:
             return True
@@ -444,7 +445,6 @@ class JobQueueService:
             job = await self.repository.prepare_retry_attempt(
                 job_id,
                 f"Preparing Hatchet retry attempt {retry_count}.",
-                worker_id=self._worker_id,
                 stale_after_seconds=self.settings.job_stale_running_timeout_seconds,
             )
         except FileNotFoundError:
@@ -744,7 +744,6 @@ class JobQueueService:
         requeued = await self.repository.prepare_retry_attempt(
             job_id,
             f"Retrying after failure: {message}",
-            worker_id=self._worker_id,
             stale_after_seconds=self.settings.job_stale_running_timeout_seconds,
         )
         if str(requeued.get("status")) != JobStatus.QUEUED:
@@ -806,7 +805,6 @@ class JobQueueService:
         requeued = await self.repository.prepare_retry_attempt(
             job_id,
             f"Retrying after failure: {message}",
-            worker_id=self._worker_id,
             stale_after_seconds=self.settings.job_stale_running_timeout_seconds,
         )
         if str(requeued.get("status")) != JobStatus.QUEUED:
@@ -889,6 +887,10 @@ class JobQueueService:
                 raise RuntimeError(f"Job {job_id} could not be claimed for execution (status={status or 'unknown'}).")
             return JobRunResult()
         job = claim.job
+        # Owner writes (heartbeat, finish, interruption requeue) present this
+        # claim's lease, never the process's worker id: another run in this
+        # same process holds a different lease, so it cannot act as the owner.
+        lease = claim.lease
 
         session_id = str(job.get("sessionId"))
         task_type = str(job.get("taskType"))
@@ -896,7 +898,7 @@ class JobQueueService:
         # Refreshes jobs.locked_at while this job is genuinely still running,
         # so the periodic reaper can tell "still working, just slow" apart
         # from "the task that claimed this died" (see _heartbeat_loop).
-        heartbeat_task = asyncio.create_task(self._heartbeat_loop(job_id, self._worker_id))
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop(job_id, lease))
         try:
             if self.pipeline is None or self.clips is None:
                 raise RuntimeError("Job handlers are not bound.")
@@ -924,7 +926,7 @@ class JobQueueService:
             payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
             await spec.run(self.pipeline, self.clips, session_id, payload)
 
-            finished = await self.repository.mark_succeeded(job_id, worker_id=self._worker_id)
+            finished = await self.repository.mark_succeeded(job_id, lease=lease)
             if finished is None:
                 # Cancelled, or requeued and claimed by another run, while this
                 # one executed: the outcome was not recorded, so nothing is
@@ -940,6 +942,7 @@ class JobQueueService:
             requeued = await self.repository.requeue_interrupted_job(
                 job_id,
                 "Worker task was cancelled before completion.",
+                lease=lease,
             )
             if requeued.get("status") == JobStatus.QUEUED:
                 await self.repository.append_event(
@@ -958,7 +961,7 @@ class JobQueueService:
         except Exception as error:
             message = self._exception_message(error, "Job failed.")
             logger.error("Job failed: %s (%s)", task_type, message, extra=job_context)
-            failed = await self.repository.mark_failed(job_id, message, worker_id=self._worker_id)
+            failed = await self.repository.mark_failed(job_id, message, lease=lease)
             if failed is None:
                 logger.warning("Job %s failed but this worker no longer owns it: %s", job_id, message, extra=job_context)
                 return JobRunResult()
@@ -987,9 +990,9 @@ class JobQueueService:
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
 
-    async def _heartbeat_loop(self, job_id: str, worker_id: str) -> None:
-        """Keep ``jobs.locked_at`` fresh for as long as this worker is
-        actually executing ``job_id``.
+    async def _heartbeat_loop(self, job_id: str, lease: str) -> None:
+        """Keep ``jobs.locked_at`` fresh for as long as the run holding
+        ``lease`` is actually executing ``job_id``.
 
         Cancelled from ``_execute_job``'s ``finally`` the moment the job
         finishes, fails, or this task is itself cancelled — so a stale
@@ -1003,7 +1006,7 @@ class JobQueueService:
         while True:
             await asyncio.sleep(self.settings.job_heartbeat_interval_seconds)
             try:
-                await self.repository.touch_heartbeat(job_id, worker_id)
+                await self.repository.touch_heartbeat(job_id, lease)
             except Exception:
                 logger.warning(
                     "Heartbeat failed for job %s; the stale-job reaper will recover it if this "
@@ -1045,7 +1048,9 @@ class JobQueueService:
                 f"No heartbeat for over {self.settings.job_stale_running_timeout_seconds}s; "
                 "assuming the worker that claimed this job is gone."
             )
-            requeued = await self.repository.requeue_interrupted_job(job_id, reason)
+            # The lease seen in the scan: a row re-claimed since holds another
+            # lease, so this requeue leaves it alone.
+            requeued = await self.repository.requeue_interrupted_job(job_id, reason, lease=job.get("lockedBy"))
             if requeued.get("status") != JobStatus.QUEUED:
                 # Finished, cancelled, or reclaimed by a live worker between
                 # the scan and this requeue attempt — nothing to reap.

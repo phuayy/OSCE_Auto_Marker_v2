@@ -818,13 +818,19 @@ a rerun of a queued row). Three rules keep the second one harmless.
 `claim_queued` answers `held` — not `not_queued` — when the row is `running`
 under another worker, and `_execute_job` returns quietly on it: raising would
 make Hatchet retry, and that retry is what used to requeue the live row.
-`prepare_retry_attempt` (which takes the retrying `worker_id` and the reaper's
-`JOB_STALE_RUNNING_TIMEOUT_SECONDS`) requeues a `failed` row always, but a
-`running` one only when its `locked_by` is the retrying worker itself or its
-`locked_at` heartbeat is stale — in the `UPDATE`'s predicate, so a fresh row
-held by someone else is left alone. And `mark_succeeded` / `mark_failed` take
-the executing worker's id and only transition a `running` row it still owns,
-returning `None` when they did not (`mark_cancelled` stays unfenced: cancel
+The row is held by a *run*, not a process: `claim_queued` mints a lease
+for that one claim (`<worker_id>/<hex>`, stored in `locked_by` and
+returned as `JobClaim.lease`), and every later owner write presents it —
+one worker process can execute several runs of a job (a Hatchet worker with
+more than one slot, or a reaper requeue it re-claims), so the process id
+proved nothing. `prepare_retry_attempt` requeues a `failed` row always, but a
+`running` one only when its `locked_at` heartbeat is older than
+`JOB_STALE_RUNNING_TIMEOUT_SECONDS` — in the `UPDATE`'s predicate, so a fresh
+row is left alone whoever asks, the retrying run's own process included.
+`touch_heartbeat`, `mark_succeeded` / `mark_failed` and
+`requeue_interrupted_job` take the lease and only touch a `running` row it
+still holds (the reaper passes the lease it saw in its scan), returning
+`None` / leaving the row when they did not (`mark_cancelled` stays unfenced: cancel
 comes from the API); `_execute_job` announces nothing and syncs no session for
 a finish that returned `None`, which is also why a late success on a cancelled
 row is no longer reported as `succeeded`. `JobRepository.rerun` closes the
