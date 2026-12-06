@@ -566,7 +566,7 @@ def _validate_url(url: str, *, field: str = "base URL") -> None:
 # loopback, link-local (the cloud metadata address included), multicast,
 # reserved and unspecified addresses have no legitimate inference-endpoint use
 # and are refused the same way app.core.webhook_url refuses them for webhooks.
-_ENDPOINT_ADDRESS_POLICY = AddressPolicy(block_private=False)
+ENDPOINT_ADDRESS_POLICY = AddressPolicy(block_private=False)
 
 
 def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
@@ -592,7 +592,7 @@ def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
         raise CustomProviderError(
             "The base URL is missing a host name once its placeholders are filled in."
         )
-    if _ENDPOINT_ADDRESS_POLICY.is_blocked(host):
+    if ENDPOINT_ADDRESS_POLICY.is_blocked(host):
         raise CustomProviderError(
             f"The endpoint host '{host}' is an address this server will not call on your "
             "behalf (loopback, link-local, or another reserved range). A self-hosted model on "
@@ -602,7 +602,7 @@ def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
     addresses = resolve_hostname(host)
     if not addresses:
         raise CustomProviderError(f"The endpoint host '{host}' could not be resolved.")
-    if any(_ENDPOINT_ADDRESS_POLICY.is_blocked(address) for address in addresses):
+    if any(ENDPOINT_ADDRESS_POLICY.is_blocked(address) for address in addresses):
         raise CustomProviderError(
             f"The endpoint host '{host}' resolves to an address this server will not call on "
             "your behalf (loopback, link-local, or another reserved range)."

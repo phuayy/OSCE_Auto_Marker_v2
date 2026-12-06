@@ -181,20 +181,15 @@ class AnthropicProvider(LLMProvider):
         timeout_seconds: float,
         model: str,
     ) -> tuple[dict[str, Any], int, Any]:
-        try:
-            import httpx
-        except ImportError as error:  # pragma: no cover - dependency is pinned
-            raise LLMConfigError(
-                "The 'httpx' package is required for the Anthropic provider.",
-                provider_id=self.descriptor.id,
-            ) from error
-
         headers = self._headers()
         url = f"{self.base_url.rstrip('/')}/messages"
         try:
-            with httpx.Client(timeout=self._timeout(timeout_seconds)) as client:
+            with self.http_client(self._timeout(timeout_seconds)) as client:
                 response = client.post(url, headers=headers, params=self._query() or None, json=payload)
         except Exception as error:
+            refused = self.refused_destination(error, model)
+            if refused is not None:
+                raise refused from error
             # Connection-level failures never reached the model, so they are
             # always worth another attempt.
             raise LLMTransportError(

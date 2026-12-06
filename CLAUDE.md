@@ -2381,7 +2381,7 @@ policy than a webhook's.** [llm/custom.py](fastapi_backend/app/llm/custom.py)'s
 `validate_provider_endpoint` and [core/webhook_url.py](fastapi_backend/app/core/webhook_url.py)'s
 `validate_webhook_url` share one resolve-and-classify core
 ([core/network_guard.py](fastapi_backend/app/core/network_guard.py)'s
-`AddressPolicy` / `resolve_hostname`), but a webhook always points *outside*
+`AddressPolicy` / `resolve_hostname`, and `GuardedTransport` at connect time), but a webhook always points *outside*
 this deployment while a custom provider routinely points at this
 deployment's own network on purpose — a self-hosted vLLM box, a departmental
 gateway, both explicitly documented use cases above. So private (RFC1918)
@@ -2393,7 +2393,7 @@ which would only ever fail to resolve; and it runs once, at the write
 boundary (`CustomProviderService.save`), not from `from_raw` — that function
 also rehydrates every already-stored row on each catalogue rebuild, the
 scoring hot path, where a DNS lookup has no business running and a transient
-resolution failure must never make a previously-accepted provider unreadable.
+resolution failure must never make a previously-accepted provider unreadable. That check judges a URL once; the request is judged again where it matters, at the connection. Every LLM HTTP client is built by `LLMProvider.http_client`: it never follows a redirect (a 3xx is `LLMConfigError`, a base URL to correct, for shipped vendors too), and a custom provider's carries `GuardedTransport` ([core/network_guard.py](fastapi_backend/app/core/network_guard.py)), which resolves the host, refuses any blocked address, and connects to the address it checked (`Host` and TLS SNI keep the name), so a DNS answer that changes after the save cannot reach loopback or the metadata address and no second lookup is added. Behind `HTTP(S)_PROXY` the proxy connects and resolves, so only the name is checked, the gap the webhook guard documents. Shipped vendors get no address policy: their endpoint is the operator's environment, and a NIM on localhost is legitimate. `test_llm_outbound_destination_guard.py` walks `app/llm` and fails if a provider builds its own SDK or httpx client.
 
 | Piece | Where |
 |---|---|

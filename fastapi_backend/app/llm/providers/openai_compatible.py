@@ -71,6 +71,7 @@ class OpenAICompatibleProvider(LLMProvider):
             timeout=timeout_seconds,
             max_retries=0,  # The router owns retries; double backoff hides failures.
             default_headers=dict(self.credentials.extra_headers or {}),
+            http_client=self.http_client(timeout_seconds),
         )
 
     # --- request shaping ---------------------------------------------------
@@ -111,6 +112,10 @@ class OpenAICompatibleProvider(LLMProvider):
             response = client.chat.completions.create(**payload)
         except Exception as error:
             raise self.translate_error(error, resolved_model) from error
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
 
         content, finish_reason = self.extract_content(response, resolved_model)
         text = self.validate_content(content, finish_reason, request, resolved_model)
@@ -191,6 +196,9 @@ class OpenAICompatibleProvider(LLMProvider):
         """Turn an SDK exception into one the router can act on."""
         if isinstance(error, LLMError):
             return error
+        refused = self.refused_destination(error, model)
+        if refused is not None:
+            return refused
         status_code = getattr(error, "status_code", None)
         if not isinstance(status_code, int):
             response = getattr(error, "response", None)

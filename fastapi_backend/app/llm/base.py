@@ -18,7 +18,12 @@ import logging
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+from app.core.network_guard import AddressPolicy, RefusedDestinationError
+
+if TYPE_CHECKING:
+    import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -429,6 +434,15 @@ def error_for_status(
     }
     if status_code in {401, 403}:
         return LLMConfigError(message, **kwargs)
+    if status_code is not None and 300 <= status_code < 400:
+        # LLM clients never follow redirects (LLMProvider.http_client). An
+        # endpoint that answers with one is a base URL to correct, not a
+        # failure another attempt could change.
+        return LLMConfigError(
+            f"The endpoint answered with a redirect (HTTP {status_code}), which is not followed. "
+            f"Set the base URL to the address it redirects to. {message}",
+            **kwargs,
+        )
     if status_code is not None and status_code in RETRYABLE_STATUS_CODES:
         return LLMTransportError(message, **kwargs)
     if status_code is not None and 400 <= status_code < 500:
@@ -458,6 +472,10 @@ class LLMProvider:
     """Base class. Subclasses supply ``descriptor`` and ``complete``."""
 
     descriptor: ProviderDescriptor
+    # The addresses this provider's requests may connect to. ``None`` for a
+    # shipped vendor, whose endpoint comes from the operator's environment;
+    # an operator-defined provider sets its endpoint policy.
+    address_policy: AddressPolicy | None = None
 
     def __init__(self, credentials: ProviderCredentials) -> None:
         self.credentials = credentials
@@ -474,6 +492,36 @@ class LLMProvider:
                 f"No API key configured. Set {names} in the environment or .env.",
             )
         return ProviderAvailability(True)
+
+    def http_client(self, timeout_seconds: float) -> "httpx.Client":
+        """The HTTP client every request this provider makes is sent through.
+
+        Redirects are never followed: an LLM API does not legitimately move a
+        POST, and following one would take the provider's headers and key to
+        an address nobody configured. With an ``address_policy`` the client
+        also judges every connection it opens (``GuardedTransport``), so the
+        policy holds for the address actually reached, not only for the URL
+        that was saved.
+        """
+        import httpx
+
+        from app.core.network_guard import GuardedTransport
+
+        transport = GuardedTransport(self.address_policy) if self.address_policy is not None else None
+        return httpx.Client(timeout=timeout_seconds, follow_redirects=False, transport=transport)
+
+    def refused_destination(self, error: BaseException, model: str) -> LLMConfigError | None:
+        """The terminal error for a request the address policy stopped, if that
+        is what ``error`` (or anything it was raised from) is. SDKs wrap
+        transport exceptions, so the cause chain is searched."""
+        seen: BaseException | None = error
+        for _ in range(8):
+            if seen is None:
+                return None
+            if isinstance(seen, RefusedDestinationError):
+                return LLMConfigError(str(seen), provider_id=self.descriptor.id, model=model)
+            seen = seen.__cause__ or seen.__context__
+        return None
 
     def ensure_ready(self) -> None:
         """Raise a terminal error rather than making a doomed HTTP call."""
