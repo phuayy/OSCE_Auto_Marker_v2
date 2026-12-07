@@ -82,3 +82,36 @@ def test_a_term_that_names_the_medicine_still_repairs_the_words_around_it(
 
     assert segment["text"] == corrected
     assert [correction["corrected"] for correction in corrections] == [corpus_term]
+
+
+@pytest.mark.parametrize(
+    ("heard", "corpus_term"),
+    [
+        ("pseudo ephedrine", "pseudoephedrine"),
+        ("hydro cortisone", "hydrocortisone"),
+        ("benzyl penicillin", "benzylpenicillin"),
+        ("levo thyroxine", "levothyroxine"),
+        ("val aciclovir", "valaciclovir"),
+        ("es omeprazole", "esomeprazole"),
+    ],
+)
+def test_a_corpus_medicine_split_in_two_is_joined_again(heard: str, corpus_term: str) -> None:
+    """Half of a split compound is often a medicine of its own ("ephedrine"),
+    but the window as a whole spells the corpus term: it was never said."""
+    segment = make_segment(f"I would start {heard} today.")
+
+    correct_segments([segment], [corpus_term])
+
+    assert segment["text"] == f"I would start {corpus_term} today."
+
+
+@pytest.mark.parametrize(
+    ("said", "corpus_term"),
+    [("aciclovir", "valaciclovir"), ("omeprazole", "esomeprazole"), ("cortisone", "hydrocortisone")],
+)
+def test_the_medicine_inside_a_compound_said_alone_is_left_as_said(said: str, corpus_term: str) -> None:
+    text = f"I would start {said} today."
+    segment = make_segment(text)
+
+    assert correct_segments([segment], [corpus_term]) == []
+    assert segment["text"] == text

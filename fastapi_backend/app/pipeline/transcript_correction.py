@@ -283,7 +283,9 @@ class _ProtectedTerms:
     medicine: "quinine" is not a misheard "quinidine", nor "prednisolone" a
     misheard "prednisone", whether or not the corpus lists them. A medicine may
     stay inside a rewrite only when the term names it too, so "insulin glar
-    jean" still becomes "insulin glargine".
+    jean" still becomes "insulin glargine", or when the window's letters spell
+    the term exactly: "pseudo ephedrine" is "pseudoephedrine" split in two,
+    though "ephedrine" said alone stays as said.
 
     What a window says depends only on its words, not on which term is being
     matched, so it is remembered: every window is otherwise re-checked once per
@@ -302,7 +304,9 @@ class _ProtectedTerms:
             lowered = [core.casefold() for core in cores]
             answer = self._answers[key] = (self._scan(lowered), MEDICINE_NAMES.intersection(lowered))
         says_corpus_term, medicines = answer
-        return says_corpus_term or not medicines <= term.casefold_words
+        if says_corpus_term or medicines <= term.casefold_words:
+            return says_corpus_term
+        return _letters("".join(cores)) != term.letters
 
     def _scan(self, lowered: list[str]) -> bool:
         for start in range(len(lowered)):
