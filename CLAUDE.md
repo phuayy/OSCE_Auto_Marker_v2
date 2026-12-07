@@ -2658,11 +2658,17 @@ what is wrong before the round trip; the server stays the gate.
 Some / None — the scorer's prompt is written around them and the model never
 sees a point value, so editing points needs no prompt-version bump. The
 `scoring_scale` (whole numbers 0–100, non-increasing, All > None),
-`max_score` (= criteria × All) and `pass_threshold` (explicit, or the default
-rule: 11 for the canonical 7 × 3, else ⌈max/2⌉) are stored on the rubric; the
-scorer awards `points` from that scale (`rubric_scoring_scale`, falling back to
-3/2/1/0 with a warning for an unreadable one), and the results view reads the
-sheet's own `scoring_scale` (`communicationScale` in `resultsModel.js`).
+`max_score` (= criteria × All) and `pass_threshold` are stored on the rubric.
+A pass mark has to be one a student can miss: above criteria × None, the
+lowest total a sheet can score, and at most `max_score` (`score_bounds`). At
+the floor every student passes, the same reason a scale with All = None is
+refused. Left automatic it is halfway up from the floor, rounded up (11 for
+the canonical 7 × 3/2/1/0). The scorer awards `points` from that scale
+(`rubric_scoring_scale`, falling back to 3/2/1/0 with a warning for an
+unreadable one), and the results view reads the sheet as the scorer wrote it:
+its own `scoring_scale`, its stored `pass_threshold` with 0 a value and not a
+gap, and labels matched case-insensitively (`storedNumber` / `storedLabel` in
+`resultsModel.js`).
 
 **Scoring uses what was saved, from the next run.** The communication scorer
 reads `auth/communication_rubric.json` per run, so a save applies to the next

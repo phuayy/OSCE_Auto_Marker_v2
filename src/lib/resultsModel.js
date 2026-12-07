@@ -6,6 +6,26 @@
 // examiner downloads can never disagree with the tab they downloaded it from.
 import { feedbackLines } from './scoreSheet.js';
 import { formatRuntime, parseEvidenceTimestamp } from './format.js';
+import { defaultPassThreshold } from './rubricEditor.js';
+
+// A number the sheet stores, or null when it stores none. 0 is a number; null,
+// '' and booleans are not, though Number() would read them as 0 or 1 and `||`
+// would read a stored 0 as missing.
+function storedNumber(value) {
+  if (value === null || value === undefined || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+const COMMUNICATION_LABELS = ['All', 'Most', 'Some', 'None'];
+
+// A communication label as the scorer spells it, matched the way the scorer
+// matches the model's answer (normalize_score_label): case and spaces ignored.
+function storedLabel(value) {
+  const token = String(value ?? '').trim().toLowerCase();
+  return COMMUNICATION_LABELS.find((label) => label.toLowerCase() === token) ?? null;
+}
 
 // Content criteria, normalised: Yes/No, critical flag, and the evidence
 // timestamp as both a label and seconds the player can seek to.
@@ -41,13 +61,9 @@ export function communicationScale(communicationPayload) {
   const raw = communicationPayload?.scoring_scale;
   if (!raw || typeof raw !== 'object') return { ...DEFAULT_COMMUNICATION_SCALE };
   const scale = {};
-  for (const label of ['All', 'Most', 'Some', 'None']) {
-    const value = raw[label];
-    if (value === null || value === '' || typeof value === 'boolean') {
-      return { ...DEFAULT_COMMUNICATION_SCALE };
-    }
-    const number = Number(value);
-    if (!Number.isFinite(number) || number < 0) return { ...DEFAULT_COMMUNICATION_SCALE };
+  for (const label of COMMUNICATION_LABELS) {
+    const number = storedNumber(raw[label]);
+    if (number === null || number < 0) return { ...DEFAULT_COMMUNICATION_SCALE };
     scale[label] = number;
   }
   return scale;
@@ -59,15 +75,13 @@ export function buildCommunicationCriteria(communicationPayload) {
   return list.map((item, index) => {
     const rawTimestamp = String(item?.timestamp || '').trim();
     const timestampSeconds = parseEvidenceTimestamp(rawTimestamp);
-    const scoreLabel = String(item?.score_label || '').trim();
-    const points = Number.isFinite(Number(item?.points))
-      ? Number(item.points)
-      : scale[scoreLabel] ?? 0;
+    const scoreLabel = storedLabel(item?.score_label) ?? 'None';
+    const points = storedNumber(item?.points) ?? scale[scoreLabel];
     return {
       id: item?.id || index + 1,
       label: String(item?.label || `Criterion ${index + 1}`).trim(),
       section: item?.section || null,
-      scoreLabel: ['None', 'Some', 'Most', 'All'].includes(scoreLabel) ? scoreLabel : 'None',
+      scoreLabel,
       points,
       maxPoints: scale.All,
       evidence: String(item?.evidence || '').trim(),
@@ -86,9 +100,11 @@ export function buildCommunicationCriteria(communicationPayload) {
 export function buildCommunicationSummary(communicationPayload, communicationCriteria) {
   const summary = communicationPayload?.scoring_summary;
   if (summary && typeof summary === 'object') {
-    const maxScore = Number(summary.max_score || 0);
-    const totalScore = Number(summary.total_score || 0);
-    const passThreshold = Number(summary.pass_threshold || Math.ceil(maxScore / 2));
+    const maxScore = storedNumber(summary.max_score) ?? 0;
+    const totalScore = storedNumber(summary.total_score) ?? 0;
+    const passThreshold =
+      storedNumber(summary.pass_threshold) ??
+      defaultPassThreshold(communicationCriteria.length, communicationScale(communicationPayload));
     const passFail = String(summary.pass_fail || (totalScore >= passThreshold ? 'Pass' : 'Fail'));
     return {
       totalScore,
@@ -97,8 +113,8 @@ export function buildCommunicationSummary(communicationPayload, communicationCri
       passFail,
       decisionReason: String(summary.decision_reason || '').trim(),
       labelCounts: summary.label_counts || {},
-      totalCriteria: Number(summary.total_criteria || communicationCriteria.length),
-      averageScore: Number(summary.average_score || 0),
+      totalCriteria: storedNumber(summary.total_criteria) ?? communicationCriteria.length,
+      averageScore: storedNumber(summary.average_score) ?? 0,
     };
   }
 
@@ -107,9 +123,9 @@ export function buildCommunicationSummary(communicationPayload, communicationCri
   }
 
   const totalScore = communicationCriteria.reduce((sum, item) => sum + (Number(item.points) || 0), 0);
-  const maxScore = communicationCriteria.length * communicationScale(communicationPayload).All;
-  const passThreshold =
-    communicationCriteria.length === 7 && maxScore === 21 ? 11 : Math.ceil(maxScore / 2);
+  const scale = communicationScale(communicationPayload);
+  const maxScore = communicationCriteria.length * scale.All;
+  const passThreshold = defaultPassThreshold(communicationCriteria.length, scale);
 
   return {
     totalScore,

@@ -538,7 +538,7 @@ def validate_output(
     scale = rubric_scoring_scale(rubric)
     max_score = int(rubric.get("max_score", expected_count * scale["All"]))
     pass_threshold = int(
-        rubric.get("pass_threshold", default_pass_threshold(expected_count, max_score))
+        rubric.get("pass_threshold", default_pass_threshold(expected_count, scale))
     )
 
     incoming_criteria = payload.get("criteria")
