@@ -762,7 +762,7 @@ depends on it:
 
 **Every read-then-write transaction takes SQLite's write lock before it reads.**
 `claim_queued`, `_finish` (`mark_succeeded` / `mark_failed` / `mark_cancelled`),
-`requeue_interrupted_job`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
+`requeue_interrupted_job`, `requeue_failed_run`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
 `clear_dispatch_if_queued`, `write` and `delete_for_session` all call
 `OrmDatabase.ensure_write_locked` — `BEGIN
 IMMEDIATE` on SQLite, idempotent, a no-op on PostgreSQL — as their first
@@ -823,13 +823,18 @@ for that one claim (`<worker_id>/<hex>`, stored in `locked_by` and
 returned as `JobClaim.lease`), and every later owner write presents it —
 one worker process can execute several runs of a job (a Hatchet worker with
 more than one slot, or a reaper requeue it re-claims), so the process id
-proved nothing. `prepare_retry_attempt` requeues a `failed` row always, but a
-`running` one only when its `locked_at` heartbeat is older than
-`JOB_STALE_RUNNING_TIMEOUT_SECONDS` — in the `UPDATE`'s predicate, so a fresh
-row is left alone whoever asks, the retrying run's own process included.
-`touch_heartbeat`, `mark_succeeded` / `mark_failed` and
-`requeue_interrupted_job` take the lease and only touch a `running` row it
-still holds (the reaper passes the lease it saw in its scan), returning
+proved nothing. A failure that will be retried is never recorded as
+`failed`: `_execute_job` decides the retry first and `requeue_failed_run`
+moves the row `running` → `queued` in one fenced write, so `failed` means no
+retry follows and nobody revives it. `prepare_retry_attempt` (Hatchet's next
+attempt) therefore requeues only a `running` row whose `locked_at` heartbeat is
+older than `JOB_STALE_RUNNING_TIMEOUT_SECONDS` — in the `UPDATE`'s predicate,
+so a fresh row is left alone whoever asks, the retrying run's own process
+included. `touch_heartbeat`, `mark_succeeded` / `mark_failed`,
+`requeue_failed_run` and `requeue_interrupted_job` take the lease and only
+touch a `running` row it still holds (the reaper passes the lease it saw in its
+scan, and its staleness rule, re-judged in the `UPDATE`, so a heartbeat landing
+after the scan keeps the row), returning
 `None` / leaving the row when they did not (`mark_cancelled` stays unfenced: cancel
 comes from the API); `_execute_job` announces nothing and syncs no session for
 a finish that returned `None`, which is also why a late success on a cancelled
@@ -2728,4 +2733,4 @@ marker's input to a run.
 - Targeted verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_upload_records.py tests/test_session_pagination.py tests/test_session_maintenance.py tests/test_routes.py tests/test_alembic_migrations.py`; frontend pagination: `node --test test/sessionPages.test.mjs`.
 - Resource admission: `require_expensive_operation` shares one per-account hourly budget across upload initiation and session/clip/job compute entry points. Upload service admission locks the account and counts persisted active uploads in the creation transaction; retryable failed uploads retain a slot until abort/expiry, and assembly consumes capacity even after transfer expiry. Migration `0013` indexes the admission query. Verify with `uv run --no-sync pytest fastapi_backend/tests/test_resource_admission.py fastapi_backend/tests/test_auth_security.py` and `node --test test/streamTicket.test.mjs`.
 - Bearer credentials belong only in Authorization headers. Media/SSE use short-lived tickets; failed minting must never add a bearer query parameter. Query strings can still contain ticket credentials, so logs are not credential-free.
-- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored video (`files.video.absolutePath`) once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, a live `clipExport`, a pending `files.video.media`) and in that same write. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop and `mark_media_queued` all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A claim a crash interrupted (`purgedAt` set, path still recorded) is a candidate again and is finished, never undone. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py`.
+- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored video (`files.video.absolutePath`) once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, a live `clipExport`, a pending `files.video.media`) and in that same write. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop, `mark_media_queued` and `POST /api/jobs/{id}/rerun` (`JobRepository.rerun`, with the session row locked in its requeue transaction) all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A claim a crash interrupted (`purgedAt` set, path still recorded) is a candidate again and is finished, never undone. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py`.

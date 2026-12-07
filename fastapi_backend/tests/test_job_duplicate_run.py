@@ -131,7 +131,9 @@ def test_hatchet_retry_of_a_duplicate_run_does_not_announce_or_requeue(tmp_path)
     assert "retry_prepared" not in events
 
 
-def test_failed_rows_are_still_requeued_by_anyone(tmp_path) -> None:
+def test_a_failed_row_is_final_for_retry_preparation(tmp_path) -> None:
+    """A failure that will be retried never lands at ``failed``
+    (``requeue_failed_run``), so a ``failed`` row is one nobody may revive."""
     service = make_service(tmp_path)
 
     async def scenario():
@@ -139,7 +141,7 @@ def test_failed_rows_are_still_requeued_by_anyone(tmp_path) -> None:
         await service.repository.mark_failed(job_id, "boom", lease=lease)
         return await _retry(service, job_id)
 
-    assert asyncio.run(scenario())["status"] == "queued"
+    assert asyncio.run(scenario())["status"] == "failed"
 
 
 # --- completion is fenced on the owner ----------------------------------------

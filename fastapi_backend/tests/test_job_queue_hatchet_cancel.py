@@ -220,7 +220,7 @@ def test_prepare_retry_attempt_first_attempt_is_a_no_op(tmp_path) -> None:
     assert still_exists is True
 
 
-def test_prepare_retry_attempt_succeeds_for_an_existing_failed_job(tmp_path) -> None:
+def test_prepare_retry_attempt_answers_true_for_an_existing_failed_job(tmp_path) -> None:
     service = make_service(tmp_path)
 
     async def scenario() -> tuple[bool, dict[str, Any]]:
@@ -233,7 +233,7 @@ def test_prepare_retry_attempt_succeeds_for_an_existing_failed_job(tmp_path) -> 
     still_exists, updated = asyncio.run(scenario())
 
     assert still_exists is True
-    assert updated["status"] == "queued"
+    assert updated["status"] == "failed", "a failed row is final; only a dead run's running row is requeued"
 
 
 # --- _execute_job / run_job against a purged job -----------------------------

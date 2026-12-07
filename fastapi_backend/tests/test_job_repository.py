@@ -62,13 +62,15 @@ def test_job_repository_claims_queued_job_once(tmp_path) -> None:
     assert second_claim.outcome == "held"
 
 
-def test_job_repository_prepares_failed_job_for_hatchet_retry(tmp_path) -> None:
+def test_job_repository_prepares_a_dead_runs_job_for_hatchet_retry(tmp_path) -> None:
     repository = JobRepository(OrmDatabase(tmp_path / "osce_marker.sqlite3"))
     job = {
         "id": "job-1",
         "sessionId": "session-1",
         "taskType": "process_session",
-        "status": "failed",
+        "status": "running",
+        "lockedBy": "dead-worker/run",
+        "lockedAt": "2026-01-01T00:00:02Z",
         "attempts": 1,
         "maxAttempts": 3,
         "createdAt": "2026-01-01T00:00:00Z",

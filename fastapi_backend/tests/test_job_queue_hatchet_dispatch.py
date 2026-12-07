@@ -232,8 +232,8 @@ def test_reap_stale_leaves_a_job_reclaimed_after_the_requeue_alone(tmp_path, mon
 
     original_requeue = service.repository.requeue_interrupted_job
 
-    async def requeue_then_claim(job_id: str, reason: str, *, lease: str | None) -> dict[str, Any]:
-        requeued = await original_requeue(job_id, reason, lease=lease)
+    async def requeue_then_claim(job_id: str, reason: str, **kwargs: Any) -> dict[str, Any]:
+        requeued = await original_requeue(job_id, reason, **kwargs)
         claim = await service.repository.claim_queued(job_id, "worker-2")
         assert claim.claimed
         return requeued

@@ -15,8 +15,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import AppError
 from app.core.json_utils import read_json_file
 from app.core.utils import utc_now_iso
-from app.database.models import JobAttemptRecord, JobEventRecord, JobRecord
+from app.database.models import JobAttemptRecord, JobEventRecord, JobRecord, SessionRecord
 from app.database.orm import OrmDatabase
+from app.domain.sessions import ensure_source_video_kept
 from app.domain.jobs import (
     ACTIVE_JOB_STATUSES,
     IN_PROGRESS_JOB_STATUSES,
@@ -338,13 +339,20 @@ class JobRepository:
             )
             return [_to_job_dict(row) for row in await db.scalars(_queued_in_order())]
 
-    async def requeue_interrupted_job(self, job_id: str, reason: str, *, lease: str | None) -> dict[str, Any]:
+    async def requeue_interrupted_job(
+        self, job_id: str, reason: str, *, lease: str | None, stale_after_seconds: int | None = None
+    ) -> dict[str, Any]:
         """Return a ``running`` row to ``queued`` — only while ``lease`` still holds it.
 
         The caller names the claim it is ending (``None`` for a row locked by
         nobody). A row re-claimed since — by another process, or by another run
         in this one — holds a different lease and is left alone, and its open
         attempt with it.
+
+        ``stale_after_seconds`` is for a caller that is not the holder (the
+        stale-job reaper): the heartbeat must still be older than that when the
+        ``UPDATE`` runs, so a heartbeat the live run wrote after the caller's
+        scan keeps the row. The run ending its own claim passes nothing.
         """
         now = utc_now_iso()
         async with self.database.transaction() as db:
@@ -352,13 +360,16 @@ class JobRepository:
             row = await self._require(db, job_id)
             if row.status == JobStatus.RUNNING:
                 attempt_number = int(row.attempts or 0)
+                conditions = [
+                    JobRecord.id == job_id,
+                    JobRecord.status == JobStatus.RUNNING,
+                    JobRecord.locked_by == lease,
+                ]
+                if stale_after_seconds is not None:
+                    conditions.append(JobRecord.locked_at < _iso_seconds_ago(stale_after_seconds))
                 result = await db.execute(
                     update(JobRecord)
-                    .where(
-                        JobRecord.id == job_id,
-                        JobRecord.status == JobStatus.RUNNING,
-                        JobRecord.locked_by == lease,
-                    )
+                    .where(*conditions)
                     .values(
                         status=JobStatus.QUEUED,
                         queued_at=func.coalesce(JobRecord.queued_at, now),
@@ -379,10 +390,58 @@ class JobRepository:
                 await db.refresh(row)
             return _to_job_dict(row)
 
+    async def requeue_failed_run(self, job_id: str, error: str, *, lease: str) -> dict[str, Any] | None:
+        """End the attempt ``lease`` holds as failed and queue the job's next one,
+        in one write.
+
+        For a failure that will be retried. Recording ``failed`` first and
+        requeueing second left a window in which the row looked final to
+        everyone else, and another run's retry preparation could take it.
+        Fenced like :meth:`_finish`: ``None`` when this run no longer owns the
+        row, and nothing changes.
+        """
+        now = utc_now_iso()
+        async with self.database.transaction() as db:
+            await self.database.ensure_write_locked(db)
+            row = await self._require(db, job_id)
+            attempt_number = int(row.attempts or 0)
+            result = await db.execute(
+                update(JobRecord)
+                .where(
+                    JobRecord.id == job_id,
+                    JobRecord.status == JobStatus.RUNNING,
+                    JobRecord.locked_by == lease,
+                )
+                .values(
+                    status=JobStatus.QUEUED,
+                    queued_at=now,
+                    started_at=None,
+                    ended_at=None,
+                    requeued_at=now,
+                    locked_by=None,
+                    locked_at=None,
+                    error=error,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if result.rowcount != 1:
+                return None
+            if attempt_number > 0:
+                await self._close_open_attempt(
+                    db, job_id, attempt_number, status=JobStatus.FAILED, ended_at=now, error=error
+                )
+            await db.refresh(row)
+            return _to_job_dict(row)
+
     async def prepare_retry_attempt(
         self, job_id: str, reason: str, *, stale_after_seconds: int
     ) -> dict[str, Any]:
-        """Return a failed job — or a dead run's ``running`` one — to ``queued``.
+        """Return a dead run's ``running`` row to ``queued`` for the next attempt.
+
+        A ``failed`` row is final and left alone: a failure that will be
+        retried never lands there (:meth:`requeue_failed_run`), so ``failed``
+        means no retry follows, and a duplicate run must not revive it.
 
         A ``running`` row is only requeued when it is provably not alive: its
         heartbeat is older than ``stale_after_seconds`` (the reaper's own
@@ -398,17 +457,14 @@ class JobRepository:
         async with self.database.transaction() as db:
             await self.database.ensure_write_locked(db)
             row = await self._require(db, job_id)
-            status = row.status
             attempts = int(row.attempts or 0)
             result = await db.execute(
                 update(JobRecord)
                 .where(
                     JobRecord.id == job_id,
                     JobRecord.attempts < JobRecord.max_attempts,
-                    or_(
-                        JobRecord.status == JobStatus.FAILED,
-                        and_(JobRecord.status == JobStatus.RUNNING, JobRecord.locked_at < cutoff),
-                    ),
+                    JobRecord.status == JobStatus.RUNNING,
+                    JobRecord.locked_at < cutoff,
                 )
                 .values(
                     status=JobStatus.QUEUED,
@@ -423,7 +479,7 @@ class JobRepository:
                 )
                 .execution_options(synchronize_session=False)
             )
-            if result.rowcount == 1 and status == JobStatus.RUNNING and attempts > 0:
+            if result.rowcount == 1 and attempts > 0:
                 await self._close_open_attempt(
                     db, job_id, attempts, status=ATTEMPT_INTERRUPTED, ended_at=now, error=reason
                 )
@@ -628,6 +684,14 @@ class JobRepository:
         by definition a new engine run, and doing it here (rather than a
         second whole-row write from the caller) leaves no window in which a
         claim could land between the requeue and the strip.
+
+        A rerun queues work on the session's source video, so it is refused
+        once the retention sweep has claimed that video
+        (``ensure_source_video_kept``), like every other admission. The
+        session row is locked for the check (``FOR UPDATE`` on PostgreSQL,
+        the write lock on SQLite), so the sweep's claim write either lands
+        first and is seen here, or waits for this requeue to commit and then
+        finds the job active (``purge_expired_video``'s job check).
         """
         now = utc_now_iso()
         async with self.database.transaction() as db:
@@ -635,6 +699,10 @@ class JobRepository:
             row = await self._require(db, job_id)
             if row.status in ACTIVE_JOB_STATUSES:
                 raise AppError(f"Job is already {row.status}; only a finished job can be rerun.", status_code=409)
+            session_payload = await db.scalar(
+                select(SessionRecord.payload).where(SessionRecord.id == row.session_id).with_for_update()
+            )
+            ensure_source_video_kept(session_payload or {})
             # A job that occupies its session is also refused while any other
             # occupying job is queued or running for it (app.services.job_tasks).
             blocking_types = {row.task_type}
