@@ -1351,7 +1351,11 @@ disabled or deleted (checked first, so a sole admin hears "promote someone
 first"); nobody disables, deletes or demotes *themselves*; an invited account
 is re-invited, not enabled — lives in
 [user_admin_service.py](fastapi_backend/app/services/user_admin_service.py) and
-the routes only translate.
+the routes only translate. The last-admin rule is about the whole set, so it is
+judged on a count taken inside the write's own transaction, with the active
+admins locked (`UserRepository.active_admins_locked`: `FOR NO KEY UPDATE` in id
+order on PostgreSQL, the `BEGIN IMMEDIATE` write lock on SQLite). Two admins
+removing each other at once queue there, and the second is refused.
 
 **Mail is a backend behind a Protocol** ([app/mail/](fastapi_backend/app/mail/)):
 `smtp` (aiosmtplib; `SMTP_HOST`, `EMAIL_FROM` required — the factory refuses to

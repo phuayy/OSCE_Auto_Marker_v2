@@ -111,6 +111,11 @@ rather than "ask another administrator" when there is none. With a second
 administrator present the same click hits the self-guard, and the second
 administrator can act on the first.
 
+Both guards are judged inside the transaction that makes the change, with the
+active administrators locked (`UserRepository.active_admins_locked`). Two
+administrators removing each other at the same moment queue there: the first
+change commits, and the second counts one administrator left and is refused.
+
 ### Delivery is best-effort at the request, never a rollback
 
 An invitation whose email bounced is still an invited account. The response
