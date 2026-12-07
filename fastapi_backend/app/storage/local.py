@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -28,6 +29,39 @@ from app.storage.base import (
     hash_path,
     mark_file_committed,
 )
+
+
+@dataclass(frozen=True)
+class PartPlan:
+    """Where every relayed part of one file belongs.
+
+    ``initiate`` hands the browser ``partSizeBytes``; part N is bytes
+    ``[(N-1) * part_size, N * part_size)`` of the declared file, the last one
+    shorter. Assembly concatenates parts in number order, so a ledger assembles
+    into the declared file only when it is exactly this plan.
+    """
+
+    size_bytes: int
+    part_size_bytes: int
+
+    @classmethod
+    def of(cls, file_record: dict[str, Any], default_part_size: int) -> "PartPlan":
+        part_size = int(file_record.get("partSizeBytes") or 0) or default_part_size
+        return cls(size_bytes=int(file_record.get("sizeBytes") or 0), part_size_bytes=part_size)
+
+    @property
+    def part_count(self) -> int:
+        return -(-self.size_bytes // self.part_size_bytes)
+
+    def length_of(self, part_number: int) -> int | None:
+        if not 1 <= part_number <= self.part_count:
+            return None
+        return min(self.part_size_bytes, self.size_bytes - (part_number - 1) * self.part_size_bytes)
+
+    def unfilled(self, parts: list[dict[str, Any]]) -> list[int]:
+        """Planned part numbers the ledger does not hold at their planned length."""
+        recorded = {int(part.get("partNumber") or 0): int(part.get("sizeBytes") or 0) for part in parts}
+        return [n for n in range(1, self.part_count + 1) if recorded.get(n) != self.length_of(n)]
 
 
 class LocalObjectStorageService:
@@ -106,25 +140,23 @@ class LocalObjectStorageService:
         if len(body) > self.settings.upload_part_size_bytes:
             raise AppError("Uploaded part exceeds configured part size.", status_code=413)
 
-        # Cumulative guard. The per-part check above bounds one request; without
-        # this, a client could declare a 1 KB file and then PUT tens of thousands
-        # of distinct part numbers, writing arbitrary gigabytes to disk before
-        # `complete` ever compares the total against the declaration. The size
-        # was already validated against MAX_VIDEO_UPLOAD_MB at initiate, so
-        # holding the transfer to it bounds the whole upload.
-        declared_size = int(file_record.get("sizeBytes") or 0)
-        if declared_size > 0:
-            other_parts_size = sum(
-                int(part.get("sizeBytes") or 0)
-                for part in file_record.get("parts") or []
-                if int(part.get("partNumber") or 0) != part_number
+        # Holding every part to its slot in the plan also bounds the disk: the
+        # ledger can never hold more than the declared size, however many part
+        # numbers a client tries.
+        plan = PartPlan.of(file_record, self.settings.upload_part_size_bytes)
+        expected_length = plan.length_of(part_number)
+        if expected_length is None:
+            raise AppError(
+                f"Part {part_number} is beyond the declared size of {plan.size_bytes} bytes "
+                f"({plan.part_count} parts of {plan.part_size_bytes} bytes).",
+                status_code=413,
             )
-            if other_parts_size + len(body) > declared_size:
-                raise AppError(
-                    f"Upload exceeds the declared size of {declared_size} bytes "
-                    f"({other_parts_size + len(body)} bytes received).",
-                    status_code=413,
-                )
+        if len(body) != expected_length:
+            raise AppError(
+                f"Part {part_number} of the {file_record.get('kind')} must be {expected_length} bytes "
+                f"({len(body)} received).",
+                status_code=400,
+            )
 
         part_path = self._part_path(str(upload["id"]), file_id, part_number)
         part_path.parent.mkdir(parents=True, exist_ok=True)
@@ -178,15 +210,8 @@ class LocalObjectStorageService:
             mark_file_committed(file_record, existing_ref, expected_size)
             return existing_ref
 
+        self._require_planned_parts(file_record)
         parts = sorted(file_record.get("parts") or [], key=lambda item: int(item.get("partNumber") or 0))
-        uploaded_size = sum(int(part.get("sizeBytes") or 0) for part in parts)
-        if uploaded_size != expected_size:
-            raise AppError(
-                f"{file_record.get('kind')} upload is incomplete ({uploaded_size}/{expected_size} bytes).",
-                status_code=400,
-            )
-        if not parts:
-            raise AppError(f"{file_record.get('kind')} upload has no parts.", status_code=400)
 
         final_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = final_path.with_name(f".{final_path.name}.{uuid4().hex}.assembling")
@@ -242,17 +267,25 @@ class LocalObjectStorageService:
         return storage_ref
 
     async def verify_received(self, upload: dict[str, Any], file_record: dict[str, Any]) -> None:
-        """Today's parts-completeness check, unchanged: exactly what ``complete``
-        used to run inline before every backend needed its own version of it."""
-        expected_size = int(file_record.get("sizeBytes") or 0)
+        self._require_planned_parts(file_record)
+
+    def _require_planned_parts(self, file_record: dict[str, Any]) -> None:
+        """The ledger is exactly the plan: every part present at its planned
+        length and nothing beyond it. A byte total is not enough — parts at the
+        wrong positions can add up to the declared size around a hole."""
+        plan = PartPlan.of(file_record, self.settings.upload_part_size_bytes)
         parts = file_record.get("parts") or []
-        uploaded_size = sum(int(part.get("sizeBytes") or 0) for part in parts)
-        if not parts:
-            raise AppError(f"{file_record.get('kind')} upload has no parts.", status_code=400)
-        if uploaded_size != expected_size:
+        unfilled = plan.unfilled(parts)
+        if unfilled:
+            shown = ", ".join(str(n) for n in unfilled[:5]) + (", ..." if len(unfilled) > 5 else "")
             raise AppError(
-                f"{file_record.get('kind')} upload is incomplete "
-                f"({uploaded_size}/{expected_size} bytes received, {len(parts)} parts).",
+                f"{file_record.get('kind')} upload is incomplete: {len(unfilled)} of "
+                f"{plan.part_count} parts missing ({shown}).",
+                status_code=400,
+            )
+        if len(parts) != plan.part_count:
+            raise AppError(
+                f"{file_record.get('kind')} upload has parts beyond its declared size.",
                 status_code=400,
             )
 

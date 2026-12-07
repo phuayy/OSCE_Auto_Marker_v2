@@ -677,8 +677,8 @@ Assembly runs as background asyncio task tracked by `BackgroundTaskRegistry` so 
 
 **What differs per backend is behind the storage protocol, never an `if` on the
 strategy in the service.** `verify_received` is the pre-commit check `complete`
-runs (local: relayed parts sum to the declared size; GCS: the object exists at
-the declared size — a direct upload has no parts). `relays_parts` tells startup
+runs (local: the part ledger is exactly the part plan, see below; GCS: the
+object exists at the declared size — a direct upload has no parts). `relays_parts` tells startup
 recovery whether an interrupted assembly can be judged from its part ledger or
 must simply be resumed (`complete_file` re-verifies the bucket object).
 `release_staging` is what a *successful* commit — or the expiry sweep of a
@@ -702,6 +702,26 @@ response was lost is simply sent again — and if a file's transfer still
 breaks, it resumes once from the server's own ledger (`GET /uploads/{id}`
 lists the parts that arrived) instead of starting the file over.
 
+**Part N has one place in the file, and the server holds the client to it.**
+`initiate` records `partSizeBytes` on each file and hands it to the browser, so
+part N is bytes `[(N-1)·partSize, N·partSize)` and only the last part is
+shorter — the split `planParts` makes. `PartPlan`
+([storage/local.py](fastapi_backend/app/storage/local.py)) is that rule:
+`put_part` refuses a part number past the declared size (413) or a body that is
+not its slot's length (400), and `verify_received` and `complete_file` accept
+only a ledger that is exactly the plan. Completeness used to be the sum of the
+part sizes, so parts 1, 3 and 4 of a file whose part 2 never arrived added up
+to the declared size and were committed as the student's video. The plan also
+bounds the disk: the ledger can never hold more than the declared size.
+
+There is no client checksum, deliberately. A `sha256` declared at initiate is
+still verified at assembly on both backends, but the browser sends none:
+WebCrypto (`crypto.subtle`) exists only in secure contexts, so it is missing on
+the plain-HTTP deployment `docs/deployment-vm.md` documents and redundant over
+HTTPS, where TLS already refuses altered bytes. GCS has no gap to close: a
+resumable session is offset-addressed and finalises only once every byte up to
+the declared size has arrived.
+
 The session row is *not* written per part. The browser renders transfer
 progress from its own tracker; the server copy is mirrored at most every
 `SESSION_UPLOAD_MIRROR_INTERVAL_SECONDS` and whenever a file completes, so a
@@ -710,9 +730,9 @@ evicted the session-index cache).
 
 **A restart during assembly resumes it.** The parts are on disk (they are only
 deleted after a commit) and `_assemble_and_dispatch` is idempotent, so startup
-recovery re-spawns it for every upload still in `assembling` whose parts sum to
-the declared sizes; only an upload with missing parts is failed, and only then
-is the user asked to send the file again. The resolved `autoProcess` is stored
+recovery re-spawns it for every upload still in `assembling` whose ledger
+passes `complete`'s own `verify_received`; only an upload with a missing part is
+failed, and only then is the user asked to send the file again. The resolved `autoProcess` is stored
 on the upload record at `complete` so the resumed run answers the same way.
 
 ---

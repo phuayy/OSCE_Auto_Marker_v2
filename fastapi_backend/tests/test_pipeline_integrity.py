@@ -311,7 +311,7 @@ def test_parallel_parts_are_all_recorded(tmp_path) -> None:
                 "sessionId": "s1",
                 "status": "initiated",
                 "expiresAt": "2099-01-01T00:00:00Z",
-                "files": [{"fileId": "f1", "kind": "video", "sizeBytes": 80, "parts": []}],
+                "files": [{"fileId": "f1", "kind": "video", "sizeBytes": 80, "partSizeBytes": 10, "parts": []}],
             }
         )
         await asyncio.gather(*(service.put_part("u1", "f1", n, b"x" * 10) for n in range(1, 9)))
