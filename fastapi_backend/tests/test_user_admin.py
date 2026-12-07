@@ -609,11 +609,11 @@ def _change_password(client, token: str, current: str, new: str = "brand-new-pas
     )
 
 
-def test_guesses_at_the_current_password_are_throttled_per_account(tmp_path) -> None:
+def test_guesses_at_the_current_password_are_throttled_per_session(tmp_path) -> None:
     """A stolen session must not be a faster password oracle than the sign-in
-    form: guesses at the current password are counted against the account, so
-    a second session for it shares the budget and the right guess is refused
-    with the rest."""
+    form, nor a way to stop the owner ending it: the stolen token's guesses are
+    throttled, while the owner's own session still changes the password, which
+    is what shuts the stolen token out."""
     client = build_test_client(tmp_path)
     limit = client.app.state.container.settings.login_rate_limit_max_attempts
     _activate_marker(client, _token(client))
@@ -621,16 +621,16 @@ def test_guesses_at_the_current_password_are_throttled_per_account(tmp_path) -> 
 
     for attempt in range(limit):
         assert _change_password(client, stolen, f"guess-number-{attempt}").status_code == 400
+    assert _change_password(client, stolen, GOOD_PASSWORD).status_code == 429
 
-    another_tab = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
-    throttled = _change_password(client, another_tab, GOOD_PASSWORD)
-    assert throttled.status_code == 429
-    assert _login(client, MARKER_EMAIL, GOOD_PASSWORD).status_code == 200
-    assert _login(client, MARKER_EMAIL, "brand-new-password-1").status_code == 401
+    owner = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
+    assert _change_password(client, owner, GOOD_PASSWORD).status_code == 200
+    assert client.get("/api/auth/me", headers=_headers(stolen)).status_code == 401
+    assert _login(client, MARKER_EMAIL, "brand-new-password-1").status_code == 200
 
 
 def test_the_password_change_throttle_spares_other_accounts_and_signing_in(tmp_path) -> None:
-    """The budget is the account's, not the address's: every request here
+    """The budget is the session's, not the address's: every request here
     comes from one client address, yet another account still changes its
     password and the throttled one still signs in."""
     client = build_test_client(tmp_path)

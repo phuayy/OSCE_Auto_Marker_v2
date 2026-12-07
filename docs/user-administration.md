@@ -48,7 +48,7 @@ the magic-link literature agrees with:
 | Judged against the account too, not only its own expiry | `UserAdminService._token_problem` — an invitation cannot activate an account that was disabled meanwhile |
 | Uniform responses on anything an outsider can call | `/password-reset/request` answers identically for known and unknown identifiers; login costs one bcrypt verify either way (a dummy hash at the configured cost factor) |
 | Per-IP rate limit on the public link endpoints | `token_rate_limiter`, separate from the login throttle |
-| A password guess costs the same wherever it is made | `password_change_rate_limiter`: changing your own password uses the login limits, counted per account, so a stolen session is no faster an oracle than the sign-in form |
+| A password guess costs the same wherever it is made | `password_change_rate_limiter`: changing your own password uses the login limits, counted per bearer token, so a stolen session is no faster an oracle than the sign-in form and cannot throttle the owner's own session |
 | After a password is set: end every other session, notify by email, sign in normally | `token_version` bump, `templates.password_changed`, no session issued by the accept/confirm endpoints |
 
 **Role-based access is a router-level dependency**, the usual FastAPI shape, with

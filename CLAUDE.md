@@ -291,7 +291,7 @@ AppContainer
  ├── mailer            EmailSender — create_email_sender(settings), or the double a test injects
  ├── login_rate_limiter FixedWindowRateLimiter
  ├── token_rate_limiter FixedWindowRateLimiter (accept-invite / password-reset endpoints)
- └── password_change_rate_limiter FixedWindowRateLimiter (own password change; login limits, per account)
+ └── password_change_rate_limiter FixedWindowRateLimiter (own password change; login limits, per bearer token)
 ```
 
 `startup(role=ContainerRole.API)` runs: config warnings -> storage layout -> **alembic upgrade head** -> revision validation -> change-tracking validation -> auth init -> **bootstrap admin** (`user_admin.startup()`: seed the first account when the table is empty, sweep spent tokens) -> legacy session migration -> rubric parse -> stale upload recovery -> job queue startup (recover + dispatch) -> background transcription-model prefetch.
@@ -1357,11 +1357,13 @@ rather than only the process that handled the request remembering it; `POST
 /api/auth/password` changes the caller's own password, ends every *other*
 session, and answers with a fresh token so the tab stays in. Its current
 password is a guess like any at the sign-in form, so it is throttled at the
-login limits, but counted per **account** in a budget of its own
-(`password_change_rate_limiter`): the token already names whose password is
-being guessed and a stolen one works from any address. A per-IP count would
-give its holder one budget per address, and would spend the sign-in budget
-of everyone behind the same address.
+login limits, but counted per **bearer token** (account + `tokenId`) in a
+budget of its own (`password_change_rate_limiter`): a stolen token works from
+any address, so a per-IP count would give its holder one budget per address
+and spend the sign-in budget of everyone behind it; and a per-account count
+would let that holder keep the owner's own session throttled, when changing
+the password is how the owner ends the stolen token. Another token takes the
+password to mint.
 
 **Authorization is a router-level dependency.** `require_admin`
 ([api/dependencies.py](fastapi_backend/app/api/dependencies.py)) is declared on
