@@ -1191,6 +1191,17 @@ connection, judged out of proportion for a single-operator deployment — from
 operator who needs to reach an internal endpoint on purpose sets
 `WEBHOOK_ALLOW_PRIVATE_URLS=true`.
 
+**The lookup never runs on the event loop.** `getaddrinfo` blocks for as long
+as the system resolver takes, so [core/network_guard.py](fastapi_backend/app/core/network_guard.py)'s
+`resolve_hostname` is a coroutine that runs it on a worker thread, and
+`validate_webhook_url` and `validate_provider_endpoint` are awaited by every
+caller: the webhook routes, each delivery attempt, `CustomProviderService.save`.
+Inline, one slow DNS server froze HTTP, the change feed and job heartbeats for
+the whole process, the failure Step 3's post-processing was moved off the loop
+for. `GuardedTransport` alone resolves synchronously: it runs inside a
+synchronous LLM request, in a scorer subprocess or under the settings Test
+probe's `asyncio.to_thread`.
+
 **Deliveries are logged, not audited.** `webhook_deliveries` is pruned to a
 bounded number of rows per subscription — the log exists so an operator can
 answer "did my endpoint get it, and what did it say", not to be a permanent
