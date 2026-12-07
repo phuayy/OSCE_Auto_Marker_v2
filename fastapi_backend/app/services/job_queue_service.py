@@ -30,6 +30,7 @@ from app.services.event_service import EventService
 from app.services.job_tasks import (
     JOB_TASK_TYPES,
     OCCUPYING_TASK_TYPES,
+    STATUS_OWNING_TASK_TYPES,
     get_task_spec,
     occupies_session,
     queue_mirrors_session_job,
@@ -142,7 +143,7 @@ class JobQueueService:
             # Only the process that owns recovery may declare sessions orphaned:
             # a Hatchet worker booting beside a live API would otherwise fail
             # sessions whose jobs are running in the other process. Runs after
-            # recovery (so requeued rows count as active) and before dispatch
+            # recovery (so requeued rows count as in progress) and before dispatch
             # (so a job that fails on claim finds its session already reconciled).
             await self.reconcile_orphaned_sessions()
         else:
@@ -155,20 +156,24 @@ class JobQueueService:
         """Fail sessions that say a job is working on them when no job row is.
 
         A session reaches ``queued``/``processing`` in three ways: the queue
-        moved it there, an inline request path (``POST /process``) set it and
-        died with the process, or a job exhausted its retries in a way that
-        never reached ``_fail_session``. In the last two cases nothing will ever
+        moved it there, an admission (``SessionMaintenanceService._admit``) set
+        ``queued`` and the process died before its job was queued, or a job
+        exhausted its retries in a way that never reached ``_fail_session``. In the last two cases nothing will ever
         write the session again — it shows "Processing…" forever, cannot be
         opened, and ``/rerun`` refuses it as in-flight. The job table is the
-        authority on "in progress"; a session claiming it without a row is
-        terminal, and saying so is what hands it back to the user.
+        authority, and only a queued or running job of a task type that owns
+        session status can move such a session: a side task (``prepare_media``,
+        ``export_clips``) never writes ``status``, and a job still waiting for
+        its upload is never dispatched. A session claiming to be in flight
+        without such a row is terminal, and saying so is what hands it back to
+        the user.
         """
-        active = await self.repository.active_session_ids()
+        driven = await self.repository.in_progress_session_ids(STATUS_OWNING_TASK_TYPES)
         orphaned: list[str] = []
         for entry in await self.sessions.list_sessions():
             status = str(entry.get("status") or "")
             session_id = str(entry.get("id") or "")
-            if status not in JOB_DRIVEN_STATUSES or not session_id or session_id in active:
+            if status not in JOB_DRIVEN_STATUSES or not session_id or session_id in driven:
                 continue
             orphaned.append(session_id)
             await self._fail_session(
@@ -183,7 +188,7 @@ class JobQueueService:
             )
         if orphaned:
             logger.warning(
-                "Startup reconciliation: %d session(s) were in flight with no active job and were marked failed: %s",
+                "Startup reconciliation: %d session(s) were in flight with no job able to move them and were marked failed: %s",
                 len(orphaned),
                 ", ".join(orphaned),
             )

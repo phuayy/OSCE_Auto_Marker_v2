@@ -11,6 +11,10 @@ terminal. ``export_clips`` is the opposite: the user is sitting in that session'
 timeline editor watching clips appear, so flipping the session to ``processing``
 would eject them, and a failed export must not bury a session whose clip list is
 still perfectly good. Those tasks report progress on their own record instead.
+The same answer decides what keeps a session in flight across a restart: only a
+job of a status-owning type can ever move a session out of ``queued`` or
+``processing``, so ``JobQueueService.reconcile_orphaned_sessions`` counts those
+and nothing else.
 
 ``prepare_media`` goes one step further: it runs *beside* the session's main
 job (``auto_crop`` or ``process_session``), so it does not even take over
@@ -105,6 +109,12 @@ OCCUPYING_TASK_TYPES: frozenset[str] = frozenset(
 )
 
 
+# Every task type whose jobs drive ``session.status`` (see the module docstring).
+STATUS_OWNING_TASK_TYPES: frozenset[str] = frozenset(
+    name for name, spec in JOB_TASK_TYPES.items() if spec.owns_session_status
+)
+
+
 def get_task_spec(task_type: str) -> JobTaskSpec:
     spec = JOB_TASK_TYPES.get(str(task_type))
     if spec is None:
@@ -126,6 +136,7 @@ def queue_owns_session_status(task_type: str) -> bool:
 __all__ = [
     "JOB_TASK_TYPES",
     "OCCUPYING_TASK_TYPES",
+    "STATUS_OWNING_TASK_TYPES",
     "JobTaskSpec",
     "get_task_spec",
     "occupies_session",

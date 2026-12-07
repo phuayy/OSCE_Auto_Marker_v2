@@ -240,17 +240,15 @@ class JobRepository:
             )
             return _to_job_dict(row) if row is not None else None
 
-    async def active_session_ids(self) -> set[str]:
-        """Sessions that some job row still intends to run.
-
-        The startup reconciliation compares this against sessions whose status
-        claims a job is working on them; a session in that state with no row
-        here has nothing left that could ever move it.
-        """
+    async def in_progress_session_ids(self, task_types: Collection[str]) -> set[str]:
+        """Sessions with a queued or running job of one of ``task_types``."""
         async with self.database.session() as db:
             rows = await db.scalars(
                 select(JobRecord.session_id)
-                .where(JobRecord.status.in_(sorted(ACTIVE_JOB_STATUSES)))
+                .where(
+                    JobRecord.task_type.in_(sorted(task_types)),
+                    JobRecord.status.in_(sorted(IN_PROGRESS_JOB_STATUSES)),
+                )
                 .distinct()
             )
             return {str(session_id) for session_id in rows}
