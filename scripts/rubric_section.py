@@ -27,9 +27,14 @@ _PAGE_MARKER_RE = re.compile(r"\[page\s*\d+\]", flags=re.IGNORECASE)
 _REFERENCES_RE = re.compile(r"\breferences?\s*:", flags=re.IGNORECASE)
 
 # Words that turn the flag right after them into its opposite: "non-critical",
-# "non critical", "not essential", "not a must-pass item", "isn't mandatory".
+# "non critical", "not essential", "not a must-pass item", "isn't mandatory",
+# "not considered critical". Only linking words may sit between "not" and the
+# flag: in "Does not use jargon [CRITICAL CRITERIA]" the "not" is the
+# criterion's own wording, and the tag still stands.
 _NEGATION_BEFORE_FLAG_RE = re.compile(
-    r"(?:\bnon[\s-]*|(?:\bnot|n['\u2019]t)\s+(?:[a-z]+\s+){0,2})$", flags=re.IGNORECASE
+    r"(?:\bnon[\s-]*|(?:\bnot|n['\u2019]t)\s+"
+    r"(?:(?:a|an|the|be|been|being|considered|deemed|regarded|treated|classed|classified|as)\s+){0,2})$",
+    flags=re.IGNORECASE,
 )
 _NEGATION_LOOKBEHIND_CHARS = 40
 

@@ -167,6 +167,22 @@ def test_the_deterministic_parser_reads_a_negated_tag_as_not_critical(tmp_path: 
     assert [c["is_critical"] for c in rubric.criteria] == [False, True, False]
 
 
+@pytest.mark.parametrize(
+    "first_item",
+    [
+        "Does not use jargon [CRITICAL CRITERIA]",
+        "Must not prescribe penicillin critical criteria",
+        "Doesn't reassure falsely [CRITICAL CRITERIA]",
+    ],
+)
+def test_a_criterion_worded_as_a_prohibition_keeps_its_tag(tmp_path: Path, first_item: str) -> None:
+    """"not" in the criterion's own wording is what the student must avoid,
+    not a negation of the tag after it."""
+    rubric = case_study_rubric.load_case_study_rubric(deterministic_case(tmp_path, first_item))
+
+    assert [c["is_critical"] for c in rubric.criteria] == [True, True, False]
+
+
 def test_a_heading_naming_non_critical_criteria_does_not_unflag_the_tagged_item_above_it(tmp_path: Path) -> None:
     """The parser reads everything up to the next number as one item, so a
     section heading lands on the item before it. A negated marker there must
