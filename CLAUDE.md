@@ -2447,7 +2447,14 @@ Five properties the design rests on:
   (`app.llm.custom.redact_connection_secrets` strips those three fields
   otherwise). The admin-only write routes, and the settings screen's own edit
   form re-reading through the same GET as an admin, still get the connection
-  verbatim — that form has to pre-fill itself from it.
+  verbatim — that form has to pre-fill itself from it. The base URL is not one of those
+  places: it is public shape, shown to every marker as `baseUrl` / `resolvedBaseUrl`, so `from_raw` refuses a user
+  name, password, query string or fragment in it, judged with the
+  placeholders filled in (a query never worked there anyway: both adapters
+  append their path to it). A login goes in `extraHeaders` as an
+  `Authorization` header, a parameter in `extraQuery`. A row stored before
+  the rule is skipped by the catalogue with a warning that names the
+  provider, not the URL.
 
 Deleting a custom provider removes its stored key with it — an orphaned
 ciphertext row is a credential nothing can use and nothing will ever rotate.
