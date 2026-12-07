@@ -2576,7 +2576,10 @@ owns it for both rubric kinds.
   passages are found from the label's rarest words and capped per label, so the
   check stays fast and fails closed on adversarial text). A `critical` flag is
   accepted only when the document carries a critical marker (`critical`,
-  `essential`, `mandatory`, `must-pass`) on the same item; otherwise it is
+  `essential`, `mandatory`, `must-pass`) on the same item, from its own number
+  to the next item or the end of its line, and does not negate it ("non-critical",
+  "not essential": `rubric_section.affirmed_flags`, the rule the deterministic
+  `[CRITICAL CRITERIA]` reader shares); otherwise it is
   downgraded to non-critical and a warning is recorded in the provenance
   `warnings` — a critical "No" fails the whole sheet, so the model cannot
   assert it alone. Ungrounded criteria trigger a repair re-prompt (at most 2), then are
