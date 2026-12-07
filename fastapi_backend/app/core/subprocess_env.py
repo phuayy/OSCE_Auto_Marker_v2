@@ -119,6 +119,10 @@ CREDENTIAL_WORDS: frozenset[str] = frozenset(
     }
 )
 
+# Settings that carry a credential word but no credential: each switches a
+# library's use of a stored token off.
+NOT_CREDENTIALS: frozenset[str] = frozenset({"HF_HUB_DISABLE_IMPLICIT_TOKEN"})
+
 
 def inherited_env() -> dict[str, str]:
     """The subset of this process's environment every subprocess may inherit.
@@ -130,7 +134,7 @@ def inherited_env() -> dict[str, str]:
     inherited: dict[str, str] = {}
     for name, value in os.environ.items():
         upper = name.upper()
-        if not CREDENTIAL_WORDS.isdisjoint(upper.split("_")):
+        if upper not in NOT_CREDENTIALS and not CREDENTIAL_WORDS.isdisjoint(upper.split("_")):
             continue
         if upper in INHERITED_NAMES or upper.startswith(INHERITED_PREFIXES):
             inherited[name] = value

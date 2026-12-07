@@ -195,3 +195,16 @@ def test_command_runner_child_sees_the_hf_token_only_when_the_caller_forwards_it
 
     assert withheld == {"token": None, "home": str(tmp_path / "hf")}
     assert forwarded == {"token": "hf_resolved", "home": str(tmp_path / "hf")}
+
+
+def test_a_switch_named_after_the_token_it_turns_off_is_inherited(monkeypatch) -> None:
+    """HF_HUB_DISABLE_IMPLICIT_TOKEN holds no credential; it stops the hub
+    client sending the token stored under HF_HOME, so withholding it would
+    send that token again."""
+    monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    monkeypatch.setenv("HF_TOKEN", "hf_should_not_leak")
+
+    env = inherited_env()
+
+    assert env.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") == "1"
+    assert "HF_TOKEN" not in env
