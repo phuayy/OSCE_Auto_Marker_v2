@@ -278,9 +278,30 @@ class AssessmentRepository:
         # taken at scoring time, so a write path that bypassed the rename
         # cascade (or a session older than it) cannot show a stale name.
         live = aliased(SessionRecord)
+        # Columns, not entities: each of the four tables carries a whole JSON
+        # document (score sheets, session payloads) that no analytics row
+        # returns, and this reads up to MAX_RESULT_ROWS of them in one go.
         async with self.database.session() as db_session:
             rows = await db_session.execute(
-                select(AssessmentResultRecord, AssessmentSessionRecord, StudentRecord, SessionRecord, live.name)
+                select(
+                    AssessmentSessionRecord.id,
+                    AssessmentSessionRecord.session_name,
+                    AssessmentSessionRecord.workflow,
+                    AssessmentSessionRecord.parent_session_id,
+                    AssessmentSessionRecord.created_at,
+                    StudentRecord.id.label("student_id"),
+                    StudentRecord.display_name.label("student_name"),
+                    AssessmentResultRecord.result_type,
+                    AssessmentResultRecord.status,
+                    AssessmentResultRecord.score_total,
+                    AssessmentResultRecord.score_max,
+                    AssessmentResultRecord.pass_fail,
+                    SessionRecord.id.label("root_id"),
+                    SessionRecord.name.label("root_name"),
+                    SessionRecord.created_at.label("root_created_at"),
+                    live.name.label("live_name"),
+                )
+                .select_from(AssessmentResultRecord)
                 .join(
                     AssessmentSessionRecord,
                     AssessmentResultRecord.assessment_session_id == AssessmentSessionRecord.id,
@@ -293,63 +314,55 @@ class AssessmentRepository:
             )
             return [
                 {
-                    "sessionId": assessment.id,
-                    "sessionName": self._live_name(live_name, assessment),
-                    "studentId": student.id,
-                    "studentName": self._student_name(student, assessment, live_name),
-                    "resultType": result.result_type,
-                    "status": result.status,
-                    "scoreTotal": result.score_total,
-                    "scoreMax": result.score_max,
-                    "passFail": result.pass_fail,
-                    "workflow": assessment.workflow,
-                    "parentSessionId": assessment.parent_session_id,
-                    "createdAt": assessment.created_at.isoformat() if assessment.created_at else None,
-                    **self._root_session_fields(assessment, root),
+                    "sessionId": row.id,
+                    "sessionName": row.live_name or row.session_name,
+                    "studentId": row.student_id,
+                    "studentName": self._student_name(row),
+                    "resultType": row.result_type,
+                    "status": row.status,
+                    "scoreTotal": row.score_total,
+                    "scoreMax": row.score_max,
+                    "passFail": row.pass_fail,
+                    "workflow": row.workflow,
+                    "parentSessionId": row.parent_session_id,
+                    "createdAt": row.created_at.isoformat() if row.created_at else None,
+                    **self._root_session_fields(row),
                 }
-                for result, assessment, student, root, live_name in rows.all()
+                for row in rows.all()
             ]
 
     @staticmethod
-    def _live_name(live_name: str | None, assessment: AssessmentSessionRecord) -> str | None:
-        return live_name or assessment.session_name
-
-    @classmethod
-    def _student_name(
-        cls, student: StudentRecord, assessment: AssessmentSessionRecord, live_name: str | None,
-    ) -> str:
+    def _student_name(row: Any) -> str:
         """The student's name, following the session name only while derived from it.
 
         A display name equal to the scoring-time session name was derived from
         it (an explicit student name never is), so it tracks the live name too.
         """
-        if live_name and student.display_name == assessment.session_name:
-            return live_name
-        return student.display_name
+        if row.live_name and row.student_name == row.session_name:
+            return row.live_name
+        return row.student_name
 
     @staticmethod
-    def _root_session_fields(
-        assessment: AssessmentSessionRecord,
-        root: SessionRecord | None,
-    ) -> dict[str, Any]:
+    def _root_session_fields(row: Any) -> dict[str, Any]:
         """The recording an assessment row belongs to, for grouping.
 
-        ``root`` is the live ``sessions`` row for the parent (a clip child) or
-        for the assessment's own id (a standard session); ``None`` when that
-        row is gone. A standard session with no live row still has a name —
-        the snapshot ``session_name`` — but a child with no parent row does
-        not, and reporting the child's own name there would let one clip pose
-        as a whole recording.
+        ``row`` carries the live ``sessions`` columns for the parent (a clip
+        child) or for the assessment's own id (a standard session) as
+        ``root_id`` / ``root_name`` / ``root_created_at``; ``root_id`` is
+        ``None`` when that row is gone. A standard session with no live row
+        still has a name — the snapshot ``session_name`` — but a child with no
+        parent row does not, and reporting the child's own name there would let
+        one clip pose as a whole recording.
         """
-        is_child = bool(assessment.parent_session_id)
-        if root is not None:
-            name = root.name
-            created_at = root.created_at
+        is_child = bool(row.parent_session_id)
+        if row.root_id is not None:
+            name = row.root_name
+            created_at = row.root_created_at
         else:
-            name = None if is_child else assessment.session_name
-            created_at = None if is_child else assessment.created_at
+            name = None if is_child else row.session_name
+            created_at = None if is_child else row.created_at
         return {
-            "rootSessionId": assessment.parent_session_id or assessment.id,
+            "rootSessionId": row.parent_session_id or row.id,
             "rootSessionName": name,
             "rootSessionCreatedAt": created_at.isoformat() if created_at else None,
         }
