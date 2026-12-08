@@ -300,3 +300,13 @@ def test_without_the_header_initiate_is_charged_as_before(tmp_path):
     token = _token(client)
     assert _initiate(client, token).status_code == 201
     assert _initiate(client, token).status_code == 429
+
+
+def test_a_spent_batch_whose_last_initiate_is_in_flight_stays_releasable():
+    store = allowances(max_open_per_user=2)
+    batch = store.open("a", 2)
+    store.consume("a", batch.batch_id)
+    store.consume("a", batch.batch_id)  # last unit: the initiate has not settled yet
+    store.open("a", 2)  # another batch opens meanwhile
+    store.release("a", batch.batch_id)  # the in-flight initiate fails
+    store.consume("a", batch.batch_id)  # the refund was honoured

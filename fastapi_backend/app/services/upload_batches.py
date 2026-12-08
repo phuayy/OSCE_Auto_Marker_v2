@@ -74,17 +74,20 @@ class UploadBatchAllowances:
         with self._lock:
             now = self._clock()
             self._prune_locked(now)
-            # A fully spent batch is only kept so a stray extra initiate gets a
-            # clear message; it must not count against the open-batch cap, or a
-            # finished morning would block the afternoon's batch.
-            open_batches = [a for a in self._by_user.get(user_id, []) if a.remaining > 0]
+            # A fully spent batch does not count against the open-batch cap, or a
+            # finished morning would block the afternoon's batch. It is still
+            # kept until it expires: its last unit may belong to an initiate
+            # still in flight, and when that fails `release` must find the
+            # batch to give the unit back.
+            held = self._by_user.get(user_id, [])
+            open_batches = [a for a in held if a.remaining > 0]
             if len(open_batches) >= self._max_open:
                 raise AppError(
                     f"You already have {self._max_open} batches open. Finish one before starting another.",
                     status_code=429,
                 )
             allowance = _Allowance(secrets.token_hex(16), count, count, now + self._ttl)
-            self._by_user[user_id] = [*open_batches, allowance]
+            self._by_user[user_id] = [*held, allowance]
             return self._view(allowance)
 
     def consume(self, user_id: str, batch_id: str) -> None:
