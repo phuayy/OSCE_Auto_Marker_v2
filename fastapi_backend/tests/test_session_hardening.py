@@ -3,6 +3,8 @@ import json
 from pathlib import Path
 
 import pytest
+
+from app.core.exceptions import SessionNameConflictError
 from app.core.artifacts import artifact_metadata, read_artifact_payload
 from app.core.config import Settings
 from app.core.exceptions import StaleSessionError
@@ -39,7 +41,7 @@ def test_parallel_named_creates_across_connections_are_unique(tmp_path):
             assert len(names) == 12
             assert all(len(name) <= 80 for name in names)
             assert "A" * 78 + " 2" in names
-            with pytest.raises(FileExistsError):
+            with pytest.raises(SessionNameConflictError):
                 await first.rename_session("1", rows[0]["name"])
         finally:
             await first_db.engine.dispose()
@@ -53,6 +55,7 @@ def test_name_backfill_and_rename_preserve_outputs_without_full_scan(tmp_path):
         try:
             output = {"scores": {"payload": {"large": "x" * 100_000}}}
             await service.write({"id": "s1", "outputs": output, "files": {"video": {"originalName": "Station.mp4"}}})
+            await service.backfill_missing_names()
             index = await service.list_sessions()
             assert index[0]["name"] == "Station"
             stale = await service.read("s1")

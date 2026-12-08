@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.database.models import (
     AssessmentCriterionRecord,
@@ -273,24 +274,29 @@ class AssessmentRepository:
         completion shows in the filter without a re-run.
         """
         root_id = func.coalesce(AssessmentSessionRecord.parent_session_id, AssessmentSessionRecord.id)
+        # The scored session's own live row: its name outranks the snapshot
+        # taken at scoring time, so a write path that bypassed the rename
+        # cascade (or a session older than it) cannot show a stale name.
+        live = aliased(SessionRecord)
         async with self.database.session() as db_session:
             rows = await db_session.execute(
-                select(AssessmentResultRecord, AssessmentSessionRecord, StudentRecord, SessionRecord)
+                select(AssessmentResultRecord, AssessmentSessionRecord, StudentRecord, SessionRecord, live.name)
                 .join(
                     AssessmentSessionRecord,
                     AssessmentResultRecord.assessment_session_id == AssessmentSessionRecord.id,
                 )
                 .join(StudentRecord, AssessmentSessionRecord.student_id == StudentRecord.id)
                 .outerjoin(SessionRecord, SessionRecord.id == root_id)
+                .outerjoin(live, live.id == AssessmentSessionRecord.id)
                 .order_by(AssessmentSessionRecord.created_at.desc())
                 .limit(self.MAX_RESULT_ROWS)
             )
             return [
                 {
                     "sessionId": assessment.id,
-                    "sessionName": assessment.session_name,
+                    "sessionName": self._live_name(live_name, assessment),
                     "studentId": student.id,
-                    "studentName": student.display_name,
+                    "studentName": self._student_name(student, assessment, live_name),
                     "resultType": result.result_type,
                     "status": result.status,
                     "scoreTotal": result.score_total,
@@ -301,8 +307,25 @@ class AssessmentRepository:
                     "createdAt": assessment.created_at.isoformat() if assessment.created_at else None,
                     **self._root_session_fields(assessment, root),
                 }
-                for result, assessment, student, root in rows.all()
+                for result, assessment, student, root, live_name in rows.all()
             ]
+
+    @staticmethod
+    def _live_name(live_name: str | None, assessment: AssessmentSessionRecord) -> str | None:
+        return live_name or assessment.session_name
+
+    @classmethod
+    def _student_name(
+        cls, student: StudentRecord, assessment: AssessmentSessionRecord, live_name: str | None,
+    ) -> str:
+        """The student's name, following the session name only while derived from it.
+
+        A display name equal to the scoring-time session name was derived from
+        it (an explicit student name never is), so it tracks the live name too.
+        """
+        if live_name and student.display_name == assessment.session_name:
+            return live_name
+        return student.display_name
 
     @staticmethod
     def _root_session_fields(

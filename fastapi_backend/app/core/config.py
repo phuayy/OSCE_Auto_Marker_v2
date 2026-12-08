@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.core.env import read_bool_env, read_csv_env, read_float_env, read_int_env
+from app.domain.session_names import SESSION_NAME_MAX_LENGTH
 from app.pipeline.audio_filters import validate_filter_chain
 from app.database.db_url import (
     POSTGRES_SCHEMES,
@@ -435,7 +436,7 @@ class Settings:
     # Max number of per-session event states retained in memory; idle (no-client)
     # states are evicted once this is exceeded.
     sse_max_tracked_sessions: int = read_int_env("SSE_MAX_TRACKED_SESSIONS", 1000)
-    session_name_max_length: int = 80
+    session_name_max_length: int = SESSION_NAME_MAX_LENGTH
     storage_backend: str = os.getenv("STORAGE_BACKEND", "local").strip().lower() or "local"
     object_prefix: str = os.getenv("OBJECT_PREFIX", "").strip().strip("/")
     # --- Google Cloud Storage backend (STORAGE_BACKEND=gcs) -----------------

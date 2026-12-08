@@ -516,10 +516,16 @@ class SessionRecord(Base):
         Index("idx_sessions_created_at", "created_at"),
         Index("idx_sessions_created_id", "created_at", "id"),
         Index("idx_sessions_created_by", "created_by"),
+        # Name uniqueness is the database's to enforce (NULLs may repeat).
+        Index("uq_sessions_name_key", "name_key", unique=True),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     name: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # ``session_name_key(name)`` (NFC, whitespace collapsed, casefolded); null
+    # when the session has no name. Written only by SessionRepository, always
+    # beside ``name``.
+    name_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     status: Mapped[str] = mapped_column(String(40), nullable=False, default="uploaded")
     parent_session_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # The account that created the row — the uploader, or whoever queued a

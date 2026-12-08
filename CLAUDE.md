@@ -101,7 +101,8 @@ OSCE-AI-FYP/
 │   │       ├── 0011_user_settings.py            # per-account overrides of the seven user-scoped keys (see Two-tier settings)
 │   │       ├── 0012_upload_records.py           # UploadRecord table (see Session storage lifecycle contracts)
 │   │       ├── 0013_upload_admission_index.py   # index behind require_expensive_operation's admission query
-│   │       └── 0017_communication_rubric_versions.py # the communication rubric's version history (one active row)
+│   │       ├── 0017_communication_rubric_versions.py # the communication rubric's version history (one active row)
+│   │       └── 0018_sessions_name_key.py        # sessions.name_key + unique index; dedupes legacy names (oldest keeps)
 │   └── app/
 │       ├── main.py             # FastAPI app, middleware, startup/shutdown
 │       ├── core/
@@ -934,6 +935,27 @@ string used as a `status` value, a `status` comparison or a `status in {...}`
 membership test. It is what caught the job queue writing `"processing"` onto a
 session, the since-removed single-shot upload route's `"uploaded"`, and the
 upload-file records in `app/storage/` that predate `UploadStatus`.
+
+**A session's name: one rule, one transaction, every copy.** What a name
+is lives in [domain/session_names.py](fastapi_backend/app/domain/session_names.py)
+(NFC, whitespace runs collapsed, trimmed, `SESSION_NAME_MAX_LENGTH` = 80,
+control/format characters refused; the comparison key is the casefold) and is
+mirrored in [lib/sessionName.js](src/lib/sessionName.js); both are pinned to
+`test/fixtures/session_names.json`. Uniqueness is the database's job: a unique
+index on `sessions.name_key` (revision `0018`), not a scan of every name under a
+lock. `PATCH /api/sessions/{id}/name` runs `SessionRepository.rename` in one
+`unit_of_work` that updates the row, every clip child still named
+`"<old name> - …"` (a child renamed by hand is left alone),
+`assessment_sessions.session_name` and a `students.display_name` that was
+derived from the old name; any collision rolls all of it back as
+`SessionNameConflictError` (409, naming the colliding name). A clip-label
+rename follows into that clip's child the same way (a collision there keeps the
+label and logs). Analytics prefers the live `sessions.name` over the snapshot.
+Reads never write: unnamed legacy rows are named once at API startup
+(`SessionService.backfill_missing_names`) and get a read-time fallback
+otherwise. In the browser, [lib/sessionRename.js](src/lib/sessionRename.js)
+makes the server name win whenever a row is not being edited, reverts a refused
+rename with an inline error, and the field is read-only for non-owners.
 
 **Who created a session.** Every session records its creator as a
 **snapshot** — `payload.createdBy = {userId, username, displayName}` as the

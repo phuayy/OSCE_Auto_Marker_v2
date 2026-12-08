@@ -3,19 +3,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from pathlib import Path
 from typing import Any, Callable
 
 from app.core.artifacts import read_artifact_payload
 from app.core.config import Settings
 from app.core.exceptions import AppError, StaleSessionError
-from app.core.utils import normalize_session_name, parse_iso, session_name_key
+from app.core.utils import parse_iso
+from app.domain.session_names import (
+    fallback_session_name,
+    normalize_session_name,
+    session_name_key,
+    validate_session_name,
+)
 from app.core.versioned_cache import VersionedCache
 from app.core.session_cursor import decode_cursor, encode_cursor
 from app.domain.actors import PROVENANCE_KEY, provenance_of
 from app.domain.constants import SESSION_NAME_ADJECTIVES, SESSION_NAME_NOUNS
 from app.domain.sessions import validate_session_payload
-from app.repositories.session_repository import SessionEntry, SessionRepository
+from app.repositories.session_repository import RenameResult, SessionEntry, SessionRepository
 from app.services.change_feed_service import ChangeFeedService
 
 logger = logging.getLogger(__name__)
@@ -111,7 +116,15 @@ class SessionService:
             session, allocate_name=lambda used: self.reserve_unique_session_name(used, preferred_name),
         )
 
-    async def ensure_names_for_index(self, entries: list[SessionEntry]) -> tuple[list[SessionEntry], set[str]]:
+    async def backfill_missing_names(self) -> int:
+        """Name every legacy session that has no name. Startup only (API role):
+        reads never write. Returns how many rows were named."""
+        entries = await self.repository.read_name_entries()
+        before = {str(entry.session["id"]): entry.session.get("name") for entry in entries}
+        ordered, _used = await self._reconcile_names(entries)
+        return sum(1 for entry in ordered if entry.session.get("name") != before[str(entry.session["id"])])
+
+    async def _reconcile_names(self, entries: list[SessionEntry]) -> tuple[list[SessionEntry], set[str]]:
         used_keys: set[str] = set()
         reserved_keys = {session_name_key(entry.session.get("name")) for entry in entries}
         changed: list[tuple[SessionEntry, str | None]] = []
@@ -134,7 +147,7 @@ class SessionService:
             # (the colliding name itself, the uploaded video's file name, or the
             # creation date) so reserve_unique_session_name suffixes it instead
             # of inventing a random one.
-            preferred = current_name or self._derive_fallback_name(entry.session)
+            preferred = current_name or fallback_session_name(entry.session)
             previous_name = entry.session.get("name")
             entry.session["name"] = self.reserve_unique_session_name(used_keys | reserved_keys, preferred)
             used_keys.add(session_name_key(entry.session["name"]))
@@ -146,25 +159,8 @@ class SessionService:
                 for entry, previous_name in changed
             )
         )
-        ordered.reverse()  # callers (list_sessions, ensure_session_name) expect newest-first
+        ordered.reverse()  # callers expect newest-first
         return ordered, used_keys
-
-    @staticmethod
-    def _derive_fallback_name(session: dict[str, Any]) -> str:
-        """Deterministic display name for a session that has none: the uploaded
-        video's original file name (without extension), else the creation date."""
-        video = (session.get("files") or {}).get("video") or {}
-        stem = Path(str(video.get("originalName") or "")).stem.strip()
-        if stem:
-            return stem
-        created = parse_iso(session.get("createdAt"))
-        return f"Session {created.strftime('%Y-%m-%d %H:%M')}" if created else ""
-
-    async def ensure_session_name(self, session_id: str, session: dict[str, Any]) -> dict[str, Any]:
-        if session.get("name"):
-            return session
-        await self.ensure_names_for_index(await self.repository.read_name_entries())
-        return await self.read(session_id)
 
     async def list_page(
         self, *, limit: int = 200, cursor: str | None = None,
@@ -179,9 +175,6 @@ class SessionService:
 
         async def build() -> dict[str, Any]:
             rows = await self.repository.read_index_projection(**query)
-            if self._needs_name_backfill(rows):
-                await self.ensure_names_for_index(await self.repository.read_name_entries())
-                rows = await self.repository.read_index_projection(**query)
             has_more = len(rows) > limit
             page = rows[:limit]
             return {"sessions": page, "nextCursor": encode_cursor(page[-1]) if has_more else None}
@@ -215,29 +208,22 @@ class SessionService:
         )
 
     async def _build_session_index(self) -> list[dict[str, Any]]:
-        projections = await self.repository.read_index_projection()
-        if not self._needs_name_backfill(projections):
-            return projections
-
-        await self.ensure_names_for_index(await self.repository.read_name_entries())
         return await self.repository.read_index_projection()
 
-    @staticmethod
-    def _needs_name_backfill(projections: list[dict[str, Any]]) -> bool:
-        seen: set[str] = set()
-        for projection in projections:
-            key = session_name_key(projection.get("name"))
-            if not key or key in seen:
-                return True
-            seen.add(key)
-        return False
-
     async def rename_session(self, session_id: str, next_name: str) -> dict[str, Any]:
-        next_name_raw = normalize_session_name(next_name)[: self.settings.session_name_max_length]
-        if not next_name_raw:
-            raise ValueError("Session name is required.")
-        await self.repository.rename(str(session_id), next_name_raw)
-        return await self.read(session_id)
+        session, _result = await self.rename_session_detailed(session_id, next_name)
+        return session
+
+    async def rename_session_detailed(self, session_id: str, next_name: str) -> tuple[dict[str, Any], RenameResult]:
+        """Validate, rename atomically (children and snapshots included), read once.
+
+        ``ValueError`` (422) for a blank or control-character name;
+        ``SessionNameConflictError`` (409) and ``SessionNotFoundError`` (404)
+        come from the repository.
+        """
+        name = validate_session_name(next_name)
+        result = await self.repository.rename(str(session_id), name)
+        return await self.read(session_id), result
 
     def reserve_unique_session_name(self, used_keys: set[str], preferred_name: str = "") -> str:
         base_preferred = normalize_session_name(preferred_name)[: self.settings.session_name_max_length]
@@ -348,7 +334,7 @@ class SessionService:
         clips = outputs.get("videoClips")
         return {
             "id": session.get("id"),
-            "name": session.get("name") or None,
+            "name": session.get("name") or fallback_session_name(session) or None,
             "createdAt": session.get("createdAt"),
             "status": session.get("status"),
             "workflow": session.get("workflow"),

@@ -117,3 +117,23 @@ class SessionWriteContractError(AppError):
             retryable=False,
         )
         self.session_id = session_id
+
+
+class SessionNotFoundError(AppError):
+    """No session has this id (404)."""
+
+    def __init__(self, session_id: str | None = None) -> None:
+        super().__init__("Session not found.", status_code=404)
+        self.session_id = session_id
+
+
+class SessionNameConflictError(AppError):
+    """Another session already holds this name, compared by ``session_name_key`` (409).
+
+    ``name`` is the name that collided: for a cascading rename it can be a
+    clip child's new name rather than the one the caller asked for.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f'A session named "{name}" already exists.', status_code=409, retryable=False)
+        self.name = name

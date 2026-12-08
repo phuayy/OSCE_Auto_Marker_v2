@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.domain.enums import SegmentationMethod, UploadFileKind, Workflow
+from app.domain.session_names import SESSION_NAME_MAX_LENGTH, normalize_session_name  # noqa: F401
 from app.pipeline import person_presets
 from app.pipeline import region_focus
 
@@ -147,11 +148,6 @@ class InitiateUploadFile(BaseModel):
         return cleaned
 
 
-# Matches Settings.session_name_max_length — the service truncates to this, so
-# accepting more here would just truncate silently at a different layer.
-SESSION_NAME_MAX_LENGTH = 80
-
-
 class UploadMetadataMixin(BaseModel):
     """Validated upload metadata for the chunked upload's ``initiate`` call.
 
@@ -190,8 +186,7 @@ class UploadMetadataMixin(BaseModel):
     def trim_session_name(cls, value: Any) -> str | None:
         if value in {None, ""}:
             return None
-        cleaned = str(value).strip()[:SESSION_NAME_MAX_LENGTH]
-        return cleaned or None
+        return normalize_session_name(value) or None
 
     @field_validator("corpusId", mode="before")
     @classmethod

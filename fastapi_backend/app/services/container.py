@@ -231,6 +231,11 @@ class AppContainer:
             # process seeds, and a worker never verifies a token.
             await self.user_admin.startup()
             await self.sessions.migrate_legacy_sessions()
+            try:
+                # Reads never write, so a legacy unnamed row is named here, once.
+                await self.sessions.backfill_missing_names()
+            except Exception:
+                logger.warning("Could not backfill missing session names.", exc_info=True)
             await self.async_uploads.repository.migrate_legacy()
             await self.corpora.seed_defaults()
             await self.rubrics.ensure_parsed()

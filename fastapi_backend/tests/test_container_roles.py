@@ -196,3 +196,35 @@ def test_hatchet_task_reuses_the_container_the_worker_bound(tmp_path: Path) -> N
         assert asyncio.run(hatchet_tasks.get_worker_container()) is sentinel
     finally:
         hatchet_tasks.bind_worker_container(None)
+
+
+def test_session_name_backfill_runs_for_the_api_only(tmp_path: Path, monkeypatch) -> None:
+    ran: list[str] = []
+
+    async def run(role: ContainerRole) -> None:
+        container = create_container(_settings(tmp_path / role.value, job_queue_backend="local"))
+        _Calls(container, monkeypatch)
+
+        async def backfill() -> int:
+            ran.append(role.value)
+            return 0
+
+        monkeypatch.setattr(container.sessions, "backfill_missing_names", backfill)
+        await _boot(container, role)
+
+    asyncio.run(run(ContainerRole.WORKER))
+    assert ran == []
+    asyncio.run(run(ContainerRole.API))
+    assert ran == [ContainerRole.API.value]
+
+
+def test_session_name_backfill_failure_does_not_block_boot(tmp_path: Path, monkeypatch) -> None:
+    container = create_container(_settings(tmp_path, job_queue_backend="local"))
+    calls = _Calls(container, monkeypatch)
+
+    async def boom() -> int:
+        raise RuntimeError("db hiccup")
+
+    monkeypatch.setattr(container.sessions, "backfill_missing_names", boom)
+    asyncio.run(_boot(container, ContainerRole.API))
+    assert "expiry_sweep" in calls.names
