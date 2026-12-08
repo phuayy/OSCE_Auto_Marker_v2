@@ -65,8 +65,13 @@ class FakeJobs:
     def __init__(self) -> None:
         self.enqueued: list[tuple[str, str, dict[str, Any]]] = []
         self.repository = FakeJobRepository()
+        self.enqueue_error: Exception | None = None
 
     async def enqueue(self, session_id: str, task_type: str, payload: dict[str, Any] | None = None):
+        if self.enqueue_error is not None:
+            raise self.enqueue_error
+        # The real enqueue asks again under its own lock.
+        await self.ensure_session_unoccupied(session_id)
         self.enqueued.append((session_id, task_type, payload or {}))
         job = {
             "id": f"job-{len(self.enqueued)}",

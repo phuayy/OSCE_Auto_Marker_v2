@@ -583,6 +583,16 @@ footage it is replacing. Once the new cut is durable the old file is deleted —
 unless a child session's video still is that file, the same rule
 `_prune_stale_plan_dirs` applies to whole plan directories.
 
+**A failed start never leaves an export record behind.** Export and recrop
+each write their `clipExport` plan before the job exists, one request at a time
+per session (`ClipService._export_locks`, from the occupancy check to the job id
+being attached). If the enqueue then fails — the queue is down, or it refused
+under its own lock — `_enqueue_export` marks that record `failed` with the
+reason (guarded on it still being the record this request wrote) and answers a
+retryable 503, so the editor never watches an export no job will run. Whether an
+export is live is decided by the job rows alone (`ensure_session_unoccupied`);
+a `clipExport` record is progress, not a claim.
+
 The export job deliberately does **not** own `session.status` (see
 `app/services/job_tasks.py`). The user sits inside the timeline editor while
 clips are cut, and flipping the session to `processing` would eject them — the
