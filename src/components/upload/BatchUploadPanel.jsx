@@ -3,7 +3,9 @@ import { UploadCloud, Wand2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
-import { ITEM_STATUS, formatFileSize } from '@/lib/batchUpload';
+import { ITEM_STATUS } from '@/lib/batchUpload';
+import { formatFileSize } from '@/lib/uploadPreview';
+import UploadProbeNotice from '@/components/upload/UploadProbeNotice.jsx';
 
 const STATUS_LABEL = {
   [ITEM_STATUS.WAITING]: 'Waiting',
@@ -51,6 +53,13 @@ function BatchRow({ item, caseStudySize, locked, onRename, onRemove }) {
       </div>
       <div className="mt-1 truncate text-xs text-slate-500">{item.file.name}</div>
       {active ? <Progress className="mt-2" value={total > 0 ? (item.bytes / total) * 100 : 0} label={`Upload progress for ${item.file.name}`} /> : null}
+      {active && item.uploadId ? (
+        // The same early look at the video's head the single upload shows; it
+        // says nothing unless it finds something (no audio, will be converted).
+        <div className="mt-2">
+          <UploadProbeNotice uploadId={item.uploadId} />
+        </div>
+      ) : null}
       {item.note ? <p className="mt-1 text-xs text-slate-500" role="status">{item.note}</p> : null}
       {item.error ? <p className="mt-1 text-xs text-rose-700">{item.error}</p> : null}
     </li>
@@ -110,7 +119,9 @@ export function BatchUploadPanel({ batch, caseStudy }) {
         <UploadCloud className="h-6 w-6" aria-hidden="true" />
         <span className="text-sm font-medium">Choose recordings, or drop them here</span>
         <span className="text-xs text-slate-500">
-          Up to {limits.maxBatchSize} videos of {formatFileSize(limits.maxVideoBytes)} each ({accept})
+          Up to {limits.maxBatchSize} videos
+          {limits.maxVideoBytes ? ` of ${formatFileSize(limits.maxVideoBytes)} each` : ''}
+          {accept ? ` (${accept})` : ''}
         </span>
       </button>
       <input

@@ -40,9 +40,10 @@ import {
   describeProcessingStage,
   formatProcessingStageLabel,
 } from '@/lib/processingStage';
-import { useUploadTracker } from '@/lib/uploadTracking';
+import { activeUploadTrack, useUploadTracker } from '@/lib/uploadTracking';
 import { useBatchUpload } from '@/lib/useBatchUpload';
 import { BatchUploadPanel } from '@/components/upload/BatchUploadPanel.jsx';
+import UploadProbeNotice from '@/components/upload/UploadProbeNotice.jsx';
 import {
   BarChart3,
   BellRing,
@@ -67,6 +68,8 @@ import { Modal } from '@/components/ui/dialog';
 import { Progress } from '@/components/ui/progress';
 import { PageHeader } from '@/components/PageHeader.jsx';
 import RegionFocusPreview from '@/components/RegionFocusPreview.jsx';
+import UploadFilePreview from '@/components/upload/UploadFilePreview.jsx';
+import { previewFiles } from '@/lib/uploadPreview';
 import OccupancyPresetGlyph from '@/components/OccupancyPresetGlyph.jsx';
 import CorporaManager from './CorporaManager.jsx';
 import { NotificationBell, NotificationFeed } from '@/notifications.jsx';
@@ -183,6 +186,8 @@ export default function OSCEAiMarkerMockup({
   const [videoFile, setVideoFile] = useState(null);
   const [communicationScores, setCommunicationScores] = useState(null);
   const [caseStudyFile, setCaseStudyFile] = useState(null);
+  // Why the chosen files cannot be uploaded (the preview's one answer), which blocks Start.
+  const [startBlockReason, setStartBlockReason] = useState(null);
   const [showWorkspace, setShowWorkspace] = useState(false);
   const [uploadFlow, setUploadFlow] = useState(Workflow.STANDARD);
   // Long-workflow auto-crop method: 'bells' (audio bell detection) or
@@ -1393,6 +1398,7 @@ export default function OSCEAiMarkerMockup({
   // Opens the pre-flight confirmation overlay (after validating the inputs).
   // The actual upload/processing only begins once the user confirms.
   function requestStartAssessment() {
+    if (startBlockReason) return;
     if (!videoFile) {
       setError('Upload a station video first.');
       return;
@@ -2610,6 +2616,11 @@ export default function OSCEAiMarkerMockup({
                   onChange={(event) => setCaseStudyFile(event.target.files?.[0] || null)}
                 />
 
+                <UploadFilePreview
+                  {...previewFiles({ batchMode, videoFile, videoUrl: localVideoUrl, caseStudyFile })}
+                  onBlockingReason={setStartBlockReason}
+                />
+
                 {batchMode ? (
                   <BatchUploadPanel batch={batchUpload} caseStudy={caseStudyFile} />
                 ) : (
@@ -2618,13 +2629,15 @@ export default function OSCEAiMarkerMockup({
                       size="lg"
                       className="gap-2"
                       onClick={requestStartAssessment}
-                      disabled={!videoFile || !caseStudyFile || isUploading || isLoadingWorkspace}
+                      disabled={!videoFile || !caseStudyFile || Boolean(startBlockReason) || isUploading || isLoadingWorkspace}
                     >
                       <Wand2 className="h-4 w-4" aria-hidden="true" />
                       {uploadFlow === Workflow.LONG ? 'Upload and split into clips' : 'Upload and start assessment'}
                     </Button>
                     <span className="text-sm text-slate-500" role="status">
-                      {videoFile && caseStudyFile
+                      {startBlockReason
+                        ? startBlockReason
+                        : videoFile && caseStudyFile
                         ? 'Both files chosen. Marking runs on this machine.'
                         : 'Choose a recording and a case study PDF to start.'}
                     </span>
@@ -3122,6 +3135,8 @@ export default function OSCEAiMarkerMockup({
                           <div className="mt-1 text-xs text-amber-700">{stage.detail}</div>
                         ) : null}
                       </div>
+
+                      <UploadProbeNotice uploadId={activeUploadTrack(uploadTracker.tracks)?.uploadId ?? null} />
 
                       <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-500">
                         Marking starts on the server once the files land. The session card
