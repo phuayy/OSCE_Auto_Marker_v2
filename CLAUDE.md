@@ -342,7 +342,7 @@ Step 3: transcript_normalization
   corpus term correction (app/pipeline/transcript_correction.py) -> transcript["corrections"]
     two channels: orthographic (difflib) + phonetic (Double Metaphone, app/pipeline/phonetics.py)
     the phonetic channel spans word boundaries: "para set a mole" -> "paracetamol"
-    a correctly spelled medicine (app/pipeline/medicine_names.py) is never rewritten: "quinine" stays "quinine" under a "quinidine" corpus
+    a correctly spelled medicine or clinical term (app/pipeline/medicine_names.py) is never rewritten: "quinine" stays "quinine" under a "quinidine" corpus
   -> storage/output/transcripts/<session_id>.json
   SSE milestone: transcription_complete
 
@@ -418,7 +418,7 @@ against. The same term list also biases WhisperX's own decoding
 (`--hotwords`) before `transcript_correction.py`'s orthographic/phonetic
 passes run over the result.
 
-**A word that already names a medicine was said, not misheard.** The corrector assumes anything close to a corpus term is a misrecognition of it, which is false when the speaker named a different real medicine: "quinine" is not a misheard "quinidine", and rewriting it hands the scorers a drug the student never said. So no window that spells a name in [medicine_names.py](fastapi_backend/app/pipeline/medicine_names.py) (generic names, one token each) is rewritten unless the term names that medicine too, which keeps "insulin glar jean" -> "insulin glargine". Ordinary English words are not protected: they are what a transcriber breaks a term into ("nasal blog", "para set a mole"). Extending the list is a data change.
+**A word that already names a medicine or a clinical term was said, not misheard.** The corrector assumes anything close to a corpus term is a misrecognition of it, which is false when the speaker named a different real medicine: "quinine" is not a misheard "quinidine", and rewriting it hands the scorers a drug the student never said. So no window that spells a name in [medicine_names.py](fastapi_backend/app/pipeline/medicine_names.py) (generic names, one token each) is rewritten unless the term names that medicine too, which keeps "insulin glar jean" -> "insulin glargine". Ordinary English words are not protected: they are what a transcriber breaks a term into ("nasal blog", "para set a mole"). The same module's `CLINICAL_TERMS` covers the non-medicine words a corpus cannot list the look-alikes of (both sides of each confusable pair, UK and US spelling: hypo-/hyperglycaemia, dysphasia/dysphagia), so a student's correct "hypoglycaemia" cannot become a corpus "hyperglycaemia" at 0.889 similarity; `PROTECTED_WORDS` is the one set the corrector reads, and raising the threshold is not the fix because it would drop legitimate corrections. Real terms only, never misspellings. Extending either list is a data change.
 
 ---
 
