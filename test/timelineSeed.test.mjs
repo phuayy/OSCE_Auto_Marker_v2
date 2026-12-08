@@ -101,3 +101,24 @@ test('the export payload always carries kinds, sorted boundaries and normalised 
   // Missing kinds default to session rather than being omitted.
   assert.deepEqual(buildManualSplitPayload({ boundaries: [1], labels: [], kinds: [] }).kinds, ['session', 'session']);
 });
+
+const widths = ({ boundaries }, duration) => {
+  const edges = [0, ...boundaries, duration];
+  return edges.slice(1).map((edge, i) => edge - edges[i]);
+};
+
+test('a clip starting at or after the video end seeds no zero-width segment and is dropped', () => {
+  const seeded = seedTimelineFromClips({
+    clips: [{ start: 0, end: 10, label: 'A' }, { start: 100, end: 200, label: 'B' }],
+    duration: 100,
+  });
+  assert.ok(widths(seeded, 100).every((w) => w > 0), JSON.stringify(seeded));
+  assert.equal(seeded.kinds.length, seeded.boundaries.length + 1);
+});
+
+test('an inverted clip (end < start) is dropped and boundaries stay ascending', () => {
+  const seeded = seedTimelineFromClips({ clips: [{ start: 50, end: 40 }, { start: 60, end: 70 }], duration: 100 });
+  const sorted = [...seeded.boundaries].sort((a, b) => a - b);
+  assert.deepEqual(seeded.boundaries, sorted);
+  assert.ok(widths(seeded, 100).every((w) => w > 0), JSON.stringify(seeded));
+});

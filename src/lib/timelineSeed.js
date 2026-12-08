@@ -47,7 +47,10 @@ export function seedTimelineFromClips({ clips, duration }) {
   let cursor = 0;
   for (const clip of sorted) {
     const start = Math.min(Math.max(toFiniteNumber(clip.start), 0), duration);
-    const end = Math.min(toFiniteNumber(clip.end), duration);
+    const end = Math.min(Math.max(toFiniteNumber(clip.end), 0), duration);
+    if (end <= start) {
+      continue; // inverted, empty, or starting at/after the video's end: no segment to seed
+    }
     if (end <= cursor) {
       continue; // wholly inside what a previous clip already covers
     }
