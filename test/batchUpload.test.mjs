@@ -397,3 +397,16 @@ test('an item exposes its upload id while it transfers, which is what the row\'s
   assert.ok(named.length > 0, 'a transferring row names its upload');
   assert.ok(named.every((item) => item.uploadId === `u-s-${item.name}`));
 });
+
+test('row ids stay unique for the life of the list after a row is removed and more are added', () => {
+  let { items } = planBatch([video('a.mp4', MB, 1), video('b.mp4', MB, 2), video('c.mp4', MB, 3)], limits);
+  items = items.filter((item) => item.id !== 'item-2'); // what useBatchUpload.remove does
+  ({ items } = planBatch([video('d.mp4', MB, 4)], limits, items));
+  const ids = items.map((item) => item.id);
+  assert.equal(new Set(ids).size, ids.length, `duplicate ids: ${ids}`);
+  // Removing the newest row must not hand its id to the next one either.
+  items = items.filter((item) => item.name !== 'd');
+  ({ items } = planBatch([video('e.mp4', MB, 5)], limits, items));
+  const again = items.map((item) => item.id);
+  assert.equal(new Set(again).size, again.length, `duplicate ids: ${again}`);
+});

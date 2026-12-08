@@ -89,7 +89,9 @@ export function planBatch(files, limits, existing = []) {
   const items = [...existing];
   const rejected = [];
   const names = new Set(items.map((item) => item.name));
-  let serial = items.length;
+  // Past the highest id already in the list, not its length: rows can be
+  // removed, and a length-derived serial then repeats an id still in use.
+  let serial = items.reduce((highest, item) => Math.max(highest, Number(/^item-(\d+)$/.exec(item.id)?.[1]) || 0), 0);
   for (const file of Array.from(files || [])) {
     const problem =
       recordingProblem(file, limits) ||
