@@ -6,6 +6,8 @@ they are all in one place so the routes stay thin:
 
 * **The last active admin is untouchable.** They cannot be demoted, disabled or
   deleted, because the next action would need an admin and there would be none.
+  The rule is judged inside the transaction that makes the change, with the
+  active admins locked, so two admins removing each other cannot both pass.
 * **Nobody changes their own access.** An admin cannot disable, delete or
   demote themselves — a slip of the mouse would lock them out mid-session.
   Their own password is the one thing they may change.
@@ -392,22 +394,22 @@ class UserAdminService:
         display_name: str | None = None,
         actor_id: str | None = None,
     ) -> dict[str, Any]:
-        record = await self._require(user_id)
-        if role is not None and role.value != record.role and role is not UserRole.ADMIN:
-            # The last-admin guard runs first on purpose: a sole administrator
-            # demoting themselves should hear "promote someone else first",
-            # not "ask another administrator" when there is none.
-            await self._guard_last_admin(record, "demote")
-            if actor_id and actor_id == record.id:
-                raise SelfModificationError("change the role of")
-
         def mutate(row: UserRecord) -> None:
             if role is not None:
                 row.role = role.value
             if display_name is not None:
                 row.display_name = normalize_display_name(display_name)
 
-        updated = await self.repository.update(record.id, mutate)
+        async with self.repository.active_admins_locked() as active_admins:
+            record = await self._require(user_id)
+            if role is not None and role.value != record.role and role is not UserRole.ADMIN:
+                # The last-admin guard runs first on purpose: a sole administrator
+                # demoting themselves should hear "promote someone else first",
+                # not "ask another administrator" when there is none.
+                self._guard_last_admin(record, active_admins, "demote")
+                if actor_id and actor_id == record.id:
+                    raise SelfModificationError("change the role of")
+            updated = await self.repository.update(record.id, mutate)
         self.directory.invalidate("account updated")
         assert updated is not None
         invite = await self.repository.pending_token(updated.id, ActionTokenPurpose.INVITE)
@@ -421,40 +423,47 @@ class UserAdminService:
         invited is not a thing — it has no password — so that transition is
         refused; re-invite it instead.
         """
-        record = await self._require(user_id)
         if status not in (UserStatus.ACTIVE, UserStatus.DISABLED):
             raise UserConflictError("An account can only be enabled or disabled here.")
-        if status.value == record.status:
-            return self.repository.to_public(record)
-        if status is UserStatus.DISABLED:
-            await self._guard_last_admin(record, "disable")
-            if actor_id and actor_id == record.id:
-                raise SelfModificationError("disable")
-        if status is UserStatus.ACTIVE and not record.password_hash:
-            raise UserConflictError("This account has not set a password yet; re-send its invitation instead.")
 
         def mutate(row: UserRecord) -> None:
             row.status = status.value
             if status is UserStatus.DISABLED:
                 row.token_version = int(row.token_version or 0) + 1
 
-        updated = await self.repository.update(record.id, mutate)
+        async with self.repository.active_admins_locked() as active_admins:
+            record = await self._require(user_id)
+            if status.value == record.status:
+                return self.repository.to_public(record)
+            if status is UserStatus.DISABLED:
+                self._guard_last_admin(record, active_admins, "disable")
+                if actor_id and actor_id == record.id:
+                    raise SelfModificationError("disable")
+            if status is UserStatus.ACTIVE and not record.password_hash:
+                raise UserConflictError("This account has not set a password yet; re-send its invitation instead.")
+            updated = await self.repository.update(record.id, mutate)
         self.directory.invalidate(f"account {status.value}")
         assert updated is not None
         return self.repository.to_public(updated)
 
     async def delete_user(self, user_id: str, *, actor_id: str | None = None) -> None:
-        record = await self._require(user_id)
-        await self._guard_last_admin(record, "delete")
-        if actor_id and actor_id == record.id:
-            raise SelfModificationError("delete")
-        await self.repository.delete(record.id)
+        async with self.repository.active_admins_locked() as active_admins:
+            record = await self._require(user_id)
+            self._guard_last_admin(record, active_admins, "delete")
+            if actor_id and actor_id == record.id:
+                raise SelfModificationError("delete")
+            await self.repository.delete(record.id)
         self.directory.invalidate("account deleted")
 
-    async def _guard_last_admin(self, record: UserRecord, action: str) -> None:
+    @staticmethod
+    def _guard_last_admin(record: UserRecord, active_admins: int, action: str) -> None:
+        """Refuse to remove the last active administrator. ``active_admins``
+        and ``record`` must both come from the ``active_admins_locked`` block
+        the write happens in: counted anywhere else, two admins removing each
+        other both see two."""
         if record.role != UserRole.ADMIN.value or record.status != UserStatus.ACTIVE.value:
             return
-        if await self.repository.count_active_admins() <= 1:
+        if active_admins <= 1:
             raise LastAdminError(action)
 
     async def _require(self, user_id: str) -> UserRecord:

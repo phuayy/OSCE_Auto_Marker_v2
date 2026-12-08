@@ -312,7 +312,7 @@ The prefetch is the one startup step that is spawned rather than awaited: it dow
 
 Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. See [alembic/README.md](fastapi_backend/alembic/README.md).
 
-Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
+Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py tests/test_last_admin_race.py`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
 
 ---
 
@@ -1351,7 +1351,12 @@ disabled or deleted (checked first, so a sole admin hears "promote someone
 first"); nobody disables, deletes or demotes *themselves*; an invited account
 is re-invited, not enabled — lives in
 [user_admin_service.py](fastapi_backend/app/services/user_admin_service.py) and
-the routes only translate.
+the routes only translate. The last-admin rule is about the whole set, so it is
+judged on a count taken inside the write's own transaction, with the active
+admins held still (`UserRepository.active_admins_locked`: the `BEGIN IMMEDIATE`
+write lock on SQLite, `FOR NO KEY UPDATE` in id order on PostgreSQL). Two
+admins removing each other at once queue there, and the second is refused
+(`tests/test_last_admin_race.py`, both backends).
 
 **Mail is a backend behind a Protocol** ([app/mail/](fastapi_backend/app/mail/)):
 `smtp` (aiosmtplib; `SMTP_HOST`, `EMAIL_FROM` required — the factory refuses to
