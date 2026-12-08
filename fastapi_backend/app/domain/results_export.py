@@ -48,7 +48,12 @@ _MICROSECOND = timedelta(microseconds=1)
 def _parse_instant(text: str) -> datetime:
     if not _INSTANT.match(text):
         raise ValueError(text)
-    return datetime.fromisoformat(text).astimezone(UTC)
+    try:
+        return datetime.fromisoformat(text).astimezone(UTC)
+    except OverflowError:
+        # The offset moves the instant outside datetime's range: not a value
+        # either end can name, so it is as malformed as any other (a 422).
+        raise ValueError(text) from None
 
 
 def parse_range_start(text: str) -> datetime:
@@ -79,6 +84,8 @@ def parse_range_end(text: str) -> datetime | None:
             return datetime.combine(date.fromisoformat(text) + timedelta(days=1), time.min, tzinfo=UTC)
         return _parse_instant(text) + _MICROSECOND
     except OverflowError:
+        # Only the "+ one step" can land here (the last day / microsecond of
+        # datetime's range): there is no later moment to exclude from.
         return None
 
 

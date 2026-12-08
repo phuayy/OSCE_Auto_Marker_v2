@@ -435,7 +435,9 @@ def test_dates_and_instants_mix(tmp_path) -> None:
 @pytest.mark.parametrize(
     "value",
     ["2026-01-11T10:00:00", "2026-01-11 10:00:00Z", "2026-01-11T25:00:00Z", "2026-01-11T10:00+0800",
-     "2026-01-11T10:00:00.1234567Z", "2026-01-11T", "tomorrow", "2026-01-11T10:00:00+08"],
+     "2026-01-11T10:00:00.1234567Z", "2026-01-11T", "tomorrow", "2026-01-11T10:00:00+08",
+     # a valid-looking instant whose UTC value is outside datetime's range
+     "0001-01-01T00:00:00+08:00", "9999-12-31T23:59:59-08:00"],
 )
 def test_a_malformed_instant_is_rejected(client, value: str) -> None:
     for name in ("from", "to"):
