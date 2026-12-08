@@ -244,12 +244,19 @@ def _bootstrap(tmp_path: Path, password: str, *, environment: str):
     return container, lambda: asyncio.run(container.user_admin.ensure_bootstrap_admin())
 
 
-@pytest.mark.parametrize("password", ["change-me", "<generate: a strong first-boot password>", "admin", "ChangeMe-1234567", "My-Password-12345"])
+@pytest.mark.parametrize("password", ["change-me", "<generate: a strong first-boot password>", "admin", "ChangeMe-1234567", "Password-12345", "choose-a-login-password"])
 def test_production_refuses_a_placeholder_or_weak_bootstrap_password(tmp_path, password) -> None:
     container, bootstrap = _bootstrap(tmp_path, password, environment="production")
     with pytest.raises(RuntimeError, match="DEFAULT_ADMIN_PASSWORD"):
         bootstrap()
     assert asyncio.run(container.users.count()) == 0
+
+
+@pytest.mark.parametrize("password", ["Correct-Horse-Password-7", "my-secret-admin-phrase-91", "xK9!changeMEnot-really"])
+def test_a_strong_password_containing_a_placeholder_word_is_accepted(password) -> None:
+    from app.domain.users import bootstrap_password_problems
+
+    assert bootstrap_password_problems(password, username="admin") == []
 
 
 def test_development_warns_and_still_seeds_the_admin(tmp_path, caplog) -> None:

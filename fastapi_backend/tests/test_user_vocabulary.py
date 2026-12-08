@@ -82,8 +82,10 @@ def test_bootstrap_password_problems_add_placeholders_to_the_policy() -> None:
     from app.domain.users import bootstrap_password_problems
 
     assert bootstrap_password_problems("k7Vq-2mXw9-Zt4Rb-pL8s", username="admin") == []
-    for placeholder in ("change-me", "<generate: openssl rand>", "CHANGEME-please-1", "my-Password-12345"):
+    for placeholder in ("change-me", "<generate: openssl rand>", "CHANGEME-1234567", "Password-12345"):
         assert bootstrap_password_problems(placeholder, username="admin"), placeholder
+    # A placeholder word inside a strong password is not a placeholder.
+    assert bootstrap_password_problems("my-Password-12345-xK9q", username="admin") == []
     # The ordinary policy still applies: too short, or equal to the username.
     assert bootstrap_password_problems("short", username="admin")
     assert bootstrap_password_problems("administrator-1", username="administrator-1")
