@@ -1115,6 +1115,11 @@ class JobQueueService:
         job_status = str(job.get("status") or "")
 
         def mutate(session: dict[str, Any]) -> Any:
+            current_job_id = (session.get("job") or {}).get("id")
+            if job_status == JobStatus.CANCELLED and current_job_id not in (None, public_job["id"]):
+                # A newer run owns the session now; the old job's cancellation
+                # must neither displace its record nor end it.
+                return False
             session["job"] = public_job
             if not owns_status:
                 # The handler reports its own progress (see app.services.job_tasks).

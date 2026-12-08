@@ -1096,7 +1096,9 @@ guarantees keep that true across restarts:
   [domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py)).
   A session another actor already settled — an aborted upload's `cancelled`,
   an expired upload's `failed`, a run that completed first — keeps its
-  outcome. A cancel is not a failure: no `session.failed` notification, and
+  outcome. A cancelled job the session no longer points at (a newer run was
+  admitted since) is not mirrored at all: it neither displaces the newer
+  job's record nor ends that run. A cancel is not a failure: no `session.failed` notification, and
   the session is re-runnable at once. It used to mirror only `running` and
   `queued`, so a cancelled job left its session in flight until a restart.
 * Admission is one `SessionService.update` mutator (`SessionMaintenanceService
