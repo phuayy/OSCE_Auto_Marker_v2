@@ -26,6 +26,18 @@ MIN_EXTRACTABLE_TEXT_CHARS = 200
 _PAGE_MARKER_RE = re.compile(r"\[page\s*\d+\]", flags=re.IGNORECASE)
 _REFERENCES_RE = re.compile(r"\breferences?\s*:", flags=re.IGNORECASE)
 
+# Words that turn the flag right after them into its opposite: "non-critical",
+# "non critical", "not essential", "not a must-pass item", "isn't mandatory",
+# "not considered critical". Only linking words may sit between "not" and the
+# flag: in "Does not use jargon [CRITICAL CRITERIA]" the "not" is the
+# criterion's own wording, and the tag still stands.
+_NEGATION_BEFORE_FLAG_RE = re.compile(
+    r"(?:\bnon[\s-]*|(?:\bnot|n['\u2019]t)\s+"
+    r"(?:(?:a|an|the|be|been|being|considered|deemed|regarded|treated|classed|classified|as)\s+){0,2})$",
+    flags=re.IGNORECASE,
+)
+_NEGATION_LOOKBEHIND_CHARS = 40
+
 
 def split_case_study_context_and_rubric(case_study_text: str) -> tuple[str, str]:
     """Split case-study text into (clinical context, rubric section).
@@ -76,6 +88,22 @@ def locate_phrase(text: str, phrase: str) -> int | None:
         return None
     match = re.search(r"\s+".join(re.escape(word) for word in words), str(text or ""), flags=re.IGNORECASE)
     return match.start() if match else None
+
+
+def affirmed_flags(text: str, flag: re.Pattern[str], start: int = 0, end: int | None = None) -> list[re.Match[str]]:
+    """The matches of ``flag`` in ``text[start:end]`` that the words just before
+    them, within that range, do not negate ("non-critical", "not essential").
+
+    Offsets stay absolute, so a caller can pass the whole document with one
+    item's bounds and the negation look-behind never reaches into the item above.
+    """
+    end = len(text) if end is None else end
+    return [
+        match
+        for match in flag.finditer(text, start, end)
+        if _NEGATION_BEFORE_FLAG_RE.search(text, max(start, match.start() - _NEGATION_LOOKBEHIND_CHARS), match.start())
+        is None
+    ]
 
 
 def diagnose_missing_rubric_section(case_study_text: str) -> str:

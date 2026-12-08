@@ -25,7 +25,10 @@ from app.services.custom_provider_service import CustomProviderService
 
 @pytest.fixture(autouse=True)
 def _fake_endpoint_dns(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.llm.custom.resolve_hostname", lambda host: ["203.0.113.10"])
+    async def resolve_hostname(host: str) -> list[str]:
+        return ["203.0.113.10"]
+
+    monkeypatch.setattr("app.llm.custom.resolve_hostname", resolve_hostname)
 
 
 def _spec(provider_id: str, host: str) -> CustomProviderSpec:

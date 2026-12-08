@@ -48,6 +48,7 @@ the magic-link literature agrees with:
 | Judged against the account too, not only its own expiry | `UserAdminService._token_problem` — an invitation cannot activate an account that was disabled meanwhile |
 | Uniform responses on anything an outsider can call | `/password-reset/request` answers identically for known and unknown identifiers; login costs one bcrypt verify either way (a dummy hash at the configured cost factor) |
 | Per-IP rate limit on the public link endpoints | `token_rate_limiter`, separate from the login throttle |
+| A password guess costs the same wherever it is made | `password_change_rate_limiter`: changing your own password uses the login limits, counted per bearer token, so a stolen session is no faster an oracle than the sign-in form and cannot throttle the owner's own session |
 | After a password is set: end every other session, notify by email, sign in normally | `token_version` bump, `templates.password_changed`, no session issued by the accept/confirm endpoints |
 
 **Role-based access is a router-level dependency**, the usual FastAPI shape, with
@@ -110,6 +111,11 @@ themselves should hear "promote another account first", which is actionable,
 rather than "ask another administrator" when there is none. With a second
 administrator present the same click hits the self-guard, and the second
 administrator can act on the first.
+
+Both guards are judged inside the transaction that makes the change, with the
+active administrators locked (`UserRepository.active_admins_locked`). Two
+administrators removing each other at the same moment queue there: the first
+change commits, and the second counts one administrator left and is refused.
 
 ### Delivery is best-effort at the request, never a rollback
 

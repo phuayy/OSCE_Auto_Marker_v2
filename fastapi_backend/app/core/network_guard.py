@@ -24,6 +24,7 @@ applies the same policy to every connection an httpx client actually opens.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 import urllib.request
@@ -64,14 +65,25 @@ class AddressPolicy:
         )
 
 
-def resolve_hostname(host: str) -> list[str]:
+async def resolve_hostname(host: str) -> list[str]:
     """Every address ``host`` resolves to, or ``[]`` when resolution fails.
 
     All of them are checked by callers, not just the first: a hostname that
     resolves to one public and one blocked address must still be refused.
     In the resolver's own order, so a connection made from this list tries
     addresses in the order the system prefers.
+
+    A coroutine because ``getaddrinfo`` blocks for as long as the system
+    resolver takes, seconds when a DNS server is slow or unreachable. The
+    lookup runs on a worker thread, so the event loop keeps serving HTTP, the
+    change feed and job heartbeats meanwhile.
     """
+    return await asyncio.to_thread(_resolve_blocking, host)
+
+
+def _resolve_blocking(host: str) -> list[str]:
+    """:func:`resolve_hostname` on the calling thread. Only for code that is
+    already synchronous and off the event loop."""
     try:
         return list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None)))
     except OSError:
@@ -116,7 +128,10 @@ class GuardedTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
-        addresses = resolve_hostname(host)
+        # A sync httpx request runs in a scorer subprocess, or on a worker thread
+        # for the settings Test probe (LLMSettingsService.test_target), never on
+        # the event loop.
+        addresses = _resolve_blocking(host)
         if not addresses:
             raise httpx.ConnectError(f"Could not resolve '{host}'.", request=request)
         for address in addresses:

@@ -41,14 +41,16 @@ from llm_bootstrap import (
     safe_extract_payload,
     validator_from,
 )
-from rubric_section import has_extractable_text, locate_phrase
+from rubric_section import affirmed_flags, has_extractable_text, locate_phrase
 
 # Identifies the prompt *and* the validation that decides what is accepted from
 # the model's answer: bump it when either changes what an extraction can return.
 # A cached LLM extraction from another version is never reused
 # (``case_study_rubric._llm_entry_is_current``). v2: grounding became a
 # contiguous near-verbatim match and a critical flag needs a document marker.
-RUBRIC_EXTRACTION_PROMPT_VERSION = "rubric-extraction-v2"
+# v3: a negated marker ("non-critical", "Not essential") or one on another item
+# of the same line no longer backs a critical flag.
+RUBRIC_EXTRACTION_PROMPT_VERSION = "rubric-extraction-v3"
 
 # Environment switch, forwarded to every subprocess by Settings.subprocess_env.
 FALLBACK_ENV_VAR = "RUBRIC_LLM_FALLBACK"
@@ -345,21 +347,26 @@ class _DocumentIndex:
         return self._spans[first_word][0], self._spans[max(first_word, last_word)][1]
 
     def has_critical_marker_near(self, span: tuple[int, int]) -> bool:
-        """A critical marker on the same item as the passage at ``span``: on its
-        line, before the next item starts. The passage itself is excluded, so an
-        item that is merely *about* something critical does not vouch for itself."""
+        """An affirmed critical marker on the same item as the passage at
+        ``span``: from the item's own number (or its line's start) to the next
+        item or the end of its line. The passage itself is excluded, so an item
+        that is merely *about* something critical does not vouch for itself."""
         start, end = span
         line_start = self.text.rfind("\n", 0, start) + 1
-        before = self.text[max(line_start, start - _MARKER_LOOKBEHIND_CHARS) : start]
-        tail = self.text[end : end + _MARKER_LOOKAHEAD_CHARS]
-        cut = len(tail)
-        newline = tail.find("\n")
+        item_start = max(line_start, start - _MARKER_LOOKBEHIND_CHARS)
+        for boundary in _NEXT_ITEM_RE.finditer(self.text, item_start, start):
+            item_start = boundary.end()
+        item_end = min(len(self.text), end + _MARKER_LOOKAHEAD_CHARS)
+        newline = self.text.find("\n", end, item_end)
         if newline >= 0:
-            cut = newline
-        following = _NEXT_ITEM_RE.search(tail)
+            item_end = newline
+        following = _NEXT_ITEM_RE.search(self.text, end, item_end)
         if following is not None:
-            cut = min(cut, following.start())
-        return _CRITICAL_MARKER_RE.search(f"{before} {tail[:cut]}") is not None
+            item_end = following.start()
+        return any(
+            m.end() <= start or m.start() >= end
+            for m in affirmed_flags(self.text, _CRITICAL_MARKER_RE, item_start, item_end)
+        )
 
 
 def _clean_label(value: Any) -> str:

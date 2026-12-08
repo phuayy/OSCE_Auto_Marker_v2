@@ -20,6 +20,12 @@ own ``env=`` dict over, in place of ``os.environ``. Everything a subprocess
 actually needs beyond this list already arrives through that dict — see
 ``Settings.subprocess_env`` (PATH augmentation, ``FFMPEG_BIN``), the LLM
 routing/credential env builders, and each engine's own ``python_env()``.
+
+No credential is ever inherited, whichever list would admit it. A credential
+reaches the subprocess that needs it from the caller that resolved it: an LLM
+key through ``credential_env_for``, the HuggingFace token through
+``PyannoteDiarizer.python_env`` (diarisation, Canary transcription and
+prefetch) and WhisperX's ``--hf_token``.
 """
 
 from __future__ import annotations
@@ -76,9 +82,11 @@ INHERITED_NAMES: frozenset[str] = frozenset(
     )
 )
 
-# Prefixes covering accelerator, ML-framework and model-cache configuration:
-# none of it a credential, all of it needed for a subprocess to find its
-# weights and run on the right device.
+# Prefixes covering accelerator, ML-framework and model-cache configuration,
+# needed for a subprocess to find its weights and run on the right device. A
+# prefix admits names nobody reviewed one by one, and these namespaces hold
+# credentials too (HF_TOKEN sits beside HF_HOME), so CREDENTIAL_WORDS decides
+# first.
 INHERITED_PREFIXES: tuple[str, ...] = (
     "CUDA_",
     "HF_",
@@ -92,17 +100,42 @@ INHERITED_PREFIXES: tuple[str, ...] = (
     "XDG_",
 )
 
+# A name with one of these as an underscore-separated part is a credential and
+# is never inherited: HF_TOKEN, HUGGINGFACE_HUB_TOKEN, HF_TOKEN_PATH, and a
+# future <VENDOR>_API_KEY under an admitted prefix.
+CREDENTIAL_WORDS: frozenset[str] = frozenset(
+    {
+        "TOKEN",
+        "TOKENS",
+        "KEY",
+        "KEYS",
+        "APIKEY",
+        "SECRET",
+        "SECRETS",
+        "PASSWORD",
+        "PASSWD",
+        "CREDENTIAL",
+        "CREDENTIALS",
+    }
+)
+
+# Settings that carry a credential word but no credential: each switches a
+# library's use of a stored token off.
+NOT_CREDENTIALS: frozenset[str] = frozenset({"HF_HUB_DISABLE_IMPLICIT_TOKEN"})
+
 
 def inherited_env() -> dict[str, str]:
     """The subset of this process's environment every subprocess may inherit.
 
     Everything else — ``DATABASE_URL``, ``AUTH_SECRET``, provider API keys,
-    anything else ``.env`` sets — reaches a subprocess only if the caller puts
+    the HuggingFace token, anything else ``.env`` sets — reaches a subprocess only if the caller puts
     it in the ``env=`` dict handed to ``CommandRunner.run``.
     """
     inherited: dict[str, str] = {}
     for name, value in os.environ.items():
         upper = name.upper()
+        if upper not in NOT_CREDENTIALS and not CREDENTIAL_WORDS.isdisjoint(upper.split("_")):
+            continue
         if upper in INHERITED_NAMES or upper.startswith(INHERITED_PREFIXES):
             inherited[name] = value
     return inherited

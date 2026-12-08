@@ -103,11 +103,18 @@ def canonicalize_section_name(raw_name: str) -> str:
     return normalize_whitespace(raw_name).capitalize() or UNCATEGORIZED
 
 
-def default_pass_threshold(criterion_count: int, max_score: int) -> int:
-    """11 for the canonical 7-criterion / 21-point rubric, else ceil(max/2)."""
-    if criterion_count == 7 and max_score == 21:
-        return 11
-    return math.ceil(max_score / 2)
+def score_bounds(criterion_count: int, scale: dict[str, int]) -> tuple[int, int]:
+    """The lowest and highest total a sheet can score: every criterion at
+    'None', every criterion at 'All'."""
+    return criterion_count * scale["None"], criterion_count * scale["All"]
+
+
+def default_pass_threshold(criterion_count: int, scale: dict[str, int]) -> int:
+    """Halfway from the lowest possible total to the highest, rounded up: 11
+    for the canonical 7 criteria at 3/2/1/0. Always above the lowest total,
+    so the automatic pass mark can fail someone."""
+    lowest, highest = score_bounds(criterion_count, scale)
+    return lowest + math.ceil((highest - lowest) / 2)
 
 
 def _coerce_int(value: Any) -> int | None:
@@ -195,7 +202,7 @@ def build_rubric_payload(
     count = len(ordered)
     max_score = count * scale["All"]
     threshold = (
-        pass_threshold if pass_threshold is not None else default_pass_threshold(count, max_score)
+        pass_threshold if pass_threshold is not None else default_pass_threshold(count, scale)
     )
     return {
         "schema": SCHEMA,
@@ -307,8 +314,9 @@ def validate_edited_rubric(raw: Any) -> dict[str, Any]:
     criteria are renumbered 1..N in the order given). Normalises whitespace,
     drops blank indicators, canonicalises sections, enforces the MAX_* limits,
     MIN/MAX_CRITERIA, non-empty title/labels, case-insensitive duplicate
-    labels, and 0 <= pass_threshold <= max_score (integer). At least one
-    indicator in total is NOT required here (a hand-written rubric may be
+    labels, and lowest < pass_threshold <= max_score (an integer between
+    ``score_bounds``: a pass mark every student clears is refused). At least
+    one indicator in total is NOT required here (a hand-written rubric may be
     label-only). Builds through ``build_rubric_payload``. Never carries
     unknown keys through (no ``extraction``/asset keys: the caller adds
     provenance).
@@ -368,10 +376,15 @@ def validate_edited_rubric(raw: Any) -> dict[str, Any]:
         elif threshold < 0:
             issues.append("The pass mark must not be negative.")
         elif scale is not None and count_known:
-            max_score = len(criteria_raw) * scale["All"]
-            if threshold > max_score:
+            lowest, highest = score_bounds(len(criteria_raw), scale)
+            if threshold <= lowest:
                 issues.append(
-                    f"The pass mark ({threshold}) must not exceed the maximum score ({max_score})."
+                    f"The pass mark ({threshold}) must be above the lowest possible score "
+                    f"({lowest}), or every student passes."
+                )
+            elif threshold > highest:
+                issues.append(
+                    f"The pass mark ({threshold}) must not exceed the maximum score ({highest})."
                 )
 
     if issues:

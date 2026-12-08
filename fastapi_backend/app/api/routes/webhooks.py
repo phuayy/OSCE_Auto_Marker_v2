@@ -17,10 +17,10 @@ from app.services.container import AppContainer
 router = APIRouter(prefix="/admin/webhooks", tags=["webhooks"], dependencies=[Depends(require_admin)])
 
 
-def _validated_url(payload: WebhookPayload, container: AppContainer) -> str:
+async def _validated_url(payload: WebhookPayload, container: AppContainer) -> str:
     """Shape-checked URL plus the runtime safety check, as one 400 on failure."""
     try:
-        return validate_webhook_url(
+        return await validate_webhook_url(
             payload.url,
             allow_private=container.settings.webhook_allow_private_urls,
         )
@@ -48,7 +48,7 @@ async def create_webhook(
 ) -> dict[str, object]:
     """Register an endpoint. The response carries the signing secret **once** —
     it is masked on every subsequent read and cannot be recovered."""
-    url = _validated_url(payload, container)
+    url = await _validated_url(payload, container)
     webhook = await container.webhooks.create(
         url=url,
         description=payload.description,
@@ -64,7 +64,7 @@ async def update_webhook(
     payload: WebhookPayload,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
-    url = _validated_url(payload, container)
+    url = await _validated_url(payload, container)
     webhook = await container.webhooks.update(
         webhook_id,
         url=url,

@@ -601,6 +601,52 @@ def test_public_token_endpoints_are_rate_limited_per_ip(tmp_path) -> None:
     assert throttled.status_code == 429
 
 
+def _change_password(client, token: str, current: str, new: str = "brand-new-password-1"):
+    return client.post(
+        "/api/auth/password",
+        json={"currentPassword": current, "newPassword": new},
+        headers=_headers(token),
+    )
+
+
+def test_guesses_at_the_current_password_are_throttled_per_session(tmp_path) -> None:
+    """A stolen session must not be a faster password oracle than the sign-in
+    form, nor a way to stop the owner ending it: the stolen token's guesses are
+    throttled, while the owner's own session still changes the password, which
+    is what shuts the stolen token out."""
+    client = build_test_client(tmp_path)
+    limit = client.app.state.container.settings.login_rate_limit_max_attempts
+    _activate_marker(client, _token(client))
+    stolen = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
+
+    for attempt in range(limit):
+        assert _change_password(client, stolen, f"guess-number-{attempt}").status_code == 400
+    assert _change_password(client, stolen, GOOD_PASSWORD).status_code == 429
+
+    owner = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
+    assert _change_password(client, owner, GOOD_PASSWORD).status_code == 200
+    assert client.get("/api/auth/me", headers=_headers(stolen)).status_code == 401
+    assert _login(client, MARKER_EMAIL, "brand-new-password-1").status_code == 200
+
+
+def test_the_password_change_throttle_spares_other_accounts_and_signing_in(tmp_path) -> None:
+    """The budget is the session's, not the address's: every request here
+    comes from one client address, yet another account still changes its
+    password and the throttled one still signs in."""
+    client = build_test_client(tmp_path)
+    limit = client.app.state.container.settings.login_rate_limit_max_attempts
+    admin_token = _token(client)
+    _activate_marker(client, admin_token)
+    marker_token = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
+
+    for attempt in range(limit):
+        _change_password(client, marker_token, f"guess-number-{attempt}")
+    assert _change_password(client, marker_token, "one-guess-too-many").status_code == 429
+
+    assert _change_password(client, admin_token, "admin").status_code == 200
+    assert _login(client, MARKER_EMAIL, GOOD_PASSWORD).status_code == 200
+
+
 def test_public_token_endpoints_need_no_session_but_everything_else_still_does(tmp_path) -> None:
     client = build_test_client(tmp_path)
     assert client.get("/api/auth/invitations/x").status_code == 200

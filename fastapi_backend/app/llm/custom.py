@@ -457,7 +457,7 @@ class CustomProviderSpec:
         if documentation_url:
             _validate_url(documentation_url, field="documentation URL")
 
-        return cls(
+        spec = cls(
             id=resolved_id,
             label=label,
             vendor=_text(payload.get("vendor"), limit=MAX_LABEL_LENGTH),
@@ -519,6 +519,8 @@ class CustomProviderSpec:
             updated_at=_text(payload.get("updatedAt") or payload.get("updated_at"), limit=64),
             updated_by=_text(payload.get("updatedBy") or payload.get("updated_by"), limit=120),
         )
+        _validate_endpoint(spec.resolved_base_url())
+        return spec
 
 
 # The three fields the module docstring calls out as able to carry a *second*
@@ -557,6 +559,35 @@ def _validate_url(url: str, *, field: str = "base URL") -> None:
         )
     if not parsed.netloc:
         raise CustomProviderError(f"The {field} is missing a host name.")
+    _refuse_login(parsed.netloc, field)
+
+
+def _refuse_login(netloc: str, field: str) -> None:
+    # "@" in the netloc, not ``parsed.username``: "https://@host" has an empty
+    # user name and is still a login, while "@" in the path is not one.
+    if "@" in netloc:
+        raise CustomProviderError(
+            f"The {field} cannot contain a user name or password, because every "
+            "signed-in marker can read it. Keep credentials in the API key, Extra "
+            "headers or Extra query parameters, which only administrators can read back."
+        )
+
+
+def _validate_endpoint(resolved_url: str) -> None:
+    """Refuse a base URL that would carry a credential.
+
+    The base URL is public shape (scheme, host, path): every marker reads it. It
+    is judged with the placeholders filled in, because ``{accountId}`` can
+    smuggle a login in. Messages never repeat the URL; they reach logs and the
+    422 body.
+    """
+    _refuse_login(urlparse(resolved_url).netloc, "base URL")
+    if "?" in resolved_url or "#" in resolved_url:
+        raise CustomProviderError(
+            "The base URL cannot contain a query string or a fragment, because every "
+            "signed-in marker can read it. Put a parameter the endpoint needs under "
+            "Extra query parameters, which only administrators can read back."
+        )
 
 
 # A custom provider's endpoint routinely lives on this deployment's own
@@ -569,7 +600,7 @@ def _validate_url(url: str, *, field: str = "base URL") -> None:
 ENDPOINT_ADDRESS_POLICY = AddressPolicy(block_private=False)
 
 
-def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
+async def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
     """Refuse a definition whose *resolved* endpoint reaches an address this
     server should not call on an admin's behalf.
 
@@ -599,7 +630,7 @@ def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
             "this deployment's own private network is fine; the API's own host, or a "
             "link-local / cloud-metadata address, is not."
         )
-    addresses = resolve_hostname(host)
+    addresses = await resolve_hostname(host)
     if not addresses:
         raise CustomProviderError(f"The endpoint host '{host}' could not be resolved.")
     if any(ENDPOINT_ADDRESS_POLICY.is_blocked(address) for address in addresses):

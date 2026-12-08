@@ -45,6 +45,7 @@ def _upload(declared_size: int, part_size: int) -> dict:
                 "kind": "video",
                 "key": "sessions/s-1/source/video/v.mp4",
                 "sizeBytes": declared_size,
+                "partSizeBytes": part_size,
                 "parts": [],
                 "status": "uploading",
             }
@@ -82,7 +83,7 @@ def test_replacing_a_part_does_not_count_the_old_copy(tmp_path) -> None:
     async def scenario() -> None:
         settings = _settings(tmp_path, upload_part_size_mb=1)
         storage = LocalObjectStorageService(settings)
-        upload = _upload(declared_size=10, part_size=settings.upload_part_size_bytes)
+        upload = _upload(declared_size=10, part_size=5)
 
         await storage.put_part(upload, "file-1", 1, b"01234")
         await storage.put_part(upload, "file-1", 1, b"56789")  # same part, retried
@@ -96,7 +97,7 @@ def test_a_part_within_the_declaration_is_accepted(tmp_path) -> None:
     async def scenario() -> None:
         settings = _settings(tmp_path, upload_part_size_mb=1)
         storage = LocalObjectStorageService(settings)
-        upload = _upload(declared_size=10, part_size=settings.upload_part_size_bytes)
+        upload = _upload(declared_size=10, part_size=5)
 
         await storage.put_part(upload, "file-1", 1, b"01234")
         result = await storage.put_part(upload, "file-1", 2, b"56789")

@@ -257,6 +257,12 @@ export function validateDraft(draft, { existingIds = [], isNew = true } = {}) {
     errors.baseUrl = 'Enter the inference endpoint — without one there is nothing to call.';
   } else if (!/^https?:\/\/[^/\s]+/i.test(baseUrl)) {
     errors.baseUrl = 'The endpoint must start with https:// or http:// followed by a host name.';
+  } else if (/^https?:\/\/[^/?#]*@/i.test(baseUrl)) {
+    errors.baseUrl =
+      'Leave the user name and password out of the endpoint: every marker can read it. Put a gateway login under Extra headers.';
+  } else if (/[?#]/.test(baseUrl)) {
+    errors.baseUrl =
+      'Leave the query string out of the endpoint: every marker can read it. Put a parameter it needs under Extra query parameters.';
   }
 
   if (draft?.authScheme === AUTH_SCHEME.HEADER && !String(draft?.authHeaderName || '').trim()) {

@@ -79,7 +79,10 @@ def _fake_endpoint_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     fixed public (TEST-NET-3, RFC 5737) address stands in so every save here
     exercises the real validation *logic* without a live-network dependency.
     """
-    monkeypatch.setattr("app.llm.custom.resolve_hostname", lambda host: ["203.0.113.10"])
+    async def resolve_hostname(host: str) -> list[str]:
+        return ["203.0.113.10"]
+
+    monkeypatch.setattr("app.llm.custom.resolve_hostname", resolve_hostname)
 
 
 def build_service(tmp_path: Path) -> CustomProviderService:

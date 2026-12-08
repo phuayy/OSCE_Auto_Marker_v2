@@ -100,12 +100,20 @@ async def change_password(
     Every other session the account holds ends (the token version moves); the
     response carries a fresh token so *this* one continues without a new
     sign-in.
+
+    The current password is a guess like any at the sign-in form, so it is
+    throttled at the same rate, counted per bearer token: a stolen token is no
+    faster a way to learn the password than the login screen, and its guesses
+    cannot spend the owner's own session's budget, so the owner can still
+    change the password and end it. Minting another token takes the password.
     """
     actor = get_auth_payload(request)
     if not actor:
         raise HTTPException(status_code=401, detail="Authentication required.")
+    account_id = str(actor["sub"])
+    container.password_change_rate_limiter.check(f"{account_id}:{actor.get('tokenId') or ''}")
     return await container.user_admin.change_own_password(
-        str(actor["sub"]),
+        account_id,
         current_password=payload.currentPassword,
         new_password=payload.newPassword,
     )
