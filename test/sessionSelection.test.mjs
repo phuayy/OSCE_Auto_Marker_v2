@@ -69,6 +69,13 @@ test('availability: delete covers any non-uploading session the viewer may chang
   assert.equal(bulkAvailability(entries, admin)[BulkAction.DELETE].count, 3);
 });
 
+test('availability: export is open to every marker but needs results', () => {
+  const entries = [row('a', 'completed', 'other'), row('b', 'cropped', 'other'), row('c', 'failed')];
+  const e = bulkAvailability(entries, marker)[BulkAction.EXPORT];
+  assert.equal(e.count, 2);
+  assert.match(e.reason, /no results/);
+});
+
 test('nothing eligible: not allowed, with a reason; an empty selection has none', () => {
   const r = bulkAvailability([row('a', 'completed')], marker)[BulkAction.RERUN];
   assert.deepEqual({ allowed: r.allowed, count: r.count }, { allowed: false, count: 0 });
@@ -105,4 +112,14 @@ test('a malformed response is reported, never counted as success', () => {
     assert.equal(s.tone, 'danger');
     assert.deepEqual(s.succeededIds, []);
   }
+});
+
+import { MAX_EXPORT_SESSIONS } from '../src/lib/sessionSelection.js';
+
+test('export is capped so its query string stays a sane length', () => {
+  const many = Array.from({ length: MAX_EXPORT_SESSIONS + 1 }, (_, i) => row(`s${i}`, 'completed'));
+  const e = bulkAvailability(many, marker)[BulkAction.EXPORT];
+  assert.equal(e.allowed, false);
+  assert.match(e.reason, /at most 100/);
+  assert.equal(bulkAvailability(many.slice(1), marker)[BulkAction.EXPORT].allowed, true);
 });

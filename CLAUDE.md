@@ -141,7 +141,8 @@ OSCE-AI-FYP/
 │       │   ├── access.py       # may_mutate / ensure_may_mutate — creator-or-admin gate on a provenance-bearing record
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
 │       │   ├── communication_rubric.py  # The communication-rubric-v1 document: scale, max, pass mark, validation of an edited rubric
-│       │   └── clip_summaries.py  # Pure cohort-summary rows for a long recording's Analytics view
+│       │   ├── clip_summaries.py  # Pure cohort-summary rows for a long recording's Analytics view
+│       │   └── results_export.py  # Whole-exam CSV export: filter, rows, long/wide layouts (pure)
 │       ├── mail/               # Outbound email: one contract, one backend per deployment
 │       │   ├── base.py             # EmailMessage, EmailSender Protocol, EmailDeliveryError
 │       │   ├── smtp.py             # SmtpEmailSender (aiosmtplib)
@@ -2038,7 +2039,10 @@ result, and two different things are called a "session" on it: the *scored*
 session (`sessionId` — a clip child of a long recording, the upload itself
 otherwise; one per `studentId`) and the *recording* it belongs to
 (`rootSessionId` / `rootSessionName` / `rootSessionCreatedAt` — the parent of a
-clip child, the session itself otherwise). The recording of a long workflow is
+clip child, the session itself otherwise). Every timestamp on a row is UTC ISO-8601 with `Z`
+(`core.utils.utc_iso`: SQLite's naive stored values are UTC), because a browser reads an
+offset-less string as local time and the page's date window would then disagree with the
+export's UTC comparison. The recording of a long workflow is
 never scored, so it has no `assessment_sessions` row and its name exists only
 in `sessions`; `AssessmentRepository.list_result_rows` resolves it with a LEFT
 OUTER JOIN on `coalesce(parent_session_id, id)`, which is why the page can list
@@ -2055,6 +2059,38 @@ render against the freshly loaded catalog (a refresh can delete what a stored
 filter names), never in an effect — so no frame is drawn from a selection the
 controls could not show. The results table's Session column names the
 recording; its Student column the scored subject.
+
+**The marks leave the page two ways, and only one asks the server.** "Download
+results (CSV)" is built in the browser from the rows the primary filter keeps
+([lib/analyticsExport.js](src/lib/analyticsExport.js) `resultRowsToCsv`: BOM,
+raw numbers whatever the score-display preference, formula-escaped by the
+existing `csvCell`). "Download per-criterion marks" calls `GET
+/api/analytics/export` (`format=long|wide`, `resultType`, repeatable
+`rootSessionIds` ≤ 500 / `sessionIds` ≤ 2000 / `studentIds` ≤ 2000, `from`/`to` on the assessment's `created_at`, each a date (a whole UTC day) or
+an ISO-8601 instant with an offset such as `2026-11-20T00:00:00+08:00`; both
+ends are inclusive, an instant to the microsecond; any bad value is a 422, open
+to every marker) because `assessment_criteria` is not in the rows the page
+loaded; `criteriaExportParams` maps the page's filter onto those parameters,
+sending `filterWindow` (the window `applyFilter` itself uses) as exact instants,
+so a preset or a custom range in any browser time zone yields exactly the rows
+the page shows. The response is a streamed attachment (BOM once, CRLF,
+`osce-criteria-<day>.csv`): `AssessmentRepository.stream_criterion_export_rows`
+selects columns only (never `payload_json`) with `yield_per`, and
+`AssessmentService.open_results_export` counts first — over `MAX_EXPORT_ROWS`
+(250,000, `app/domain/results_export.py`) is a 422 "Narrow the filter" before a
+byte is sent, since a truncated CSV looks finished. A scored result with no
+criterion rows still appears (blank criterion cells). **Wide** columns are keyed
+by (result type, criterion number, label), never by position, in order of first
+appearance, so a reworded or renumbered rubric gets its own column; the layout
+is learnt by a first pass and written by a second (only the column map is held),
+both inside one `OrmDatabase.read_snapshot()` (SQLite WAL snapshot, PostgreSQL
+REPEATABLE READ; no write lock) so a re-score between them cannot add a row
+under a column the header lacks,
+and a `Rubric` column numbers the criteria sets (`Content 2`) when any result
+type has more than one. Cells are escaped by `app/core/csv_export.py`, the
+server twin of `csvCell`. Only content and communication results are exported
+(`ScoredResultType`). `apiBlob` in `lib/apiFetch.js` is `apiJson` for a file.
+
 
 ---
 
@@ -3002,7 +3038,7 @@ marker's input to a run.
 - `OrmDatabase.unit_of_work()` joins repository operations in the current task into one transaction. Participating repositories must use `transaction()` and flush rather than calling `commit()` themselves. Child tasks do not inherit the transaction. Upload initiation, assembly transitions, final upload/session/job/video persistence, and expiry state changes use this boundary; heavy file assembly stays outside it.
 - Lock order is database transaction before the queue's enqueue lock. Upload mutations lock the session before its upload row on PostgreSQL; SQLite uses `BEGIN IMMEDIATE`. Dispatch assembly/processing only after commit.
 - `GET /api/sessions` defaults to 200 rows, with bounded `limit` and opaque `cursor`, ordered by `(created_at DESC, id DESC)`. `rootsOnly` serves dashboard pages; `parentSessionId` independently pages the open recording's child assessments. Internal recovery still uses the unbounded service projection. Page cache keys include filters and cursor and retain session change-feed invalidation.
-- **List filters and bulk actions.** `GET /api/sessions` also takes `q` (case-insensitive name substring, trimmed, at most 100 chars, LIKE wildcards escaped; a scan, folding only ASCII case on SQLite), repeatable `status` (any of), `createdBy` (`me` or a user id, on the indexed `created_by`) and `workflow` (`standard` also matches a session with none recorded). They are parsed once into `SessionListFilter` ([domain/session_filters.py](fastapi_backend/app/domain/session_filters.py)); bad values are 422, and the page-cache key includes the whole normalised filter. `POST /api/sessions/bulk` `{action, sessionIds (1-100, unique), options?}` answers 200 `{results: [{sessionId, ok, status, error?, code?}], summary}`: items run sequentially in request order, each behind `ensure_may_mutate` (the route has no `{session_id}`, so `test_session_routes_are_guarded.py` allowlists it) and the same service call as the single route; one failure never stops the rest (a clip ticked beside its recording that the recording's delete already removed reports `ok` with `note: "Deleted with its recording."`). Per-item status/message come from `core/error_mapping.classify_error`, which `api/errors.http_error` also wraps. Actions are the `BULK_SESSION_ACTIONS` registry in [session_bulk_service.py](fastapi_backend/app/services/session_bulk_service.py) (`BulkAction(handler, charges_budget, options_model)`); `rerun` spends the expensive-operation budget once per request, after validation (`charge_expensive_operation`, the same helper `require_expensive_operation` uses), and gives the unit back when no item was admitted; `delete` spends none. `rescore` (options `{branches}`, the single route's body; `RescoreRequest`) is charged the same way and reports a refused item with its `RescoreCode` in `code` (`in_flight`, `no_transcript`, `not_rescorable`) instead of the generic status code; the bar's **Re-score** opens `RescoreDialog` in bulk mode.
+- **List filters and bulk actions.** `GET /api/sessions` also takes `q` (case-insensitive name substring, trimmed, at most 100 chars, LIKE wildcards escaped; a scan, folding only ASCII case on SQLite), repeatable `status` (any of), `createdBy` (`me` or a user id, on the indexed `created_by`) and `workflow` (`standard` also matches a session with none recorded). They are parsed once into `SessionListFilter` ([domain/session_filters.py](fastapi_backend/app/domain/session_filters.py)); bad values are 422, and the page-cache key includes the whole normalised filter. `POST /api/sessions/bulk` `{action, sessionIds (1-100, unique), options?}` answers 200 `{results: [{sessionId, ok, status, error?, code?}], summary}`: items run sequentially in request order, each behind `ensure_may_mutate` (the route has no `{session_id}`, so `test_session_routes_are_guarded.py` allowlists it) and the same service call as the single route; one failure never stops the rest (a clip ticked beside its recording that the recording's delete already removed reports `ok` with `note: "Deleted with its recording."`). Per-item status/message come from `core/error_mapping.classify_error`, which `api/errors.http_error` also wraps. Actions are the `BULK_SESSION_ACTIONS` registry in [session_bulk_service.py](fastapi_backend/app/services/session_bulk_service.py) (`BulkAction(handler, charges_budget, options_model)`); `rerun` spends the expensive-operation budget once per request, after validation (`charge_expensive_operation`, the same helper `require_expensive_operation` uses), and gives the unit back when no item was admitted; `delete` spends none. `rescore` (options `{branches}`, the single route's body; `RescoreRequest`) is charged the same way and reports a refused item with its `RescoreCode` in `code` (`in_flight`, `no_transcript`, `not_rescorable`) instead of the generic status code; the bar's **Re-score** opens `RescoreDialog` in bulk mode. A bulk **Export** (any marker, up to `MAX_EXPORT_SESSIONS` finished sessions) is the Analytics export request (`requestCriteriaExport`), and `test/dashboardServerContract.test.mjs` pins the list-filter, bulk-answer and export parameters against the server's limits.
 - Targeted verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_upload_records.py tests/test_session_pagination.py tests/test_session_maintenance.py tests/test_routes.py tests/test_alembic_migrations.py`; frontend pagination: `node --test test/sessionPages.test.mjs`.
 - Resource admission: `require_expensive_operation` shares one per-account hourly budget across upload initiation and session/clip/job compute entry points. **The budget is spent by admitted work, not by attempts.** The dependency takes the unit before the handler runs (so concurrent requests cannot overspend it) and refunds it when the handler raises — a 409 for a session already in flight, an upload over the concurrent cap, an invalid body, a 500 — because a refused request did no work. Two answers succeed without queuing anything and refund it themselves: a "Run selected" batch whose every clip was refused, and a recrop of a clip never cut (`job: null`). An assessment answered with the clip's child already in flight still spends its unit; the browser never sends one (a running clip is not selectable). Every route declares it as `EXPENSIVE_OPERATION` (function scope: the refund lands before the client reads the refusal). `POST /api/uploads/initiate` declares `UPLOAD_ADMISSION` instead: the same charge and refund, or one unit of the caller's batch allowance when `X-Upload-Batch` is sent (see **Many recordings**). It used to be charged at the door, so ten clicks on a busy session's Re-run locked the account out of every expensive action for an hour. Upload service admission locks the account and counts persisted active uploads in the creation transaction; retryable failed uploads retain a slot until abort/expiry, and assembly consumes capacity even after transfer expiry. Migration `0013` indexes the admission query. Verify with `uv run --no-sync pytest fastapi_backend/tests/test_resource_admission.py fastapi_backend/tests/test_expensive_budget_refunds.py fastapi_backend/tests/test_auth_security.py` and `node --test test/streamTicket.test.mjs`.
 - Bearer credentials belong only in Authorization headers. Media/SSE use short-lived tickets; failed minting must never add a bearer query parameter. Query strings can still contain ticket credentials, so logs are not credential-free.

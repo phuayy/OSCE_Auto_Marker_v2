@@ -15,7 +15,17 @@ export const BulkAction = Object.freeze({
   RERUN: 'rerun',
   RESCORE: 'rescore',
   DELETE: 'delete',
+  EXPORT: 'export',
 });
+
+/** Sessions whose results exist to export: a scored session, or a recording split into clips. */
+const EXPORTABLE_STATUSES = new Set([SessionStatus.COMPLETED, SessionStatus.CROPPED]);
+
+/**
+ * The export is a GET carrying every id in its query string; a few hundred
+ * 36-character ids would pass the 8 KB request-line limit most proxies keep.
+ */
+export const MAX_EXPORT_SESSIONS = 100;
 
 export function toggleSelection(selection, id) {
   const next = new Set(selection);
@@ -67,6 +77,8 @@ function eligibility(action, entry, identity) {
     case BulkAction.DELETE:
       if (entry.status === SessionStatus.UPLOADING) return 'still uploading';
       return canMutateSession(identity, entry) ? null : 'created by someone else';
+    case BulkAction.EXPORT:
+      return EXPORTABLE_STATUSES.has(entry.status) ? null : 'no results to export yet';
     default:
       return 'unknown action';
   }
@@ -92,10 +104,13 @@ export function bulkAvailability(entries, identity) {
       if (why === null) count += 1;
       else skipped.push(why);
     }
+    const tooMany = action === BulkAction.EXPORT && count > MAX_EXPORT_SESSIONS;
     result[action] = {
-      allowed: count > 0,
+      allowed: count > 0 && !tooMany,
       count,
-      reason: skipped.length === 0 ? '' : `${skipped.length} skipped: ${skipped[0]}`,
+      reason: tooMany
+        ? `Select at most ${MAX_EXPORT_SESSIONS} sessions to export at once`
+        : skipped.length === 0 ? '' : `${skipped.length} skipped: ${skipped[0]}`,
     };
   }
   return result;

@@ -1,11 +1,14 @@
 import React, { useRef, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
-import { Loader2, RefreshCw, RotateCw, Trash2, X } from 'lucide-react';
+import { Download, Loader2, RefreshCw, RotateCw, Trash2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Modal } from '@/components/ui/dialog';
 import { RescoreDialog } from '@/components/RescoreDialog.jsx';
 import { apiJson } from '@/lib/apiFetch';
+import { emptyFilter } from '@/lib/analyticsFilters';
+import { requestCriteriaExport } from '@/lib/analyticsExport';
+import { downloadBlob } from '@/lib/download';
 import {
   BulkAction,
   bulkAvailability,
@@ -76,9 +79,27 @@ export function BulkActionBar({ entries, identity, onClear, onSettled }) {
     }
   }
 
+  async function exportResults() {
+    const ids = eligibleIds(BulkAction.EXPORT, entries, identity);
+    if (ids.length === 0 || busy) return;
+    setBusy(BulkAction.EXPORT);
+    setOutcome(null);
+    try {
+      // The Analytics page's own request: these recordings, no time window.
+      const { blob, fileName } = await requestCriteriaExport({ ...emptyFilter(), sessionIds: ids });
+      downloadBlob(fileName, blob);
+      setOutcome({ failures: [], tone: 'success', message: `Exported results for ${ids.length === 1 ? '1 session' : `${ids.length} sessions`}.` });
+    } catch (error) {
+      setOutcome({ failures: [], tone: 'danger', message: error.message || 'The export failed.' });
+    } finally {
+      setBusy('');
+    }
+  }
+
   const buttons = [
     { action: BulkAction.RERUN, label: 'Re-run failed', icon: RotateCw, variant: 'outline', run: () => runBulk(BulkAction.RERUN) },
     { action: BulkAction.RESCORE, label: 'Re-score', icon: RefreshCw, variant: 'outline', run: chooseRescore },
+    { action: BulkAction.EXPORT, label: 'Export results', icon: Download, variant: 'outline', run: exportResults },
     { action: BulkAction.DELETE, label: 'Delete', icon: Trash2, variant: 'destructive', run: () => setConfirmingDelete(true) },
   ];
 
