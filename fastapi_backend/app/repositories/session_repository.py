@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
+    SessionDeletedError,
     SessionNameConflictError,
     SessionNotFoundError,
     SessionWriteContractError,
@@ -156,8 +157,11 @@ class SessionRepository:
     async def write(self, session: dict[str, Any], *, allocate_name: Callable[[set[str]], str] | None = None) -> None:
         """Persist ``session`` whole, under the write contract.
 
-        * A row that does not exist yet is created from any dict — that is how
-          uploads and clip children are born.
+        * A row that does not exist yet is created from a dict that was never
+          read (no ``_loadedUpdatedAt``) — that is how uploads and clip
+          children are born. A *stamped* dict aimed at a missing row was read
+          from a row that has since been deleted; it raises
+          :class:`SessionDeletedError` instead of bringing the session back.
         * A row that exists is replaced only by a dict that was ``read`` from it
           (it carries ``_loadedUpdatedAt``) **and** whose stamp still matches
           the row. A mismatch means another writer committed in between, and
@@ -208,6 +212,8 @@ class SessionRepository:
                     await self.database.ensure_write_locked(db_session)
                 session["name"] = await self._allocate(db_session, session, allocate_name, known or set())
             existing = await db_session.get(SessionRecord, session_id)
+            if existing is None and loaded_version is not None:
+                raise SessionDeletedError(session_id)
             if existing is not None:
                 if loaded_version is None:
                     raise SessionWriteContractError(session_id)
