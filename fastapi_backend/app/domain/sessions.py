@@ -78,6 +78,10 @@ IN_FLIGHT_STATUSES: frozenset[str] = frozenset(
     {SessionStatus.ASSEMBLING, SessionStatus.QUEUED, SessionStatus.PROCESSING}
 )
 
+# The source video is still arriving: the session has no finished file to
+# purge, and the upload that is writing it must not lose it.
+UPLOAD_STATUSES: frozenset[str] = frozenset({SessionStatus.WAITING_FOR_UPLOAD, SessionStatus.UPLOADING})
+
 # In-flight statuses that a *job row* is responsible for. ``assembling`` is
 # owned by the upload assembler, which has its own startup recovery.
 JOB_DRIVEN_STATUSES: frozenset[str] = frozenset({SessionStatus.QUEUED, SessionStatus.PROCESSING})
@@ -141,7 +145,8 @@ def ensure_source_video_kept(session: dict[str, Any]) -> None:
 
 def source_video_in_use(session: dict[str, Any]) -> bool:
     """Whether the session's own record says something may be reading its
-    source video: a run in flight, a clip export, or a playable copy being made.
+    source video: a run in flight, an upload still arriving, a clip export, or
+    a playable copy being made.
 
     The retention sweep claims a video only when this is false, in the same
     write. Each of these states is written before its job is enqueued, so the
@@ -149,7 +154,7 @@ def source_video_in_use(session: dict[str, Any]) -> bool:
     rows themselves are checked after the claim (see
     ``SessionMaintenanceService.purge_expired_video``).
     """
-    if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES:
+    if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES | UPLOAD_STATUSES:
         return True
     export = session.get("clipExport")
     if isinstance(export, dict) and str(export.get("status")) in LIVE_CLIP_EXPORT_STATUSES:
@@ -216,6 +221,7 @@ __all__ = [
     "SessionPayload",
     "SessionStatus",
     "TERMINAL_STATUSES",
+    "UPLOAD_STATUSES",
     "empty_outputs",
     "ensure_source_video_kept",
     "existing_file",

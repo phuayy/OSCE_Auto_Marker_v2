@@ -138,3 +138,35 @@ def password_policy_errors(password: str, *, forbidden: tuple[str, ...] = ()) ->
             errors.append("The password must not be your username or email address.")
             break
     return errors
+
+
+# What the shipped examples carry (.env.example, README, deploy/*.example) and
+# the obvious stand-ins, compared whole after folding case, punctuation and a
+# trailing run of digits: "ChangeMe-1234567" is "change-me" to anyone who has
+# read the example, while "Correct-Horse-Password-7" is simply a password that
+# contains a word and is not refused.
+_PLACEHOLDER_PASSWORDS = frozenset(
+    {"changeme", "choosealoginpassword", "password", "passw0rd", "admin", "administrator", "secret", "example"}
+)
+_PLACEHOLDER_PREFIXES = ("<generate",)
+
+
+def _looks_like_placeholder(password: str) -> bool:
+    lowered = str(password or "").strip().lower()
+    if lowered.startswith(_PLACEHOLDER_PREFIXES):
+        return True
+    folded = "".join(ch for ch in lowered if ch.isalnum()).rstrip("0123456789")
+    return folded in _PLACEHOLDER_PASSWORDS
+
+
+def bootstrap_password_problems(password: str, *, username: str) -> list[str]:
+    """Why ``DEFAULT_ADMIN_PASSWORD`` is not fit to guard the first account.
+
+    The same policy every other password meets, plus the placeholders the
+    shipped examples carry. The bootstrap value is the one password nobody
+    typed into a form that enforces the policy, so it is judged here instead.
+    """
+    problems = password_policy_errors(password, forbidden=(username,))
+    if _looks_like_placeholder(password):
+        problems.append("It looks like a placeholder from an example file.")
+    return problems

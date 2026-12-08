@@ -22,7 +22,15 @@ they are all in one place so the routes stay thin:
   account already holds; verification compares the version on every request.
 * **Public endpoints never say whether an account exists.** A password-reset
   request for an unknown address is answered exactly like one for a known
-  address, and the mail failure — if any — goes to the log, not the caller.
+  address — in the same time, because the token and the email for a real
+  account are produced off the response path — and the mail failure, if any,
+  goes to the log, not the caller. A reset request never touches an
+  invitation: an invited account has no password to reset, and a stranger who
+  knows the address must not be able to void the link its owner is waiting on.
+* **No response waits on mail.** The "password changed" notice and the reset
+  email are sent by tracked background tasks, so a slow relay cannot stall the
+  fresh token a password change must hand back (the token version has already
+  moved; a tab that does not receive its new token is signed out).
 
 Delivery is best-effort at the *request* level: an invitation whose email
 bounced is still an invited account, reported as such, with "Resend" and (when
@@ -41,6 +49,7 @@ from typing import Any, Callable
 from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.json_utils import read_json_file
+from app.core.tasks import BackgroundTaskRegistry
 from app.core.security import hash_action_token, hash_password, new_action_token, verify_password
 from app.database.models import UserActionTokenRecord, UserRecord, utc_now
 from app.domain.users import (
@@ -48,6 +57,7 @@ from app.domain.users import (
     UserRole,
     UserStatus,
     UserVocabularyError,
+    bootstrap_password_problems,
     normalize_display_name,
     normalize_email,
     normalize_login_identifier,
@@ -207,6 +217,11 @@ class UserAdminService:
         self.auth = auth
         self.mailer = mailer
         self._clock = clock
+        self._tasks = BackgroundTaskRegistry()
+
+    async def drain(self) -> None:
+        """Await in-flight notices and reset emails. Called on shutdown."""
+        await self._tasks.drain()
 
     # --- startup ---------------------------------------------------------------
 
@@ -271,6 +286,7 @@ class UserAdminService:
                 "(and storage/auth/credentials.json is missing). Set it in .env or platform secrets."
             )
         username = normalize_username(self.settings.default_admin_username)
+        self._check_bootstrap_password(username)
         password_hash = await asyncio.to_thread(
             hash_password, self.settings.default_admin_password, self.settings.auth_bcrypt_rounds
         )
@@ -285,6 +301,28 @@ class UserAdminService:
         self.directory.invalidate("bootstrap admin created")
         logger.info("Created the administrator account '%s' from DEFAULT_ADMIN_*.", username)
         return BootstrapOutcome(action="created", username=username)
+
+    def _check_bootstrap_password(self, username: str) -> None:
+        """Hold ``DEFAULT_ADMIN_PASSWORD`` to the password policy and refuse the
+        placeholders the example files ship.
+
+        Judged here rather than in ``Settings.startup_fatal_errors`` because it
+        only matters when a bootstrap actually happens: an existing deployment
+        keeps whatever the variable still says. Production refuses to start
+        (before any account exists); anywhere else it is a warning, so the
+        portable bundle's documented first sign-in keeps working.
+        """
+        problems = bootstrap_password_problems(self.settings.default_admin_password, username=username)
+        if not problems:
+            return
+        message = (
+            "DEFAULT_ADMIN_PASSWORD is not acceptable for the first administrator: "
+            + " ".join(problems)
+            + " Set a strong password of your own before the first boot."
+        )
+        if self.settings.is_production:
+            raise RuntimeError(f"Refusing to start: {message}")
+        logger.warning("%s Change it on the Account page after signing in.", message)
 
     # --- reads -----------------------------------------------------------------
 
@@ -485,22 +523,21 @@ class UserAdminService:
     async def request_password_reset(self, identifier: str) -> None:
         """Public: whoever holds the mailbox gets a link; everyone else learns nothing.
 
-        An invited-but-never-activated account is sent its invitation again —
-        it has no password to reset — and an unknown or disabled account is
-        silently ignored. The caller answers the same way in every case.
+        Only an active account with an address gets anything, and what it gets
+        (the token and the email) is produced after this returns, so the
+        caller spends one lookup whatever it asked about and cannot tell a
+        known address from an unknown one by how long the answer took. An
+        invited account is ignored like an unknown one: it has no password to
+        reset, and this endpoint is open to anyone who knows the address, so it
+        must not be able to void the invitation that account is waiting on.
         """
         record = await self.repository.find_by_login(normalize_login_identifier(identifier))
-        if record is None or not record.email:
+        if record is None or not record.email or record.status != UserStatus.ACTIVE.value:
             return
-        try:
-            if record.status == UserStatus.ACTIVE.value:
-                outcome = await self._send_reset(record, actor_id=None)
-            elif record.status == UserStatus.INVITED.value:
-                outcome = await self._send_invitation(record, actor_id=None, actor_name="")
-            else:
-                return
-        except UserAdminError:
-            return
+        self._tasks.spawn(self._send_requested_reset(record), name="password-reset-request")
+
+    async def _send_requested_reset(self, record: UserRecord) -> None:
+        outcome = await self._send_reset(record, actor_id=None)
         if not outcome.sent and outcome.error:
             logger.warning("Password-reset email to %s failed: %s", record.email, outcome.error)
 
@@ -593,7 +630,7 @@ class UserAdminService:
         updated = await self.repository.update(user.id, mutate)
         self.directory.invalidate("password reset")
         assert updated is not None
-        await self._notify_password_changed(updated)
+        self._tasks.spawn(self._notify_password_changed(updated), name="password-changed-notice")
         return self.repository.to_public(updated)
 
     async def change_own_password(self, user_id: str, *, current_password: str, new_password: str) -> dict[str, Any]:
@@ -615,7 +652,7 @@ class UserAdminService:
         self.directory.invalidate("password changed")
         snapshot = await self.directory.get(record.id)
         assert snapshot is not None
-        await self._notify_password_changed(record)
+        self._tasks.spawn(self._notify_password_changed(record), name="password-changed-notice")
         return self.auth.issue_session_token(snapshot)
 
     async def _checked_token(self, raw_token: str, purpose: ActionTokenPurpose) -> tuple[UserActionTokenRecord, UserRecord]:

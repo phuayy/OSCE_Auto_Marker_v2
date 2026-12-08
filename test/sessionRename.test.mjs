@@ -111,24 +111,31 @@ test('the field limit is the session name limit', () => {
 });
 
 test('the dashboard input is gated by ownership and limited in length', () => {
-  const src = readFileSync(new URL('../src/OSCEAiMarkerMockup.jsx', import.meta.url), 'utf8');
-  assert.equal(src.includes('sessionNameDrafts'), false);
-  assert.equal(src.includes('renamingSessionId'), false);
-  assert.match(src, /maxLength=\{SESSION_NAME_MAX_LENGTH\}/);
-  assert.match(src, /!canMutateSession\(authUser, sessionEntry\)\s*\}\s*title=/);
+  const dashboard = readFileSync(new URL('../src/OSCEAiMarkerMockup.jsx', import.meta.url), 'utf8');
+  const card = readFileSync(new URL('../src/dashboard/SessionCard.jsx', import.meta.url), 'utf8');
+  for (const src of [dashboard, card]) {
+    assert.equal(src.includes('sessionNameDrafts'), false);
+    assert.equal(src.includes('renamingSessionId'), false);
+  }
+  assert.match(card, /maxLength=\{SESSION_NAME_MAX_LENGTH\}/);
+  assert.match(card, /disabled=\{nameSaving \|\| !mayMutate\}/);
+  assert.match(dashboard, /mayMutate=\{canMutateSession\(authUser, sessionEntry\)\}/);
 });
 
 test('Escape cancels without the blur it triggers saving the draft', () => {
   // Found in a browser pass: Escape queued cancelEdit, then blur() ran
   // synchronously with the render's stale renameState and saved the draft.
   // The cancel has to be visible to that blur without waiting for a render.
-  const src = readFileSync(new URL('../src/OSCEAiMarkerMockup.jsx', import.meta.url), 'utf8');
-  const field = src.indexOf('onBlur={() => commitSessionRename(sessionEntry)}');
-  assert.ok(field > 0, 'the rename field commits on blur');
-  const at = src.indexOf("event.key === 'Escape'", field);
-  const escape = src.slice(at, at + 400);
-  assert.match(escape, /cancelledRenameRef\.current = sessionEntry\.id/);
-  assert.ok(escape.indexOf('cancelledRenameRef.current') < escape.indexOf('.blur()'), 'mark before blurring');
-  const commit = src.slice(src.indexOf('function commitSessionRename'), src.indexOf('function commitSessionRename') + 400);
+  const dashboard = readFileSync(new URL('../src/OSCEAiMarkerMockup.jsx', import.meta.url), 'utf8');
+  const card = readFileSync(new URL('../src/dashboard/SessionCard.jsx', import.meta.url), 'utf8');
+  assert.match(card, /onBlur=\{onNameCommit\}/);
+  const at = card.indexOf("event.key === 'Escape'");
+  assert.ok(at > 0, 'the rename field handles Escape');
+  const escape = card.slice(at, at + 200);
+  assert.match(escape, /onNameCancel\(\)/);
+  assert.ok(escape.indexOf('onNameCancel()') < escape.indexOf('.blur()'), 'mark before blurring');
+  assert.match(dashboard, /onNameCommit=\{\(\) => commitSessionRename\(sessionEntry\)\}/);
+  assert.match(dashboard, /cancelledRenameRef\.current = sessionEntry\.id/);
+  const commit = dashboard.slice(dashboard.indexOf('function commitSessionRename'), dashboard.indexOf('function commitSessionRename') + 400);
   assert.match(commit, /cancelledRenameRef\.current === sessionEntry\.id/);
 });

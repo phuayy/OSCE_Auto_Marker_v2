@@ -1,4 +1,4 @@
-"""Medicine names the corpus corrector takes as said, never as a misrecognition.
+"""Clinical words the corpus corrector takes as said, never as a misrecognition.
 
 A transcript word that spells one of these is a real medicine the speaker named.
 ``transcript_correction`` never rewrites it into a different corpus term: turning
@@ -10,6 +10,13 @@ one lowercase token each: a combination product by its co-name ("co-amoxiclav"),
 an "X acid" by its first word ("tranexamic"). Ordinary English words are left
 out on purpose. They are what a transcriber breaks a clinical term into ("para
 set a mole", "nasal blog"), so protecting them would switch the corrector off.
+
+``CLINICAL_TERMS`` is the same protection for the non-medicine words a corpus
+cannot list the look-alikes of: a correct "hypoglycaemia" is 0.89 similar to a
+corpus "hyperglycaemia" and would otherwise be rewritten into the opposite
+finding. Only real, easily confused terms (both members of each pair, UK and US
+spelling) belong there, never a misspelling. ``PROTECTED_WORDS`` is what the
+corrector reads.
 """
 from __future__ import annotations
 
@@ -126,3 +133,25 @@ MEDICINE_NAMES: frozenset[str] = frozenset(
     zopiclone zuclopenthixol
     """.split()
 )
+
+CLINICAL_TERMS: frozenset[str] = frozenset(
+    """
+    anaemia anemia aphagia aphasia aphonia appendicitis apraxia bradycardia
+    bradypnea bradypnoea bronchiolitis bronchitis carcinoma catalepsy cataract
+    colitis cystitis diarrhea diarrhoea diplegia diplopia dysentery dyspepsia
+    dysphagia dysphasia dysphonia dysplasia dyspnea dyspnoea dyspraxia dysuria
+    enteritis epilepsy gastritis gastroenteritis glaucoma hemiplegia hypercalcaemia
+    hypercalcemia hyperglycaemia hyperglycemia hyperkalaemia hyperkalemia
+    hypernatraemia hypernatremia hyperoxia hypertension hyperthermia hyperthyroidism
+    hypertonia hyperventilation hypocalcaemia hypocalcemia hypoglycaemia
+    hypoglycemia hypokalaemia hypokalemia hyponatraemia hyponatremia hypotension
+    hypothermia hypothyroidism hypotonia hypoventilation hypoxaemia hypoxemia
+    hypoxia ileum ilium ischaemia ischemia laryngitis lymphoma melanoma narcolepsy
+    nephritis osteoarthritis osteomyelitis osteopenia osteoporosis pancreatitis
+    paraplegia pericardial pericarditis peritoneal peritonitis pharyngitis pleural
+    pleuritis pyelonephritis quadriplegia sarcoma septicaemia septicemia tachycardia
+    tachypnea tachypnoea tonsillitis ureter urethra urethritis
+    """.split()
+)
+
+PROTECTED_WORDS: frozenset[str] = MEDICINE_NAMES | CLINICAL_TERMS

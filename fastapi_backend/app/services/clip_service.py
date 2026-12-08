@@ -110,6 +110,11 @@ class ClipService:
         # one. Per process, which is where the API accepts requests; a Hatchet
         # worker takes none.
         self._assess_locks = KeyedLocks()
+        # One export or recrop request at a time per session, from the check
+        # for an occupying job to the job id being attached: the record a
+        # request writes carries no ``jobId`` until its job exists, and in that
+        # window a second request must wait rather than overwrite it.
+        self._export_locks = KeyedLocks()
 
     # ------------------------------------------------------------------
     # Document updates
@@ -480,6 +485,16 @@ class ClipService:
         the session immediately, so the timeline renders the new segmentation
         while the MP4s are still being cut.
         """
+        async with self._export_locks.hold(session_id):
+            return await self._plan_clip_export(session_id, boundaries, labels, kinds)
+
+    async def _plan_clip_export(
+        self,
+        session_id: str,
+        boundaries: list[float],
+        labels: list[str],
+        kinds: list[str] | None,
+    ) -> dict[str, Any]:
         session = await self.sessions.read(session_id)
         _refuse_if_in_flight(session)
         if self.jobs is None:
@@ -552,10 +567,10 @@ class ClipService:
 
         await self._commit(session, plan)
 
-        job = await self.jobs.enqueue(
+        job = await self._enqueue_export(
             session_id,
-            TaskType.EXPORT_CLIPS,
             {"clipCount": pending_total, "planId": plan_id, "scope": str(EXPORT_SCOPE_PLAN)},
+            requested_at,
         )
         job_id = job.get("id")
 
@@ -884,6 +899,57 @@ class ClipService:
                 extra=log_context(session_id, "clip_plan_prune"),
             )
 
+    async def _enqueue_export(
+        self,
+        session_id: str,
+        payload: dict[str, Any],
+        requested_at: str,
+    ) -> dict[str, Any]:
+        """Enqueue the ``export_clips`` job for a record the request just wrote.
+
+        A failed enqueue must not leave that record ``queued`` with no job: the
+        editor would watch an export nothing will ever run. It is marked failed
+        with the reason, guarded on it still being the record this request
+        wrote, and the error goes back to the caller (a retryable 503 unless the
+        queue raised its own refusal).
+        """
+        try:
+            return await self.jobs.enqueue(session_id, TaskType.EXPORT_CLIPS, payload)
+        except Exception as error:
+            logger.error(
+                "Failed to enqueue the clip export for session %s; marking its record failed.",
+                session_id,
+                exc_info=True,
+                extra=log_context(session_id, "clip_export_enqueue"),
+            )
+            message = error.message if isinstance(error, AppError) else "Could not queue the clip export; try again."
+            ended_at = self.pipeline.now_iso()
+
+            def release(current: dict[str, Any]) -> Any:
+                export = current.get("clipExport")
+                if (
+                    not isinstance(export, dict)
+                    or export.get("status") != EXPORT_QUEUED
+                    or export.get("jobId")
+                    or export.get("requestedAt") != requested_at
+                ):
+                    return False
+                export.update({"status": EXPORT_FAILED, "phase": None, "endedAt": ended_at, "error": message})
+                return None
+
+            try:
+                await self.sessions.update(session_id, release)
+            except Exception:
+                logger.error(
+                    "Could not release the clip export record of session %s.",
+                    session_id,
+                    exc_info=True,
+                    extra=log_context(session_id, "clip_export_enqueue"),
+                )
+            if isinstance(error, AppError):
+                raise
+            raise AppError(message, status_code=503, retryable=True) from error
+
     async def request_clip_recrop(self, session_id: str, clip_id: str, start: float, end: float) -> dict[str, Any]:
         """Move one clip's boundaries and queue the job that re-cuts its MP4.
 
@@ -903,6 +969,10 @@ class ClipService:
         never exported has no cut to replace, so only its range moves and the
         answer carries ``job: None``.
         """
+        async with self._export_locks.hold(session_id):
+            return await self._plan_clip_recrop(session_id, clip_id, start, end)
+
+    async def _plan_clip_recrop(self, session_id: str, clip_id: str, start: float, end: float) -> dict[str, Any]:
         session = await self.sessions.read(session_id)
         clip = find_clip(session, clip_id)
         if str(clip.get("kind") or ClipKind.SESSION) == ClipKind.INTERMISSION:
@@ -994,15 +1064,15 @@ class ClipService:
 
         await self._commit(session, replan)
 
-        job = await self.jobs.enqueue(
+        job = await self._enqueue_export(
             session_id,
-            TaskType.EXPORT_CLIPS,
             {
                 "clipCount": 1,
                 "planId": plan_id or None,
                 "scope": str(EXPORT_SCOPE_CLIP),
                 "clipIds": [str(clip_id)],
             },
+            requested_at,
         )
         job_id = job.get("id")
 

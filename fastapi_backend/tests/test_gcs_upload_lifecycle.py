@@ -22,11 +22,13 @@ from pathlib import Path
 import pytest
 from google.api_core.exceptions import NotFound
 
+from app.domain.enums import ScoringBranch
 from app.schemas.uploads import CompleteUploadRequest, InitiateUploadRequest
 from app.services.container import create_container
 from app.services.media_preparation import update_media
 from app.storage import GcsObjectStorageService
 from tests.test_session_maintenance import _init, _settings
+from tests.test_session_rescore import Files, _FakeScoring, _steps
 
 VIDEO = b"v" * 64
 CASE_STUDY = b"%PDF-1.4 fake case study"
@@ -301,3 +303,35 @@ def test_the_expired_upload_sweep_never_deletes_a_committed_upload_objects(tmp_p
 
 async def _init_gcs(container) -> None:
     await _init(container)
+
+
+def test_a_rescore_job_of_a_purged_gcs_session_completes(tmp_path, monkeypatch):
+    async def _run():
+        container, bucket = _gcs_container(tmp_path, monkeypatch, session_video_retention_days=1)
+        await _init_gcs(container)
+        upload_id, sid, keys = await _upload_directly(container, bucket)
+        await container.async_uploads.complete(upload_id, CompleteUploadRequest())
+        await _until_settled(container, sid)
+        await _media_preparation_settled(container, sid)
+        assert await container.session_maintenance.purge_expired_video(sid)
+        files = Files(container, sid)
+
+        def seed(s):
+            s["outputs"].update(files.outputs())
+            s["status"] = "completed"
+            s["pipeline"]["steps"] = _steps()
+
+        await container.sessions.update(sid, seed)
+
+        async def _noop(_job):
+            return None
+
+        container.jobs._dispatch = _noop
+        out = await container.session_maintenance.rescore_session(sid, frozenset({ScoringBranch.CONTENT}))
+        container.pipeline.scoring = _FakeScoring(container)
+        await container.jobs.run_job(out["job"]["id"])
+        s = await container.sessions.read(sid)
+        assert s["status"] == "completed", (s["status"], s.get("error"))
+        await container.shutdown()
+
+    asyncio.run(_run())

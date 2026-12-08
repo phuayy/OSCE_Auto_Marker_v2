@@ -148,6 +148,8 @@ def test_probe_reports_duration_and_frame_size(tmp_path: Path) -> None:
         "codec": "hevc",
         "pixelFormat": "yuvj420p",
         "audioCodec": "pcm_mulaw",
+        "audioStreams": 1,
+        "rotation": 0,
         "width": 2560,
         "height": 1440,
         "durationSeconds": 3605.5,
@@ -197,7 +199,7 @@ def test_prepare_media_skips_the_copy_for_a_playable_source(tmp_path: Path) -> N
 def test_a_failed_transcode_is_reported_not_raised(tmp_path: Path) -> None:
     media, _ = make_media(tmp_path, {"codec_name": "hevc", "pix_fmt": "yuv420p"})
 
-    async def broken_copy(_session: dict[str, Any]) -> None:
+    async def broken_copy(_session: dict[str, Any], **_: Any) -> None:
         raise RuntimeError("ffmpeg died")
 
     media.ensure_playback_copy = broken_copy  # type: ignore[method-assign]
@@ -228,6 +230,55 @@ def test_mark_media_queued_resets_an_earlier_failure() -> None:
     mark_media_queued()(session)
     assert session["files"]["video"]["media"]["status"] == MediaPreparationStatus.QUEUED
     assert session["files"]["video"]["media"]["error"] is None
+
+
+def test_mark_media_queued_leaves_a_running_record_running() -> None:
+    from app.services.media_preparation import update_media
+
+    session = {"files": {"video": {"absolutePath": "/x.mp4", "media": {
+        "status": "running", "stage": "converting", "progress": 0.4, "attempts": 1}}}}
+    mark_media_queued()(session)  # a re-request while the job converts reuses that job
+    update_media(progress=0.55)(session)  # the running job's next progress write
+    media = session["files"]["video"]["media"]
+    assert media["status"] == MediaPreparationStatus.RUNNING
+    assert media["progress"] == 0.55 and media["stage"] == "converting"
+
+
+def test_a_failed_enqueue_releases_the_queued_record(tmp_path: Path) -> None:
+    from app.core.exceptions import AppError
+    from app.schemas.uploads import CompleteUploadRequest
+    from app.services.container import create_container
+    from tests.fixtures.local_upload import PDF, local_upload, settled, stub_ffprobe
+    from tests.test_session_maintenance import _init, _settings
+
+    async def _run() -> None:
+        c = create_container(_settings(tmp_path))
+        await _init(c)
+        stub_ffprobe(c)
+
+        async def noop(_job):
+            return None
+
+        c.jobs.start_job = noop  # nothing executes prepare_media
+        uid, sid = await local_upload(c, PDF)
+        await c.async_uploads.complete(uid, CompleteUploadRequest())
+        await settled(c, sid)
+        for job in await c.jobs.list_jobs(sid):
+            if job["taskType"] == "prepare_media":
+                await c.jobs.cancel(job["id"], "x")
+
+        async def down(*_a, **_k):
+            raise AppError("queue down", status_code=503)
+
+        c.jobs.enqueue = down
+        with pytest.raises(AppError) as refused:
+            await c.session_maintenance.request_media_preparation(sid)
+        assert refused.value.status_code == 503
+        media = (await c.sessions.read(sid))["files"]["video"]["media"]
+        assert media["status"] == MediaPreparationStatus.FAILED and media["error"]
+        await c.shutdown()
+
+    asyncio.run(_run())
 
 
 def test_prepare_media_is_a_side_task_of_the_queue() -> None:

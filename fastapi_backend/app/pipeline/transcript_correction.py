@@ -27,7 +27,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from app.pipeline.medicine_names import MEDICINE_NAMES
+from app.pipeline.medicine_names import PROTECTED_WORDS
 from app.pipeline.phonetics import phonetic_codes
 
 _EDGE_PUNCTUATION = ".,;:!?…\"'()[]{}"
@@ -279,9 +279,9 @@ class _ProtectedTerms:
     Two kinds. A window carrying a correctly transcribed corpus term plus a
     neighbouring word ("nasal block or") is not a misrecognition of any term —
     it is the term, and rewriting it would delete the neighbour. And a window
-    naming a real medicine ([app/pipeline/medicine_names.py]) said that
-    medicine: "quinine" is not a misheard "quinidine", nor "prednisolone" a
-    misheard "prednisone", whether or not the corpus lists them. A medicine may
+    naming a real medicine or clinical term ([app/pipeline/medicine_names.py])
+    said it: "quinine" is not a misheard "quinidine", nor "hypoglycaemia" a
+    misheard "hyperglycaemia", whether or not the corpus lists them. One may
     stay inside a rewrite only when the term names it too, so "insulin glar
     jean" still becomes "insulin glargine", or when the window's letters spell
     the term exactly: "pseudo ephedrine" is "pseudoephedrine" split in two,
@@ -302,7 +302,7 @@ class _ProtectedTerms:
         answer = self._answers.get(key)
         if answer is None:
             lowered = [core.casefold() for core in cores]
-            answer = self._answers[key] = (self._scan(lowered), MEDICINE_NAMES.intersection(lowered))
+            answer = self._answers[key] = (self._scan(lowered), PROTECTED_WORDS.intersection(lowered))
         says_corpus_term, medicines = answer
         if says_corpus_term or medicines <= term.casefold_words:
             return says_corpus_term
