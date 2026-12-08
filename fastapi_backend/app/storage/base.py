@@ -212,6 +212,12 @@ def build_storage_ref(
     }
 
 
+def source_is_purged(file_meta: dict[str, Any]) -> bool:
+    """True when retention has claimed (``purgedAt``) this source: there is
+    nothing to prepare, and a path must never be written back onto it."""
+    return bool(file_meta.get("purgedAt"))
+
+
 def hash_path(path: Path) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as source:

@@ -38,6 +38,7 @@ from app.core.exceptions import AppError
 from app.core.utils import atomic_replace, sanitize_file_name
 from app.domain.enums import UploadStatus
 from app.storage.base import (
+    source_is_purged,
     PreparedUploadFile,
     build_object_key,
     build_storage_ref,
@@ -428,6 +429,8 @@ class GcsObjectStorageService:
         files = session.get("files") or {}
         for kind in ("video", "caseStudy"):
             file_meta = files.get(kind) or {}
+            if source_is_purged(file_meta):
+                continue
             storage_ref = file_meta.get("storageRef")
             if not isinstance(storage_ref, dict) or not storage_ref.get("key"):
                 continue

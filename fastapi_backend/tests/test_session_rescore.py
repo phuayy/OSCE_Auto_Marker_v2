@@ -805,3 +805,24 @@ def test_a_clip_batch_that_admitted_nothing_gives_its_unit_back(tmp_path) -> Non
         response = client.post("/api/sessions/parent/clips/rescore", json=body, headers=headers)
         assert response.status_code == 202
         assert [item["ok"] for item in response.json()["results"]] == [False]
+
+
+def test_a_rescore_job_never_re_adopts_a_purged_video_path(tmp_path) -> None:
+    async def _run() -> None:
+        c = await _container(tmp_path)
+        await _scored_session(c)
+
+        def purge(cur):
+            cur["files"]["video"] = {
+                "absolutePath": None, "url": None, "purgedAt": "2026-01-01T00:00:00Z",
+                "storageRef": {"provider": "local", "key": "k", "localPath": str(tmp_path / "gone.mp4")},
+            }
+
+        await c.sessions.update("s1", purge)
+        out = await c.session_maintenance.rescore_session("s1", CONTENT)
+        c.pipeline.scoring = _FakeScoring(c)
+        await c.jobs.run_job(out["job"]["id"])
+        assert (await c.sessions.read("s1"))["files"]["video"].get("absolutePath") is None
+        await c.shutdown()
+
+    run(_run)

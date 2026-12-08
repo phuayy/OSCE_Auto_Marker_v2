@@ -22,6 +22,7 @@ from app.core.exceptions import AppError
 from app.core.utils import atomic_replace, sanitize_file_name, utc_now_iso
 from app.domain.enums import UploadStatus
 from app.storage.base import (
+    source_is_purged,
     PreparedUploadFile,
     build_object_key,
     build_storage_ref,
@@ -78,6 +79,8 @@ class LocalObjectStorageService:
         files = session.get("files") or {}
         for kind in ("video", "caseStudy"):
             file_meta = files.get(kind) or {}
+            if source_is_purged(file_meta):
+                continue
             local_path = (file_meta.get("storageRef") or {}).get("localPath")
             if local_path:
                 file_meta["absolutePath"] = str(local_path)
