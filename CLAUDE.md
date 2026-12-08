@@ -1439,6 +1439,16 @@ admins locked (`UserRepository.active_admins_locked`: `FOR NO KEY UPDATE` in id
 order on PostgreSQL, the `BEGIN IMMEDIATE` write lock on SQLite). Two admins
 removing each other at once queue there, and the second is refused.
 
+**Account mail never holds a response up.** The reset email and the "password
+changed" notice go out from tracked background tasks
+(`UserAdminService.drain()` on shutdown), so a slow relay neither stalls the
+fresh token a password change returns nor lets a reset request's timing reveal
+whether an account exists. A reset request for an invited account does nothing
+(it must not void the invitation). `DEFAULT_ADMIN_PASSWORD` is held to the
+password policy plus a placeholder check (`bootstrap_password_problems`) when a
+bootstrap actually happens: `ENVIRONMENT=production` refuses to start,
+otherwise a warning.
+
 **Mail is a backend behind a Protocol** ([app/mail/](fastapi_backend/app/mail/)):
 `smtp` (aiosmtplib; `SMTP_HOST`, `EMAIL_FROM` required — the factory refuses to
 boot without them, like GCS without a bucket) or `console` (the default: the
