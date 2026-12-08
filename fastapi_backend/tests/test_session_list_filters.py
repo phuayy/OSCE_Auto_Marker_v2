@@ -292,3 +292,14 @@ def test_created_by_me_for_an_account_with_no_sessions_is_an_empty_page(tmp_path
     page = client.get("/api/sessions?createdBy=me", headers=marker).json()
     assert page == {"sessions": [], "nextCursor": None}
     assert len(client.get("/api/sessions", headers=marker).json()["sessions"]) == 1
+
+
+def test_search_is_nfc_normalised_like_names(tmp_path) -> None:
+    import unicodedata
+
+    service, repo = _service(tmp_path)
+    asyncio.run(_seed(repo, [_session("a", unicodedata.normalize("NFC", "Zoë Smith"), 1)]))
+    query = unicodedata.normalize("NFD", "Zoë")
+    assert query != unicodedata.normalize("NFC", query)
+    page = asyncio.run(service.list_page(filters=_parse(search=query)))
+    assert [r["id"] for r in page["sessions"]] == ["a"]

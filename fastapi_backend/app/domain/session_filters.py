@@ -9,6 +9,7 @@ unfiltered page can never be mistaken for a filtered one.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -37,7 +38,8 @@ class SessionListFilter:
         workflow: str | None = None,
     ) -> "SessionListFilter":
         """Validate raw request values. Raises ``ValueError`` (the caller's 422)."""
-        term = (search or "").strip()
+        # NFC like the names it is matched against (domain/session_names.py).
+        term = unicodedata.normalize("NFC", search or "").strip()
         if len(term) > SESSION_SEARCH_MAX_LENGTH:
             raise ValueError(f"Search text must be at most {SESSION_SEARCH_MAX_LENGTH} characters.")
         known = {status.value for status in SessionStatus}
