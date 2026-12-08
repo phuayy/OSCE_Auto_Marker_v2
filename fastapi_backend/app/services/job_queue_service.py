@@ -23,11 +23,20 @@ from app.domain.jobs import (
     TERMINAL_JOB_STATUSES,
     JobStatus,
 )
-from app.domain.session_lifecycle import fail_session
+from app.domain.session_lifecycle import cancel_session, fail_session
 from app.domain.sessions import JOB_DRIVEN_STATUSES, SessionStatus
 from app.repositories.job_repository import DISPATCH_PAYLOAD_KEY, LEGACY_DISPATCH_RUN_ID_KEY, JobRepository
 from app.services.event_service import EventService
-from app.services.job_tasks import get_task_spec, queue_mirrors_session_job, queue_owns_session_status
+from app.services.job_tasks import (
+    JOB_TASK_TYPES,
+    OCCUPYING_TASK_TYPES,
+    STATUS_OWNING_TASK_TYPES,
+    get_task_spec,
+    occupies_session,
+    queue_mirrors_session_job,
+    queue_owns_session_status,
+    session_busy_message,
+)
 from app.services.session_service import SessionService
 from app.storage import ObjectStorage
 
@@ -134,7 +143,7 @@ class JobQueueService:
             # Only the process that owns recovery may declare sessions orphaned:
             # a Hatchet worker booting beside a live API would otherwise fail
             # sessions whose jobs are running in the other process. Runs after
-            # recovery (so requeued rows count as active) and before dispatch
+            # recovery (so requeued rows count as in progress) and before dispatch
             # (so a job that fails on claim finds its session already reconciled).
             await self.reconcile_orphaned_sessions()
         else:
@@ -147,20 +156,24 @@ class JobQueueService:
         """Fail sessions that say a job is working on them when no job row is.
 
         A session reaches ``queued``/``processing`` in three ways: the queue
-        moved it there, an inline request path (``POST /process``) set it and
-        died with the process, or a job exhausted its retries in a way that
-        never reached ``_fail_session``. In the last two cases nothing will ever
+        moved it there, an admission (``SessionMaintenanceService._admit``) set
+        ``queued`` and the process died before its job was queued, or a job
+        exhausted its retries in a way that never reached ``_fail_session``. In the last two cases nothing will ever
         write the session again — it shows "Processing…" forever, cannot be
         opened, and ``/rerun`` refuses it as in-flight. The job table is the
-        authority on "in progress"; a session claiming it without a row is
-        terminal, and saying so is what hands it back to the user.
+        authority, and only a queued or running job of a task type that owns
+        session status can move such a session: a side task (``prepare_media``,
+        ``export_clips``) never writes ``status``, and a job still waiting for
+        its upload is never dispatched. A session claiming to be in flight
+        without such a row is terminal, and saying so is what hands it back to
+        the user.
         """
-        active = await self.repository.active_session_ids()
+        driven = await self.repository.in_progress_session_ids(STATUS_OWNING_TASK_TYPES)
         orphaned: list[str] = []
         for entry in await self.sessions.list_sessions():
             status = str(entry.get("status") or "")
             session_id = str(entry.get("id") or "")
-            if status not in JOB_DRIVEN_STATUSES or not session_id or session_id in active:
+            if status not in JOB_DRIVEN_STATUSES or not session_id or session_id in driven:
                 continue
             orphaned.append(session_id)
             await self._fail_session(
@@ -175,7 +188,7 @@ class JobQueueService:
             )
         if orphaned:
             logger.warning(
-                "Startup reconciliation: %d session(s) were in flight with no active job and were marked failed: %s",
+                "Startup reconciliation: %d session(s) were in flight with no job able to move them and were marked failed: %s",
                 len(orphaned),
                 ", ".join(orphaned),
             )
@@ -229,6 +242,10 @@ class JobQueueService:
             existing = await self.repository.find_active(session_id, task_type)
             if existing and str(existing.get("status")) in IN_PROGRESS_JOB_STATUSES:
                 return existing
+            # The backstop under every admission check: whichever request loses
+            # a race to the same session is refused here, before its job exists.
+            if occupies_session(task_type):
+                await self.ensure_session_unoccupied(session_id)
 
             job = existing or {
                 "id": str(uuid4()),
@@ -266,11 +283,29 @@ class JobQueueService:
             await self._dispatch(job)
         return job
 
+    async def ensure_session_unoccupied(self, session_id: str) -> None:
+        """Refuse (409) while a job that occupies the session is queued or running.
+
+        The job rows are the authority, not ``session.status``: an
+        ``export_clips`` job never moves the status, and a Re-run admitted
+        under one used to wipe the export's record out from under it. See
+        ``app.services.job_tasks`` for which task types occupy a session.
+        """
+        blocking = await self.repository.find_in_progress(session_id, OCCUPYING_TASK_TYPES)
+        if blocking is not None:
+            raise AppError(session_busy_message(str(blocking.get("taskType"))), status_code=409)
+
+    async def has_job_in_progress(self, session_id: str) -> bool:
+        """Whether a job of any task type, a side task included, is queued or
+        running for the session. Stricter than ``ensure_session_unoccupied``: a
+        ``prepare_media`` job occupies nothing but still reads the source video."""
+        return await self.repository.find_in_progress(session_id, JOB_TASK_TYPES) is not None
+
     async def rerun(self, job_id: str) -> dict[str, Any]:
         # The repository strips the old dispatch metadata inside the same
         # transaction that requeues the row, so there is no second write here
         # for a concurrent claim to be undone by.
-        job = await self.repository.rerun(job_id)
+        job = await self.repository.rerun(job_id, occupying_task_types=OCCUPYING_TASK_TYPES)
         session_id = str(job.get("sessionId"))
         await self.repository.append_event(job_id, "rerun", "Job manually requeued.", {"sessionId": session_id})
         await self._sync_session_job(job)
@@ -434,9 +469,10 @@ class JobQueueService:
         task; the caller (``process_job``) now reads ``False`` as "nothing left
         to do" and stops without running the job or raising.
 
-        A ``running`` row is requeued only when its worker is provably gone
-        (see ``JobRepository.prepare_retry_attempt``); a duplicate run's retry
-        therefore leaves a live run's row alone.
+        A ``running`` row is requeued only when its heartbeat is stale (see
+        ``JobRepository.prepare_retry_attempt``), even one this same process is
+        executing; a duplicate run's retry therefore leaves a live run's row
+        alone.
         """
         if retry_count <= 0:
             return True
@@ -444,7 +480,6 @@ class JobQueueService:
             job = await self.repository.prepare_retry_attempt(
                 job_id,
                 f"Preparing Hatchet retry attempt {retry_count}.",
-                worker_id=self._worker_id,
                 stale_after_seconds=self.settings.job_stale_running_timeout_seconds,
             )
         except FileNotFoundError:
@@ -691,7 +726,7 @@ class JobQueueService:
                         extra=log_context(job_id, "job_run_unhandled_error"),
                     )
                     return
-                if not await self._arm_local_retry(result):
+                if not self._arm_local_retry(result):
                     return
                 current_attempt += 1
         finally:
@@ -701,8 +736,8 @@ class JobQueueService:
         """Whether the local runner will re-run this just-failed job.
 
         A pure predicate with no side effects: ``_execute_job`` consults it to
-        decide whether to leave the session in a terminal ``failed`` state, and
-        ``_arm_local_retry`` re-checks it before performing the transition.
+        choose between queueing the next attempt (``requeue_failed_run``) and
+        recording the failure as final.
         """
         if self.settings.job_queue_backend != "local":
             return False
@@ -712,50 +747,55 @@ class JobQueueService:
             return False
         return int(job.get("attempts") or 0) < int(job.get("maxAttempts") or 1)
 
-    async def _arm_local_retry(self, result: JobRunResult) -> bool:
-        """Return a failed job to ``queued`` so the runner can execute it again.
+    @staticmethod
+    def _arm_local_retry(result: JobRunResult) -> bool:
+        """Whether the local runner should execute this job again.
 
-        Returns True only when the repository actually moved the row back to
-        ``queued``. Anything else is terminal, and the session — which
-        ``_execute_job`` deliberately left non-terminal in anticipation of a
-        retry — is failed here so it can never be stranded mid-flight.
+        ``_execute_job`` already put a retryable failure back to ``queued`` in
+        the same write that ended the attempt (``requeue_failed_run``), so a
+        retry is pending exactly when the result carries an error and a row
+        that is queued. A ``failed`` row is final: no retry follows it.
         """
-        job = result.job
-        error = result.error
-        if job is None or error is None:
+        return result.failed and result.job is not None and result.job.get("status") == JobStatus.QUEUED
+
+    def _hatchet_retry_available(self, job: dict[str, Any], error: Exception) -> bool:
+        """Whether Hatchet will run this just-failed job again. The counterpart
+        of ``_local_retry_available`` for the engine that schedules its own
+        retries; ``process_job`` raises the error back to it."""
+        if self.settings.job_queue_backend != "hatchet":
             return False
-
-        job_id = str(job["id"])
-        session_id = str(job.get("sessionId"))
-        task_type = str(job.get("taskType"))
-        attempts = int(job.get("attempts") or 0)
-        max_attempts = int(job.get("maxAttempts") or 1)
-        message = self._exception_message(error, "Job failed.")
-
-        if not self._local_retry_available(job, error):
-            reason = (
-                f"Permanent failure ({message}); not retrying."
-                if not is_retryable_failure(error)
-                else f"Retries exhausted after {attempts}/{max_attempts} attempt(s): {message}"
-            )
-            await self.repository.append_event(job_id, "retry_skipped", reason, {"sessionId": session_id})
+        if not is_retryable_failure(error):
             return False
+        return int(job.get("attempts") or 0) < int(job.get("maxAttempts") or 1)
 
-        requeued = await self.repository.prepare_retry_attempt(
-            job_id,
-            f"Retrying after failure: {message}",
-            worker_id=self._worker_id,
-            stale_after_seconds=self.settings.job_stale_running_timeout_seconds,
+    def _skipped_retry_reason(self, job: dict[str, Any], error: Exception, message: str) -> str:
+        if not is_retryable_failure(error):
+            return f"Permanent failure ({message}); not retrying."
+        return (
+            f"Retries exhausted after {int(job.get('attempts') or 0)}/{int(job.get('maxAttempts') or 1)} "
+            f"attempt(s): {message}"
         )
-        if str(requeued.get("status")) != JobStatus.QUEUED:
-            # The row moved on (cancelled, or attempts exhausted concurrently);
-            # honour that and finish failing the session.
-            await self._fail_session(session_id, error, message)
-            return False
 
-        next_attempt = attempts + 1
+    async def _announce_retry(self, requeued: dict[str, Any], message: str) -> dict[str, Any]:
+        """Record and publish a retry ``_execute_job`` has already queued."""
+        job_id = str(requeued["id"])
+        session_id = str(requeued.get("sessionId"))
+        task_type = str(requeued.get("taskType"))
+        next_attempt = int(requeued.get("attempts") or 0) + 1
+        max_attempts = int(requeued.get("maxAttempts") or 1)
+        if self.settings.job_queue_backend == "hatchet":
+            # The run Hatchet is about to retry is the one already on record;
+            # only its clock restarts, so the redispatch loop does not read a
+            # long first attempt as a stale dispatch and hand the same job to a
+            # second run.
+            payload = requeued.get("payload") if isinstance(requeued.get("payload"), dict) else {}
+            dispatch = payload.get(DISPATCH_PAYLOAD_KEY)
+            if isinstance(dispatch, dict) and dispatch:
+                refreshed = await self.repository.record_dispatch(job_id, {**dispatch, "dispatchedAt": utc_now_iso()})
+                if refreshed is not None:
+                    requeued = refreshed
         logger.info(
-            "Retrying job %s locally (attempt %d/%d) after failure: %s",
+            "Retrying job %s (attempt %d/%d) after failure: %s",
             job_id,
             next_attempt,
             max_attempts,
@@ -769,66 +809,6 @@ class JobQueueService:
             {"sessionId": session_id, "attempt": next_attempt},
         )
         await self._sync_session_job(requeued)
-        await self.events.publish(
-            session_id,
-            "status",
-            {
-                "code": JobStatus.QUEUED,
-                "message": f"{task_type} failed; retry {next_attempt}/{max_attempts} queued.",
-            },
-        )
-        return True
-
-    async def _arm_hatchet_retry(self, job: dict[str, Any], error: Exception, message: str) -> dict[str, Any] | None:
-        """Return a just-failed Hatchet job to ``queued`` for Hatchet's next attempt.
-
-        The counterpart of ``_arm_local_retry`` for the engine that schedules its
-        own retries. Returns the requeued row, or ``None`` when no retry should
-        follow — not the Hatchet backend, a permanent failure, attempts used up,
-        or the row moved on (cancelled) — in which case the caller fails the
-        session and tells Hatchet not to retry.
-        """
-        if self.settings.job_queue_backend != "hatchet":
-            return None
-        job_id = str(job["id"])
-        session_id = str(job.get("sessionId"))
-        attempts = int(job.get("attempts") or 0)
-        max_attempts = int(job.get("maxAttempts") or 1)
-        if not is_retryable_failure(error) or attempts >= max_attempts:
-            reason = (
-                f"Permanent failure ({message}); not retrying."
-                if not is_retryable_failure(error)
-                else f"Retries exhausted after {attempts}/{max_attempts} attempt(s): {message}"
-            )
-            await self.repository.append_event(job_id, "retry_skipped", reason, {"sessionId": session_id})
-            return None
-
-        requeued = await self.repository.prepare_retry_attempt(
-            job_id,
-            f"Retrying after failure: {message}",
-            worker_id=self._worker_id,
-            stale_after_seconds=self.settings.job_stale_running_timeout_seconds,
-        )
-        if str(requeued.get("status")) != JobStatus.QUEUED:
-            return None
-        # The run Hatchet is about to retry is the one already on record; only
-        # its clock restarts, so the redispatch loop does not read a long first
-        # attempt as a stale dispatch and hand the same job to a second run.
-        payload = requeued.get("payload") if isinstance(requeued.get("payload"), dict) else {}
-        dispatch = payload.get(DISPATCH_PAYLOAD_KEY)
-        if isinstance(dispatch, dict) and dispatch:
-            refreshed = await self.repository.record_dispatch(job_id, {**dispatch, "dispatchedAt": utc_now_iso()})
-            if refreshed is not None:
-                requeued = refreshed
-
-        next_attempt = attempts + 1
-        task_type = str(job.get("taskType"))
-        await self.repository.append_event(
-            job_id,
-            "retry_scheduled",
-            f"Attempt {next_attempt}/{max_attempts} scheduled after failure: {message}",
-            {"sessionId": session_id, "attempt": next_attempt},
-        )
         await self.events.publish(
             session_id,
             "status",
@@ -889,6 +869,10 @@ class JobQueueService:
                 raise RuntimeError(f"Job {job_id} could not be claimed for execution (status={status or 'unknown'}).")
             return JobRunResult()
         job = claim.job
+        # Owner writes (heartbeat, finish, interruption requeue) present this
+        # claim's lease, never the process's worker id: another run in this
+        # same process holds a different lease, so it cannot act as the owner.
+        lease = claim.lease
 
         session_id = str(job.get("sessionId"))
         task_type = str(job.get("taskType"))
@@ -896,7 +880,7 @@ class JobQueueService:
         # Refreshes jobs.locked_at while this job is genuinely still running,
         # so the periodic reaper can tell "still working, just slow" apart
         # from "the task that claimed this died" (see _heartbeat_loop).
-        heartbeat_task = asyncio.create_task(self._heartbeat_loop(job_id, self._worker_id))
+        heartbeat_task = asyncio.create_task(self._heartbeat_loop(job_id, lease))
         try:
             if self.pipeline is None or self.clips is None:
                 raise RuntimeError("Job handlers are not bound.")
@@ -924,7 +908,7 @@ class JobQueueService:
             payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
             await spec.run(self.pipeline, self.clips, session_id, payload)
 
-            finished = await self.repository.mark_succeeded(job_id, worker_id=self._worker_id)
+            finished = await self.repository.mark_succeeded(job_id, lease=lease)
             if finished is None:
                 # Cancelled, or requeued and claimed by another run, while this
                 # one executed: the outcome was not recorded, so nothing is
@@ -940,6 +924,7 @@ class JobQueueService:
             requeued = await self.repository.requeue_interrupted_job(
                 job_id,
                 "Worker task was cancelled before completion.",
+                lease=lease,
             )
             if requeued.get("status") == JobStatus.QUEUED:
                 await self.repository.append_event(
@@ -958,28 +943,41 @@ class JobQueueService:
         except Exception as error:
             message = self._exception_message(error, "Job failed.")
             logger.error("Job failed: %s (%s)", task_type, message, extra=job_context)
-            failed = await self.repository.mark_failed(job_id, message, worker_id=self._worker_id)
+            # The retry decision is made *before* the outcome is written, so a
+            # failure that will be retried goes ``running -> queued`` in one
+            # fenced write and is never visible as ``failed``. Between
+            # attempts the job stays active: the session is not failed, no
+            # failure notification goes out, a Re-run is refused as
+            # in-flight, and no other run can take a ``failed`` row back.
+            retry = (
+                self._hatchet_retry_available(job, error)
+                if raise_on_error
+                else self._local_retry_available(job, error)
+            )
+            if retry:
+                requeued = await self.repository.requeue_failed_run(job_id, message, lease=lease)
+                if requeued is None:
+                    logger.warning(
+                        "Job %s failed but this worker no longer owns it: %s", job_id, message, extra=job_context
+                    )
+                    return JobRunResult()
+                await self.repository.append_event(job_id, JobStatus.FAILED, message, {"sessionId": session_id})
+                requeued = await self._announce_retry(requeued, message)
+                if raise_on_error:
+                    raise
+                return JobRunResult(job=requeued, error=error)
+            failed = await self.repository.mark_failed(job_id, message, lease=lease)
             if failed is None:
                 logger.warning("Job %s failed but this worker no longer owns it: %s", job_id, message, extra=job_context)
                 return JobRunResult()
             await self.repository.append_event(job_id, JobStatus.FAILED, message, {"sessionId": session_id})
-            # Hatchet re-runs a raised task itself. The row goes back to
-            # ``queued`` *now*, not when the next attempt starts, so between
-            # attempts the job is still active: the session is not failed, no
-            # failure notification goes out, and a Re-run in that gap is
-            # refused as in-flight instead of starting a second pipeline run.
-            requeued = await self._arm_hatchet_retry(failed, error, message) if raise_on_error else None
-            await self._sync_session_job(requeued or failed)
-            # When the local runner will re-run this job, the session must stay
-            # non-terminal — marking it failed here would surface a dead session
-            # to the user while a retry is still pending. ``_arm_local_retry``
-            # fails the session itself if the requeue does not take.
-            retry_pending = requeued is not None if raise_on_error else self._local_retry_available(failed, error)
-            if not retry_pending and queue_owns_session_status(task_type):
+            await self.repository.append_event(
+                job_id, "retry_skipped", self._skipped_retry_reason(failed, error, message), {"sessionId": session_id}
+            )
+            await self._sync_session_job(failed)
+            if queue_owns_session_status(task_type):
                 await self._fail_session(session_id, error, message)
             if raise_on_error:
-                if retry_pending:
-                    raise
                 raise FinalJobFailure(message) from error
             return JobRunResult(job=failed, error=error)
         finally:
@@ -987,9 +985,9 @@ class JobQueueService:
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
 
-    async def _heartbeat_loop(self, job_id: str, worker_id: str) -> None:
-        """Keep ``jobs.locked_at`` fresh for as long as this worker is
-        actually executing ``job_id``.
+    async def _heartbeat_loop(self, job_id: str, lease: str) -> None:
+        """Keep ``jobs.locked_at`` fresh for as long as the run holding
+        ``lease`` is actually executing ``job_id``.
 
         Cancelled from ``_execute_job``'s ``finally`` the moment the job
         finishes, fails, or this task is itself cancelled — so a stale
@@ -1003,7 +1001,7 @@ class JobQueueService:
         while True:
             await asyncio.sleep(self.settings.job_heartbeat_interval_seconds)
             try:
-                await self.repository.touch_heartbeat(job_id, worker_id)
+                await self.repository.touch_heartbeat(job_id, lease)
             except Exception:
                 logger.warning(
                     "Heartbeat failed for job %s; the stale-job reaper will recover it if this "
@@ -1045,7 +1043,15 @@ class JobQueueService:
                 f"No heartbeat for over {self.settings.job_stale_running_timeout_seconds}s; "
                 "assuming the worker that claimed this job is gone."
             )
-            requeued = await self.repository.requeue_interrupted_job(job_id, reason)
+            # The lease seen in the scan, and the staleness re-judged when the
+            # requeue writes: a row re-claimed since holds another lease, and
+            # one whose heartbeat landed since is alive, so either is left alone.
+            requeued = await self.repository.requeue_interrupted_job(
+                job_id,
+                reason,
+                lease=job.get("lockedBy"),
+                stale_after_seconds=self.settings.job_stale_running_timeout_seconds,
+            )
             if requeued.get("status") != JobStatus.QUEUED:
                 # Finished, cancelled, or reclaimed by a live worker between
                 # the scan and this requeue attempt — nothing to reap.
@@ -1107,7 +1113,14 @@ class JobQueueService:
 
     async def _sync_session_job(self, job: dict[str, Any]) -> None:
         """Mirror the job row onto its session — through ``update``, because the
-        pipeline in this or another process may be writing the same document."""
+        pipeline in this or another process may be writing the same document.
+
+        For a task that owns the session's status, ``running``, ``queued`` and
+        ``cancelled`` are decided by the queue alone and mirrored here.
+        ``succeeded`` is the handler's to write (it knows what the run
+        produced) and ``failed`` is ``_fail_session``'s (it knows whether a
+        retry is pending).
+        """
         task_type = str(job.get("taskType") or "")
         if not queue_mirrors_session_job(task_type):
             # A side task (see app.services.job_tasks) reports on its own record
@@ -1131,6 +1144,8 @@ class JobQueueService:
             elif job_status == JobStatus.QUEUED and session.get("status") != SessionStatus.COMPLETED:
                 session["status"] = SessionStatus.QUEUED
                 session["error"] = None
+            elif job_status == JobStatus.CANCELLED:
+                cancel_session(session, str(job.get("error") or "Job cancelled."))
             return None
 
         try:

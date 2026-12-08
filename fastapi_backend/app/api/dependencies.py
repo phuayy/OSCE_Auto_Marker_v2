@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 from ipaddress import ip_address, ip_network
 from typing import Any, Callable
 
 from fastapi import Depends, HTTPException, Request, status
 
 from app.core.exceptions import AppError
+from app.core.rate_limit import Charge
 from app.domain.access import ensure_may_mutate
 from app.domain.actors import Actor
 from app.domain.users import UserRole
@@ -111,11 +113,33 @@ def current_actor(request: Request) -> Actor | None:
 
 def require_expensive_operation(
     request: Request, container: AppContainer = Depends(get_container)
-) -> None:
+) -> Iterator[Charge]:
+    """Charge one unit of the account's hourly budget for the work this
+    request admits.
+
+    The unit is taken before the handler runs, so concurrent requests cannot
+    overspend the budget, and given back when the handler refuses: any
+    exception, a 409 for a session already in flight as much as a 500. A
+    refused request did no work and must not cost the account its next real
+    one. A route that can succeed without queuing anything takes the charge as
+    a parameter and refunds it itself. Cancellation is not refunded: whether
+    the work was admitted is unknown, so the unit stays spent.
+    """
     actor = current_actor(request)
     if actor is None:
         raise HTTPException(status_code=401, detail="Authentication required.")
-    container.expensive_operation_rate_limiter.check(actor.user_id)
+    charge = container.expensive_operation_rate_limiter.check(actor.user_id)
+    try:
+        yield charge
+    except Exception:
+        charge.refund()
+        raise
+
+
+# How every expensive route declares the budget. Function scope settles the
+# charge before the response is sent, so a client that retries a refusal at
+# once finds its unit already back.
+EXPENSIVE_OPERATION = Depends(require_expensive_operation, scope="function")
 
 
 def require_role(*roles: UserRole) -> Callable[[Request], dict[str, Any]]:

@@ -137,6 +137,11 @@ class AppContainer:
     # invitation, request/confirm a reset), separate from the login throttle
     # so one cannot exhaust the other.
     token_rate_limiter: FixedWindowRateLimiter
+    # Guesses at the current password on a change of one's own, keyed on the
+    # account rather than the address: the token already names whose password
+    # is being guessed, and a stolen one works from any address. The login
+    # limits, in a separate budget.
+    password_change_rate_limiter: FixedWindowRateLimiter
     changes: ChangeFeedService
     read_cache: VersionedCache
     # The one accelerator lease every GPU step in this process contends on.
@@ -460,6 +465,10 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         max_attempts=active_settings.token_rate_limit_max_attempts,
         window_seconds=active_settings.token_rate_limit_window_seconds,
     )
+    password_change_rate_limiter = FixedWindowRateLimiter(
+        max_attempts=active_settings.login_rate_limit_max_attempts,
+        window_seconds=active_settings.login_rate_limit_window_seconds,
+    )
     active_mailer = mailer if mailer is not None else create_email_sender(active_settings)
     user_admin = UserAdminService(active_settings, users, user_directory, auth, active_mailer)
     async_uploads = AsyncUploadService(
@@ -526,6 +535,7 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         user_admin=user_admin,
         mailer=active_mailer,
         token_rate_limiter=token_rate_limiter,
+        password_change_rate_limiter=password_change_rate_limiter,
         changes=changes,
         read_cache=read_cache,
         gpu=gpu,

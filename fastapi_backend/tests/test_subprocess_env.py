@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
+
+import pytest
 
 from app.core.process import CommandRunner
 from app.core.subprocess_env import inherited_env
@@ -82,6 +85,43 @@ def test_accelerator_and_cache_prefixes_are_inherited(monkeypatch) -> None:
     assert env["TRANSFORMERS_CACHE"] == "/cache/tf"
 
 
+def test_the_huggingface_token_is_not_inherited_with_the_hf_cache_config(monkeypatch) -> None:
+    """The HF_ / HUGGINGFACE_ namespaces carry cache and hub configuration a
+    model subprocess needs, and also the HuggingFace access token. The token
+    reaches only the subprocesses that download gated weights, forwarded
+    explicitly (PyannoteDiarizer.python_env); ffmpeg, the scorers and the
+    detectors must not receive it by inheritance."""
+    monkeypatch.setenv("HF_TOKEN", "hf_secret")
+    monkeypatch.setenv("HUGGINGFACE_HUB_TOKEN", "hf_legacy_secret")
+    monkeypatch.setenv("HF_TOKEN_PATH", "/secrets/hf/token")
+    monkeypatch.setenv("HF_HOME", "/cache/hf")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", "/cache/hf/hub")
+
+    env = inherited_env()
+
+    assert "HF_TOKEN" not in env
+    assert "HUGGINGFACE_HUB_TOKEN" not in env
+    assert "HF_TOKEN_PATH" not in env
+    assert env["HF_HOME"] == "/cache/hf"
+    assert env["HF_HUB_OFFLINE"] == "1"
+    assert env["HUGGINGFACE_HUB_CACHE"] == "/cache/hf/hub"
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["HF_API_KEY", "TORCH_HUB_TOKEN", "NEMO_SECRET", "CUDA_PASSWORD", "XDG_CREDENTIALS", "hf_token"],
+)
+def test_an_inherited_namespace_never_admits_a_credential(monkeypatch, name: str) -> None:
+    """A prefix admits a namespace nobody reviewed name by name, so a name in
+    it that spells a credential is withheld whichever namespace it is in."""
+    monkeypatch.setattr(os, "environ", {name: "secret", "TORCH_HOME": "/cache/torch"})
+
+    env = inherited_env()
+
+    assert env == {"TORCH_HOME": "/cache/torch"}
+
+
 def test_an_unrelated_operator_variable_is_not_inherited(monkeypatch) -> None:
     monkeypatch.setenv("SOME_RANDOM_DOTENV_VALUE", "x")
 
@@ -133,3 +173,38 @@ def test_command_runner_still_honours_the_callers_own_env(tmp_path: Path) -> Non
     )
 
     assert result.stdout == "sk-forwarded"
+
+
+def test_command_runner_child_sees_the_hf_token_only_when_the_caller_forwards_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_from_the_api_process")
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    runner = CommandRunner(tmp_path)
+    script = (
+        "import json, os, sys; "
+        "sys.stdout.write(json.dumps({'token': os.environ.get('HF_TOKEN'), 'home': os.environ.get('HF_HOME')}))"
+    )
+
+    withheld = json.loads(asyncio.run(runner.run(sys.executable, ["-c", script], "probe")).stdout)
+    forwarded = json.loads(
+        asyncio.run(
+            runner.run(sys.executable, ["-c", script], "probe", env={"HF_TOKEN": "hf_resolved"})
+        ).stdout
+    )
+
+    assert withheld == {"token": None, "home": str(tmp_path / "hf")}
+    assert forwarded == {"token": "hf_resolved", "home": str(tmp_path / "hf")}
+
+
+def test_a_switch_named_after_the_token_it_turns_off_is_inherited(monkeypatch) -> None:
+    """HF_HUB_DISABLE_IMPLICIT_TOKEN holds no credential; it stops the hub
+    client sending the token stored under HF_HOME, so withholding it would
+    send that token again."""
+    monkeypatch.setenv("HF_HUB_DISABLE_IMPLICIT_TOKEN", "1")
+    monkeypatch.setenv("HF_TOKEN", "hf_should_not_leak")
+
+    env = inherited_env()
+
+    assert env.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") == "1"
+    assert "HF_TOKEN" not in env

@@ -92,14 +92,18 @@ serves the built frontend.
 
 ## Resource admission and URL credentials
 
-`RATE_LIMIT_RERUN_PER_HOUR=10` sets one shared hourly attempt budget per signed-in
+`RATE_LIMIT_RERUN_PER_HOUR=10` sets one shared hourly budget per signed-in
 account for session rerun/process/auto-crop, clip assessment/export/recrop, job
 rerun, and upload initiation. "Run selected" on a recording's clip list is one
 `POST /sessions/{id}/clips/assess` for every selected clip and costs one unit, not
 one per clip. Administrators have the same budget; changing IP,
-session, or endpoint does not reset it. Ownership is checked before charging
-session/job operations. Refused attempts return HTTP 429 through the normal API
-error path; mutating requests are not automatically retried by the browser.
+session, or endpoint does not reset it. Only admitted work spends it: a request
+the server refuses (the session is already in flight, the upload cap is reached,
+the body is invalid, the server failed) gives its unit back, and so do a batch
+whose every clip was refused and a crop saved on a clip not cut yet. Ownership
+is checked before charging session/job operations. A request over the budget
+returns HTTP 429 through the normal API error path; mutating requests are not
+automatically retried by the browser.
 The unchanged in-memory limiter resets on API restart and requires the existing
 single-API-process deployment restriction. It is not a distributed billing quota.
 
@@ -187,7 +191,9 @@ that many days after the session was created, on a timer
 (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default every 6 hours; see
 `core/config.py`). It never touches the transcript, scores or feedback a run
 produced, so the assessment record a deployment needs to keep — the marks,
-not the recording — outlives the video indefinitely. It runs automatically;
+not the recording — outlives the video indefinitely. A session whose video is in use (a run, a
+clip export, a playable copy being made) is skipped and purged by a later
+sweep. It runs automatically;
 the only decision an operator makes is the window (or turning it off for a
 deployment with its own, longer-lived policy). A request to erase a session
 entirely — video, transcript, scores, everything — is `DELETE

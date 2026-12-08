@@ -27,6 +27,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from app.pipeline.medicine_names import MEDICINE_NAMES
 from app.pipeline.phonetics import phonetic_codes
 
 _EDGE_PUNCTUATION = ".,;:!?…\"'()[]{}"
@@ -75,6 +76,9 @@ class _Term:
     text: str
     casefold: str
     words: tuple[str, ...]
+    # The term's own words, casefolded: a medicine named in a window may be
+    # rewritten only into a term that names it too.
+    casefold_words: frozenset[str]
     letters: str
     keys: tuple[str, str]
     # difflib indexes its *second* sequence once (``set_seq2``) and re-scans
@@ -178,6 +182,7 @@ def _prepare_terms(terms: list[Any]) -> list[_Term]:
             text=text,
             casefold=casefold,
             words=tuple(text.split()),
+            casefold_words=frozenset(casefold.split()),
             letters=_letters(text),
             keys=phonetic_codes(text),
         )
@@ -269,14 +274,20 @@ def _evaluate(
 
 
 class _ProtectedTerms:
-    """The corpus's own spellings, and whether a window already contains one.
+    """Words a window already says correctly, which no rewrite may replace.
 
-    A window carrying a correctly transcribed term plus a neighbouring word
-    ("nasal block or") is not a misrecognition of that term — it is the term,
-    and rewriting it would delete the neighbour. The same check stops a correct
-    "prednisolone" from being pulled towards its sibling "prednisone".
+    Two kinds. A window carrying a correctly transcribed corpus term plus a
+    neighbouring word ("nasal block or") is not a misrecognition of any term —
+    it is the term, and rewriting it would delete the neighbour. And a window
+    naming a real medicine ([app/pipeline/medicine_names.py]) said that
+    medicine: "quinine" is not a misheard "quinidine", nor "prednisolone" a
+    misheard "prednisone", whether or not the corpus lists them. A medicine may
+    stay inside a rewrite only when the term names it too, so "insulin glar
+    jean" still becomes "insulin glargine", or when the window's letters spell
+    the term exactly: "pseudo ephedrine" is "pseudoephedrine" split in two,
+    though "ephedrine" said alone stays as said.
 
-    The answer depends only on the window's words, not on which term is being
+    What a window says depends only on its words, not on which term is being
     matched, so it is remembered: every window is otherwise re-checked once per
     corpus term.
     """
@@ -284,14 +295,18 @@ class _ProtectedTerms:
     def __init__(self, terms: list[_Term]) -> None:
         self._spellings = {term.casefold for term in terms}
         self._max_words = max(len(term.words) for term in terms)
-        self._answers: dict[tuple[str, ...], bool] = {}
+        self._answers: dict[tuple[str, ...], tuple[bool, frozenset[str]]] = {}
 
-    def within(self, cores: list[str]) -> bool:
+    def within(self, cores: list[str], term: _Term) -> bool:
         key = tuple(cores)
         answer = self._answers.get(key)
         if answer is None:
-            answer = self._answers[key] = self._scan([core.casefold() for core in cores])
-        return answer
+            lowered = [core.casefold() for core in cores]
+            answer = self._answers[key] = (self._scan(lowered), MEDICINE_NAMES.intersection(lowered))
+        says_corpus_term, medicines = answer
+        if says_corpus_term or medicines <= term.casefold_words:
+            return says_corpus_term
+        return _letters("".join(cores)) != term.letters
 
     def _scan(self, lowered: list[str]) -> bool:
         for start in range(len(lowered)):
@@ -314,10 +329,10 @@ def correct_segments(
 ) -> list[dict[str, Any]]:
     """Correct near-miss corpus terms in place; return the substitution log.
 
-    Windows already spelling some corpus term exactly are never touched: with
-    two neighbouring terms in one corpus ("prednisone" and "prednisolone"),
-    either channel would otherwise happily rewrite a correct transcription into
-    its sibling drug.
+    Windows already spelling some corpus term exactly are never touched, and
+    neither is a correctly spelled medicine the term does not name: either
+    channel would otherwise happily rewrite "quinine" into a corpus's
+    "quinidine", a drug the speaker never said.
     """
     active_policy = policy or CorrectionPolicy()
     prepared = _prepare_terms(terms)
@@ -392,7 +407,7 @@ def _rank_candidates(
             window = [_core(str(tokens[position])) for position in range(start, start + span)]
             cores = [core for _, core, _ in window]
             window_text = " ".join(cores)
-            if not window_text or protected.within(cores):
+            if not window_text or protected.within(cores, term):
                 continue
             match = _evaluate(window_text, _letters(window_text), span, term, policy)
             if match is not None:

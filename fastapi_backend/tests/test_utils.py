@@ -178,6 +178,7 @@ def test_local_storage_assembles_parts_and_storage_ref(tmp_path) -> None:
                 "key": prepared.key,
                 "mimeType": "video/mp4",
                 "sizeBytes": 6,
+                "partSizeBytes": 3,
                 "parts": [],
                 "status": "initiated",
             }
@@ -213,6 +214,7 @@ def test_local_storage_completion_reuses_existing_final_object(tmp_path) -> None
         "key": prepared.key,
         "mimeType": "video/mp4",
         "sizeBytes": 6,
+        "partSizeBytes": 3,
         "parts": [],
         "status": "initiated",
     }

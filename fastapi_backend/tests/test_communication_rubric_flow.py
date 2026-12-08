@@ -110,7 +110,8 @@ async def _flow(tmp_path: Path) -> None:
         "session_id": "s1",
         "overall_summary": "ok",
         "criteria": [
-            {"score_label": label, "evidence": "Said so.", "timestamp": "00:01:00"} for label in labels
+            {"id": index, "score_label": label, "evidence": "Said so.", "timestamp": "00:01:00"}
+            for index, label in enumerate(labels, start=1)
         ],
     }
     sheet, issues = scorer.validate_output(reply, rubric)

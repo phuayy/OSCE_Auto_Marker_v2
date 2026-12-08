@@ -28,10 +28,12 @@ async def _queued(service: JobQueueService, session_id: str = "session-1") -> st
     return str(job["id"])
 
 
-async def _running_under(service: JobQueueService, worker: str, session_id: str = "session-1") -> str:
+async def _running_under(service: JobQueueService, worker: str, session_id: str = "session-1") -> tuple[str, str]:
+    """A job claimed by ``worker``: its id and the claim's lease."""
     job_id = await _queued(service, session_id)
-    assert (await service.repository.claim_queued(job_id, worker)).claimed
-    return job_id
+    claim = await service.repository.claim_queued(job_id, worker)
+    assert claim.claimed and claim.lease
+    return job_id, claim.lease
 
 
 async def _age_lock(service: JobQueueService, job_id: str, minutes: int) -> None:
@@ -39,10 +41,8 @@ async def _age_lock(service: JobQueueService, job_id: str, minutes: int) -> None
         await db.execute(update(JobRecord).where(JobRecord.id == job_id).values(locked_at=_stale_iso(minutes)))
 
 
-def _retry(service: JobQueueService, job_id: str, worker: str, stale_after: int = 900) -> Any:
-    return service.repository.prepare_retry_attempt(
-        job_id, "retry", worker_id=worker, stale_after_seconds=stale_after
-    )
+def _retry(service: JobQueueService, job_id: str, stale_after: int = 900) -> Any:
+    return service.repository.prepare_retry_attempt(job_id, "retry", stale_after_seconds=stale_after)
 
 
 # --- the loser of a claim stands down ----------------------------------------
@@ -52,14 +52,14 @@ def test_duplicate_run_returns_quietly_while_another_worker_runs_the_job(tmp_pat
     service = make_service(tmp_path)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
+        job_id, lease = await _running_under(service, "worker-A")
         result = await service.run_job(job_id, raise_on_error=True)  # must not raise
-        return result, await service.repository.read(job_id), await _event_types(service, job_id)
+        return result, lease, await service.repository.read(job_id), await _event_types(service, job_id)
 
-    result, row, events = asyncio.run(scenario())
+    result, lease, row, events = asyncio.run(scenario())
 
     assert result.job is None and result.error is None
-    assert row["status"] == "running" and row["lockedBy"] == "worker-A" and row["attempts"] == 1
+    assert row["status"] == "running" and row["lockedBy"] == lease and row["attempts"] == 1
     assert "running" not in events
 
 
@@ -67,8 +67,8 @@ def test_a_finished_job_still_stands_down_without_raising(tmp_path) -> None:
     service = make_service(tmp_path)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
-        await service.repository.mark_succeeded(job_id, worker_id="worker-A")
+        job_id, lease = await _running_under(service, "worker-A")
+        await service.repository.mark_succeeded(job_id, lease=lease)
         return await service.run_job(job_id, raise_on_error=True)
 
     assert asyncio.run(scenario()).job is None
@@ -91,64 +91,57 @@ def test_a_cancelled_unclaimable_job_still_raises_for_hatchet(tmp_path) -> None:
 # --- prepare_retry_attempt only requeues a row that is provably dead ----------
 
 
-def test_retry_requeues_the_workers_own_dead_attempt(tmp_path) -> None:
-    service = make_service(tmp_path)
-
-    async def scenario():
-        job_id = await _running_under(service, "worker-A")
-        return await _retry(service, job_id, "worker-A")
-
-    row = asyncio.run(scenario())
-    assert row["status"] == "queued" and row["lockedBy"] is None and row["attempts"] == 1
-
-
 def test_retry_requeues_a_row_with_a_stale_heartbeat_for_any_worker(tmp_path) -> None:
     service = make_service(tmp_path)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
+        job_id, _ = await _running_under(service, "worker-A")
         await _age_lock(service, job_id, minutes=30)
-        return await _retry(service, job_id, "worker-B", stale_after=900)
+        return await _retry(service, job_id, stale_after=900)
 
     assert asyncio.run(scenario())["status"] == "queued"
 
 
-def test_retry_leaves_a_fresh_row_held_by_another_worker_alone(tmp_path) -> None:
+def test_retry_leaves_a_fresh_running_row_alone(tmp_path) -> None:
+    """Whichever run asks — another worker's, or another run in the holder's
+    own process (see test_job_run_lease.py) — a fresh heartbeat is a live run."""
     service = make_service(tmp_path)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
-        row = await _retry(service, job_id, "worker-B")
-        return row, await service.repository.read(job_id)
+        job_id, lease = await _running_under(service, "worker-A")
+        row = await _retry(service, job_id)
+        return lease, row, await service.repository.read(job_id)
 
-    row, stored = asyncio.run(scenario())
+    lease, row, stored = asyncio.run(scenario())
     for current in (row, stored):
-        assert current["status"] == "running" and current["lockedBy"] == "worker-A" and current["attempts"] == 1
+        assert current["status"] == "running" and current["lockedBy"] == lease and current["attempts"] == 1
 
 
 def test_hatchet_retry_of_a_duplicate_run_does_not_announce_or_requeue(tmp_path) -> None:
     service = make_service(tmp_path)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
+        job_id, lease = await _running_under(service, "worker-A")
         proceeds = await service.prepare_hatchet_retry_attempt(job_id, retry_count=1)
-        return proceeds, await service.repository.read(job_id), await _event_types(service, job_id)
+        return proceeds, lease, await service.repository.read(job_id), await _event_types(service, job_id)
 
-    proceeds, row, events = asyncio.run(scenario())
+    proceeds, lease, row, events = asyncio.run(scenario())
     assert proceeds is True
-    assert row["status"] == "running" and row["lockedBy"] == "worker-A"
+    assert row["status"] == "running" and row["lockedBy"] == lease
     assert "retry_prepared" not in events
 
 
-def test_failed_rows_are_still_requeued_by_anyone(tmp_path) -> None:
+def test_a_failed_row_is_final_for_retry_preparation(tmp_path) -> None:
+    """A failure that will be retried never lands at ``failed``
+    (``requeue_failed_run``), so a ``failed`` row is one nobody may revive."""
     service = make_service(tmp_path)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
-        await service.repository.mark_failed(job_id, "boom", worker_id="worker-A")
-        return await _retry(service, job_id, "worker-B")
+        job_id, lease = await _running_under(service, "worker-A")
+        await service.repository.mark_failed(job_id, "boom", lease=lease)
+        return await _retry(service, job_id)
 
-    assert asyncio.run(scenario())["status"] == "queued"
+    assert asyncio.run(scenario())["status"] == "failed"
 
 
 # --- completion is fenced on the owner ----------------------------------------
@@ -158,14 +151,14 @@ def test_finish_by_a_non_owner_changes_nothing(tmp_path) -> None:
     service = make_service(tmp_path)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
-        succeeded = await service.repository.mark_succeeded(job_id, worker_id="worker-B")
-        failed = await service.repository.mark_failed(job_id, "boom", worker_id="worker-B")
-        return succeeded, failed, await service.repository.read(job_id)
+        job_id, lease = await _running_under(service, "worker-A")
+        succeeded = await service.repository.mark_succeeded(job_id, lease="worker-B/other-run")
+        failed = await service.repository.mark_failed(job_id, "boom", lease="worker-B/other-run")
+        return lease, succeeded, failed, await service.repository.read(job_id)
 
-    succeeded, failed, row = asyncio.run(scenario())
+    lease, succeeded, failed, row = asyncio.run(scenario())
     assert succeeded is None and failed is None
-    assert row["status"] == "running" and row["lockedBy"] == "worker-A"
+    assert row["status"] == "running" and row["lockedBy"] == lease
 
 
 class _StealingPipeline:
@@ -213,7 +206,8 @@ def _run_with_pipeline(service: JobQueueService, during_factory, error: Exceptio
 
 async def _taken_over(service: JobQueueService, job_id: str) -> None:
     """The reaper requeued this run's row and another worker claimed it."""
-    await service.repository.requeue_interrupted_job(job_id, "reaped")
+    stale = await service.repository.read(job_id)
+    await service.repository.requeue_interrupted_job(job_id, "reaped", lease=stale["lockedBy"])
     assert (await service.repository.claim_queued(job_id, "worker-B")).claimed
 
 
@@ -221,7 +215,7 @@ def test_success_of_a_run_that_lost_its_row_is_not_announced(tmp_path) -> None:
     result, pipeline, row, events, synced = _run_with_pipeline(make_service(tmp_path), _taken_over)
 
     assert result.job is None
-    assert row["status"] == "running" and row["lockedBy"] == "worker-B"
+    assert row["status"] == "running" and row["lockedBy"].startswith("worker-B/")
     assert "succeeded" not in events
     assert synced == ["running"], "only the claim itself synced the session; the lost finish did not"
 
@@ -232,7 +226,7 @@ def test_failure_of_a_run_that_lost_its_row_does_not_fail_the_session(tmp_path) 
     )
 
     assert result.job is None and result.error is None
-    assert row["status"] == "running" and row["lockedBy"] == "worker-B"
+    assert row["status"] == "running" and row["lockedBy"].startswith("worker-B/")
     assert "failed" not in events
     assert pipeline.failed_sessions == []
 
@@ -264,7 +258,7 @@ def test_rerun_refuses_a_job_already_in_flight(tmp_path, monkeypatch, make_activ
     monkeypatch.setattr(service, "_dispatch", fake_dispatch)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A") if make_active == "running" else await _queued(service)
+        job_id = (await _running_under(service, "worker-A"))[0] if make_active == "running" else await _queued(service)
         with pytest.raises(AppError) as refused:
             await service.rerun(job_id)
         return refused.value, await service.repository.read(job_id)
@@ -280,8 +274,8 @@ def test_rerun_refuses_when_another_active_job_covers_the_same_session_and_type(
     monkeypatch.setattr(service, "_dispatch", lambda _job: asyncio.sleep(0))
 
     async def scenario():
-        failed_id = await _running_under(service, "worker-A")
-        await service.repository.mark_failed(failed_id, "boom", worker_id="worker-A")
+        failed_id, lease = await _running_under(service, "worker-A")
+        await service.repository.mark_failed(failed_id, "boom", lease=lease)
         sibling = await service.enqueue("session-1", "process_session", {}, auto_start=False)
         assert sibling["id"] != failed_id
         with pytest.raises(AppError) as refused:
@@ -304,13 +298,13 @@ def test_rerun_requeues_a_finished_job_with_no_active_sibling(tmp_path, monkeypa
     monkeypatch.setattr(service, "_dispatch", fake_dispatch)
 
     async def scenario():
-        job_id = await _running_under(service, "worker-A")
+        job_id, lease = await _running_under(service, "worker-A")
         if terminal == "failed":
-            await service.repository.mark_failed(job_id, "boom", worker_id="worker-A")
+            await service.repository.mark_failed(job_id, "boom", lease=lease)
         elif terminal == "cancelled":
             await service.repository.mark_cancelled(job_id, "stop")
         else:
-            await service.repository.mark_succeeded(job_id, worker_id="worker-A")
+            await service.repository.mark_succeeded(job_id, lease=lease)
         return job_id, await service.rerun(job_id)
 
     job_id, row = asyncio.run(scenario())

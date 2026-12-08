@@ -33,16 +33,7 @@ def _is_blocked_address(address: str) -> bool:
     return _ADDRESS_POLICY.is_blocked(address)
 
 
-def _resolve(host: str) -> list[str]:
-    """Every address ``host`` resolves to, or [] when resolution fails.
-
-    All of them are checked, not just the first: a hostname that resolves to one
-    public and one loopback address must still be refused.
-    """
-    return resolve_hostname(host)
-
-
-def validate_webhook_url(raw_url: str, *, allow_private: bool = False) -> str:
+async def validate_webhook_url(raw_url: str, *, allow_private: bool = False) -> str:
     """Return the normalised URL, or raise :class:`WebhookUrlError`.
 
     ``allow_private`` re-enables loopback/private targets. It exists for local
@@ -77,7 +68,7 @@ def validate_webhook_url(raw_url: str, *, allow_private: bool = False) -> str:
             "Set WEBHOOK_ALLOW_PRIVATE_URLS=true to allow this in local development."
         )
 
-    addresses = _resolve(host)
+    addresses = await resolve_hostname(host)
     if not addresses:
         raise WebhookUrlError(f"Webhook URL host '{host}' could not be resolved.")
     if any(_is_blocked_address(address) for address in addresses):

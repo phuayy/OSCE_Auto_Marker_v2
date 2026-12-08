@@ -204,7 +204,7 @@ class WebhookDispatcher:
             # an attacker gets from "one validation, many deliveries" to "one
             # validation per delivery".
             try:
-                validate_webhook_url(url, allow_private=self.settings.webhook_allow_private_urls)
+                await validate_webhook_url(url, allow_private=self.settings.webhook_allow_private_urls)
             except WebhookUrlError as error:
                 await self.repository.record_delivery(
                     subscription_id=subscription_id,

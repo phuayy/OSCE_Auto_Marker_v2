@@ -113,11 +113,18 @@ def test_build_explicit_threshold_wins():
 
 
 @pytest.mark.parametrize(
-    ("count", "max_score", "expected"),
-    [(7, 21, 11), (7, 28, 14), (5, 15, 8), (2, 6, 3), (3, 9, 5)],
+    ("count", "scale", "expected"),
+    [
+        (7, DEFAULT_SCORING_SCALE, 11),
+        (7, {"All": 4, "Most": 2, "Some": 1, "None": 0}, 14),
+        (5, DEFAULT_SCORING_SCALE, 8),
+        (2, DEFAULT_SCORING_SCALE, 3),
+        (3, DEFAULT_SCORING_SCALE, 5),
+        (7, {"All": 4, "Most": 3, "Some": 2, "None": 2}, 21),
+    ],
 )
-def test_default_pass_threshold(count, max_score, expected):
-    assert cr.default_pass_threshold(count, max_score) == expected
+def test_default_pass_threshold(count, scale, expected):
+    assert cr.default_pass_threshold(count, scale) == expected
 
 
 # --- parity with the script ----------------------------------------------
@@ -296,7 +303,7 @@ def test_validate_custom_scale_and_threshold():
     assert payload["pass_threshold"] == 8
 
 
-@pytest.mark.parametrize("threshold", [0, 9, "9", 9.0])
+@pytest.mark.parametrize("threshold", [1, 9, "9", 9.0])
 def test_validate_threshold_bounds_accepted(threshold):
     payload = validate_edited_rubric(edited(3, pass_threshold=threshold))
     assert payload["pass_threshold"] == int(threshold)
@@ -379,7 +386,7 @@ def test_validate_notes_too_long():
     assert validate_edited_rubric(edited(notes="n" * 5000))
 
 
-@pytest.mark.parametrize("threshold", [10, -1])
+@pytest.mark.parametrize("threshold", [10, 0, -1])
 def test_validate_threshold_out_of_range(threshold):
     assert issues_of(edited(3, pass_threshold=threshold))
 

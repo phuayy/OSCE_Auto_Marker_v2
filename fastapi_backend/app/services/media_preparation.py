@@ -32,6 +32,7 @@ from typing import Any
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
 from app.domain.enums import MediaPreparationStatus
+from app.domain.sessions import ensure_source_video_kept, source_video
 from app.pipeline.media import MediaPipeline
 from app.services.session_service import SessionMutator
 
@@ -39,27 +40,14 @@ logger = logging.getLogger(__name__)
 
 Commit = Callable[[dict[str, Any], SessionMutator], Awaitable[Any]]
 
-# Statuses during which the job is still expected to write something; the
-# browser polls the session while it sees one of these.
-PENDING_MEDIA_STATUSES = frozenset({MediaPreparationStatus.QUEUED, MediaPreparationStatus.RUNNING})
-
 COPY_FAILED_MESSAGE = "The server could not make a playable copy of this video."
-
-
-def _source_video(current: dict[str, Any]) -> dict[str, Any] | None:
-    """The session's source video record, or None when there is nothing to
-    prepare (no video, or one already purged by retention)."""
-    video = (current.get("files") or {}).get("video")
-    if not isinstance(video, dict) or not video.get("absolutePath") or video.get("purgedAt"):
-        return None
-    return video
 
 
 def update_media(**fields: Any) -> SessionMutator:
     """Merge ``fields`` into ``files.video.media``."""
 
     def mutate(current: dict[str, Any]) -> Any:
-        video = _source_video(current)
+        video = source_video(current)
         if video is None:
             return False
         media = dict(video.get("media") or {})
@@ -75,13 +63,20 @@ def update_media(**fields: Any) -> SessionMutator:
 
 def mark_media_queued() -> SessionMutator:
     """What enqueueing ``prepare_media`` writes, so the workspace can say a copy
-    is on its way before the job starts."""
-    return update_media(status=MediaPreparationStatus.QUEUED, error=None)
+    is on its way before the job starts. Refuses (409) a video the retention
+    sweep has claimed, in the same write that would admit the job."""
+    queue = update_media(status=MediaPreparationStatus.QUEUED, error=None)
+
+    def mutate(current: dict[str, Any]) -> Any:
+        ensure_source_video_kept(current)
+        return queue(current)
+
+    return mutate
 
 
 def set_video_artifact(key: str, metadata: dict[str, Any]) -> SessionMutator:
     def mutate(current: dict[str, Any]) -> Any:
-        video = _source_video(current)
+        video = source_video(current)
         if video is None or video.get(key) == metadata:
             return False
         video[key] = dict(metadata)
@@ -107,7 +102,7 @@ async def prepare_session_media(media: MediaPipeline, session: dict[str, Any], c
     so the cheap facts reach the browser long before a transcode finishes."""
     session_id = str(session.get("id") or "")
     context = log_context(session_id, "prepare_media")
-    video = _source_video(session)
+    video = source_video(session)
     if video is None:
         return
     source_path = Path(str(video["absolutePath"]))

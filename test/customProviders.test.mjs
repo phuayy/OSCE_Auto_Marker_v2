@@ -91,6 +91,22 @@ test('a provider with no endpoint is refused: there would be nothing to call', (
   assert.ok(validateDraft({ ...GATEWAY, baseUrl: 'file:///etc/passwd' }, { isNew: true }).baseUrl);
 });
 
+test('an endpoint that would carry a credential is refused: every marker reads the base URL', () => {
+  for (const baseUrl of [
+    'https://svc-user:SECRETPASS@llm.example.edu/v1',
+    'https://SECRETPASS@llm.example.edu/v1',
+    'https://llm.example.edu/v1?token=QSECRET',
+    'https://llm.example.edu/v1#QSECRET',
+  ]) {
+    const message = validateDraft({ ...GATEWAY, baseUrl }, { isNew: true }).baseUrl;
+    assert.ok(message, `${baseUrl} was accepted`);
+    assert.doesNotMatch(message, /SECRET/);
+  }
+  // An '@' in the path is not a login.
+  const pathAt = { ...GATEWAY, baseUrl: 'https://llm.example.edu/accounts/@team/v1' };
+  assert.equal(validateDraft(pathAt, { isNew: true }).baseUrl, undefined);
+});
+
 test('an http endpoint is allowed, because a self-hosted box is on this network', () => {
   const draft = { ...GATEWAY, baseUrl: 'http://localhost:8000/v1' };
   assert.equal(validateDraft(draft, { isNew: true }).baseUrl, undefined);

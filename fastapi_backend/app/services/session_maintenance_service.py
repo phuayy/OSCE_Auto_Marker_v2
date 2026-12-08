@@ -12,7 +12,15 @@ from app.core.exceptions import AppError
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
 from app.domain.enums import TaskType, Workflow
-from app.domain.sessions import IN_FLIGHT_STATUSES, SessionStatus, session_clips, session_video_path
+from app.domain.sessions import (
+    IN_FLIGHT_STATUSES,
+    SessionStatus,
+    ensure_source_video_kept,
+    session_clips,
+    session_video_path,
+    source_video,
+    source_video_in_use,
+)
 from app.repositories.notification_repository import NotificationRepository
 from app.repositories.video_repository import VideoRepository
 from app.services.assessment_service import AssessmentService
@@ -224,38 +232,72 @@ class SessionMaintenanceService:
         """Delete one top-level session's stored video file, leaving its
         transcript, scores and every other artifact untouched.
 
+        Admitted the way a run is (``_admit``): one ``sessions.update``
+        mutator claims the video by writing ``purgedAt`` — only when
+        ``source_video_in_use`` is false, in the same write — before anything
+        is deleted. From that write on, every path that queues work on the
+        source refuses it (``ensure_source_video_kept``), so a run can never
+        be admitted between the decision and the delete. The job rows are
+        checked after the claim, because they are the authority on side tasks
+        the session record no longer shows (an export's retry waiting out its
+        backoff); a claim this call made and then cannot act on is released.
+
         Idempotent and safe to call speculatively: a session with no video on
-        disk, one already purged, or a clip-assessment child (whose
-        ``files.video`` is its parent's exported clip, not its own) is a
-        no-op that returns ``False``.
+        disk, one already purged, one in use, or a clip-assessment child
+        (whose ``files.video`` is its parent's exported clip, not its own) is
+        a no-op that returns ``False``. A claim left by an interrupted purge
+        (``purgedAt`` set, path still recorded) is finished, never undone.
         """
-        session = await self.sessions.read(session_id)
-        if session.get("parentSessionId"):
+        claimed_at = utc_now_iso()
+        claim: dict[str, Any] = {}
+
+        def claim_video(current: dict[str, Any]) -> Any:
+            claim.clear()
+            files = current.get("files")
+            video = files.get("video") if isinstance(files, dict) else None
+            if current.get("parentSessionId") or not isinstance(video, dict) or not video.get("absolutePath"):
+                return False
+            if source_video_in_use(current):
+                return False
+            claim["video"] = dict(video)
+            if video.get("purgedAt"):
+                claim["inherited"] = True
+                return False
+            video["purgedAt"] = claimed_at
+            return None
+
+        await self.sessions.update(session_id, claim_video)
+        video = claim.get("video")
+        if video is None:
             return False
-        video = (session.get("files") or {}).get("video")
-        absolute_path = video.get("absolutePath") if isinstance(video, dict) else None
-        if not absolute_path:
+        inherited = bool(claim.get("inherited"))
+
+        if await self.jobs.has_job_in_progress(session_id):
+            if not inherited:
+                await self._release_video_claim(session_id, claimed_at)
             return False
 
         # Same removal the delete/re-run paths already use for this same
         # field (`_delete_artifacts` below), plus the committed object in
         # object storage under STORAGE_BACKEND=gcs (or any other backend
         # ``ObjectStorage.delete_committed_object`` is wired for). That call
-        # is deliberately awaited BEFORE ``purgedAt`` is recorded, and its
-        # exception is left to propagate: a failure here must stop the
-        # purge, not report a video gone that the bucket still holds — the
-        # sweep already retries a failed candidate on its next run.
-        storage_ref = video.get("storageRef") if isinstance(video, dict) else None
+        # runs first and its exception propagates: a failure stops the
+        # purge before any local file goes, and the sweep retries on its next run.
+        storage_ref = video.get("storageRef")
         if self.storage is not None and isinstance(storage_ref, dict):
-            await self.storage.delete_committed_object(storage_ref)
-        self._unlink(absolute_path)
+            try:
+                await self.storage.delete_committed_object(storage_ref)
+            except Exception:
+                if not inherited:
+                    await self._release_video_claim(session_id, claimed_at)
+                raise
+        self._unlink(video.get("absolutePath"))
         # The browser playback copy and the poster frame are the same footage;
         # retention covers them.
         for derived_key in ("playback", "poster"):
-            derived = video.get(derived_key) if isinstance(video, dict) else None
+            derived = video.get(derived_key)
             if isinstance(derived, dict) and derived.get("absolutePath"):
                 self._unlink(derived["absolutePath"])
-        purged_at = utc_now_iso()
 
         def mark_purged(current: dict[str, Any]) -> Any:
             files = current.get("files")
@@ -266,7 +308,7 @@ class SessionMaintenanceService:
             current_video["url"] = None
             current_video["playback"] = None
             current_video["poster"] = None
-            current_video["purgedAt"] = purged_at
+            current_video["purgedAt"] = current_video.get("purgedAt") or claimed_at
             return None
 
         await self.sessions.update(session_id, mark_purged)
@@ -277,6 +319,25 @@ class SessionMaintenanceService:
             extra=log_context(session_id, "session_video_retention"),
         )
         return True
+
+    async def _release_video_claim(self, session_id: str, claimed_at: str) -> None:
+        """Undo a retention claim this call made and did not act on. Guarded on
+        the claim still being this call's own, so a finished purge is never
+        un-marked."""
+
+        def release(current: dict[str, Any]) -> Any:
+            files = current.get("files")
+            video = files.get("video") if isinstance(files, dict) else None
+            if (
+                not isinstance(video, dict)
+                or video.get("purgedAt") != claimed_at
+                or not video.get("absolutePath")
+            ):
+                return False
+            video.pop("purgedAt", None)
+            return None
+
+        await self.sessions.update(session_id, release)
 
     # ------------------------------------------------------------------
     # Starting work on an existing session
@@ -299,8 +360,7 @@ class SessionMaintenanceService:
         job runs beside whatever else the session is doing.
         """
         session = await self.sessions.read(session_id)
-        video = (session.get("files") or {}).get("video")
-        if not isinstance(video, dict) or not video.get("absolutePath") or video.get("purgedAt"):
+        if source_video(session) is None:
             raise AppError("This session has no stored video to prepare.", status_code=409, retryable=False)
         session = await self.sessions.update(session_id, mark_media_queued())
         job = await self.jobs.enqueue(session_id, TaskType.PREPARE_MEDIA, {"requestedAt": utc_now_iso()})
@@ -315,7 +375,7 @@ class SessionMaintenanceService:
         """
         session = await self._ready_to_start(session_id)
         return await self._queue_job(
-            session_id,
+            session,
             TaskType.PROCESS_SESSION,
             {
                 "parentSessionId": session.get("parentSessionId"),
@@ -328,7 +388,7 @@ class SessionMaintenanceService:
         """Queue segmentation (bells or person detection) for a long recording."""
         session = await self._ready_to_start(session_id)
         return await self._queue_job(
-            session_id,
+            session,
             TaskType.AUTO_CROP,
             {"workflow": session.get("workflow"), "segmentation": session.get("segmentation")},
             stage="session_auto_crop",
@@ -336,10 +396,13 @@ class SessionMaintenanceService:
 
     async def _ready_to_start(self, session_id: str) -> dict[str, Any]:
         """The session, once it is safe to queue work on it: not already in
-        flight, and with its source video where the job will look for it."""
+        flight, no other job occupying it (a clip export never moves
+        ``status``, so the job rows are asked), and with its source video
+        where the job will look for it."""
         session = await self.sessions.read(session_id)
         if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES:
             raise AppError("This session is already being processed.", status_code=409)
+        await self.jobs.ensure_session_unoccupied(session_id)
         session_video_path(session)
         return session
 
@@ -363,7 +426,12 @@ class SessionMaintenanceService:
             return TaskType.AUTO_CROP
         return TaskType.PROCESS_SESSION
 
-    async def _admit(self, session_id: str, *, reset: SessionMutator | None = None) -> dict[str, Any]:
+    async def _admit(
+        self,
+        session: dict[str, Any],
+        *,
+        reset: SessionMutator | None = None,
+    ) -> dict[str, Any]:
         """Atomically claim the session for a run: one ``sessions.update``
         mutator that refuses (409) a session already in flight and otherwise
         flips it to ``queued``, applying ``reset`` (a rerun's outputs/pipeline
@@ -380,11 +448,26 @@ class SessionMaintenanceService:
         ``rerun_session``, after this call) safe to run unconditionally once
         it returns: nothing can be running the session while it has no job,
         because this write is what makes the job possible.
+
+        ``session`` is the snapshot ``_ready_to_start`` judged. A clip export
+        does not move ``status``, so its claim is ``clipExport``: an export
+        request writes its plan there before it enqueues its job. If that
+        record is no longer the one judged, an export landed between the
+        check and this write, and the run is refused rather than reset on
+        top of it.
         """
+        session_id = str(session["id"])
+        judged_export = session.get("clipExport")
 
         def admit(current: dict[str, Any]) -> Any:
             if str(current.get("status") or "").lower() in IN_FLIGHT_STATUSES:
                 raise AppError("This session is already being processed.", status_code=409)
+            ensure_source_video_kept(current)
+            if current.get("clipExport") != judged_export:
+                raise AppError(
+                    "A clip export was started on this session. Wait for it to finish, then try again.",
+                    status_code=409,
+                )
             current["status"] = SessionStatus.QUEUED
             current["error"] = None
             if reset is not None:
@@ -426,6 +509,9 @@ class SessionMaintenanceService:
             )
 
             await self._release_admission(session_id, "Could not queue this session's job; try again.")
+            if isinstance(error, AppError) and error.status_code == 409:
+                # The queue refused it: another job occupies the session.
+                raise
             raise AppError(
                 "Could not queue this session's job; try again.", status_code=503, retryable=True,
             ) from error
@@ -477,7 +563,7 @@ class SessionMaintenanceService:
 
     async def _queue_job(
         self,
-        session_id: str,
+        session: dict[str, Any],
         task_type: str,
         payload: dict[str, Any],
         *,
@@ -488,8 +574,8 @@ class SessionMaintenanceService:
         have no reset to fold into the admission and no destructive cleanup to
         run in between — see :meth:`rerun_session` for the case that does.
         """
-        await self._admit(session_id)
-        return await self._enqueue_and_attach(session_id, task_type, payload, stage=stage)
+        await self._admit(session)
+        return await self._enqueue_and_attach(str(session["id"]), task_type, payload, stage=stage)
 
     async def rerun_session(self, session_id: str) -> dict[str, Any]:
         """Re-run a session's own run in place under the SAME id.
@@ -541,7 +627,7 @@ class SessionMaintenanceService:
             current["pipeline"] = dict(reset_pipeline)
             # status/error are set by ``_admit`` itself in the same write.
 
-        await self._admit(session_id, reset=reset)
+        await self._admit(session, reset=reset)
 
         # From here on this call has won the run: nothing else can be scoring
         # this session while it holds no job (``_admit`` is what makes a job

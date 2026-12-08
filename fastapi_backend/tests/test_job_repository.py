@@ -62,13 +62,15 @@ def test_job_repository_claims_queued_job_once(tmp_path) -> None:
     assert second_claim.outcome == "held"
 
 
-def test_job_repository_prepares_failed_job_for_hatchet_retry(tmp_path) -> None:
+def test_job_repository_prepares_a_dead_runs_job_for_hatchet_retry(tmp_path) -> None:
     repository = JobRepository(OrmDatabase(tmp_path / "osce_marker.sqlite3"))
     job = {
         "id": "job-1",
         "sessionId": "session-1",
         "taskType": "process_session",
-        "status": "failed",
+        "status": "running",
+        "lockedBy": "dead-worker/run",
+        "lockedAt": "2026-01-01T00:00:02Z",
         "attempts": 1,
         "maxAttempts": 3,
         "createdAt": "2026-01-01T00:00:00Z",
@@ -81,7 +83,7 @@ def test_job_repository_prepares_failed_job_for_hatchet_retry(tmp_path) -> None:
 
     asyncio.run(repository.write(job))
     prepared = asyncio.run(
-        repository.prepare_retry_attempt("job-1", "retry", worker_id="worker-1", stale_after_seconds=900)
+        repository.prepare_retry_attempt("job-1", "retry", stale_after_seconds=900)
     )
 
     assert prepared["status"] == "queued"
@@ -109,7 +111,7 @@ def test_job_repository_does_not_requeue_cancelled_interrupted_job(tmp_path) -> 
     }
 
     asyncio.run(repository.write(job))
-    requeued = asyncio.run(repository.requeue_interrupted_job("job-1", "interrupted"))
+    requeued = asyncio.run(repository.requeue_interrupted_job("job-1", "interrupted", lease=None))
 
     assert requeued["status"] == "cancelled"
     assert requeued["error"] == "cancelled"
@@ -224,7 +226,7 @@ def test_a_cancelled_job_cannot_be_overwritten_by_a_late_success(tmp_path) -> No
     assert cancelled["status"] == "cancelled"
 
     # The engine run's own completion callback lands after the cancel.
-    late_success = asyncio.run(repository.mark_succeeded("job-1", worker_id="worker-1"))
+    late_success = asyncio.run(repository.mark_succeeded("job-1", lease=claim.lease))
     assert late_success is None, "the late outcome is reported as not recorded"
 
     on_disk = asyncio.run(repository.read("job-1"))
@@ -234,10 +236,10 @@ def test_a_cancelled_job_cannot_be_overwritten_by_a_late_success(tmp_path) -> No
 def test_a_cancelled_job_cannot_be_overwritten_by_a_late_failure(tmp_path) -> None:
     repository = JobRepository(OrmDatabase(tmp_path / "osce_marker.sqlite3"))
     asyncio.run(repository.write(_queued_job()))
-    asyncio.run(repository.claim_queued("job-1", "worker-1"))
+    claim = asyncio.run(repository.claim_queued("job-1", "worker-1"))
     asyncio.run(repository.mark_cancelled("job-1", "Session deleted."))
 
-    assert asyncio.run(repository.mark_failed("job-1", "boom", worker_id="worker-1")) is None
+    assert asyncio.run(repository.mark_failed("job-1", "boom", lease=claim.lease)) is None
 
     assert asyncio.run(repository.read("job-1"))["status"] == "cancelled"
 
@@ -247,8 +249,8 @@ def test_a_finished_job_cannot_be_cancelled_after_the_fact(tmp_path) -> None:
     relabel a result the user already saw."""
     repository = JobRepository(OrmDatabase(tmp_path / "osce_marker.sqlite3"))
     asyncio.run(repository.write(_queued_job()))
-    asyncio.run(repository.claim_queued("job-1", "worker-1"))
-    asyncio.run(repository.mark_succeeded("job-1", worker_id="worker-1"))
+    claim = asyncio.run(repository.claim_queued("job-1", "worker-1"))
+    asyncio.run(repository.mark_succeeded("job-1", lease=claim.lease))
 
     late_cancel = asyncio.run(repository.mark_cancelled("job-1", "too late"))
 
@@ -265,7 +267,7 @@ def test_finish_takes_the_write_lock_before_reading(tmp_path) -> None:
     JobRepository class docstring)."""
     repository = JobRepository(OrmDatabase(tmp_path / "osce_marker.sqlite3"))
     asyncio.run(repository.write(_queued_job()))
-    asyncio.run(repository.claim_queued("job-1", "worker-1"))
+    claim = asyncio.run(repository.claim_queued("job-1", "worker-1"))
 
     calls: list[str] = []
     original_ensure_write_locked = repository.database.ensure_write_locked
@@ -282,7 +284,7 @@ def test_finish_takes_the_write_lock_before_reading(tmp_path) -> None:
     repository.database.ensure_write_locked = spy_ensure_write_locked  # type: ignore[method-assign]
     JobRepository._require = staticmethod(spy_require)
     try:
-        asyncio.run(repository.mark_succeeded("job-1", worker_id="worker-1"))
+        asyncio.run(repository.mark_succeeded("job-1", lease=claim.lease))
     finally:
         JobRepository._require = staticmethod(original_require)
 
@@ -305,7 +307,7 @@ def test_record_dispatch_keeps_a_concurrent_claim_intact(tmp_path) -> None:
 
     assert recorded is not None
     assert recorded["status"] == "running"
-    assert recorded["lockedBy"] == "worker-1"
+    assert recorded["lockedBy"] == claim.lease
     assert recorded["lockedAt"] == claim.job["lockedAt"]
     assert recorded["attempts"] == 1
     assert recorded["payload"] == {"workflow": "standard", "hatchet": {"runId": "run-1", "dispatchedAt": "2026-01-01T00:00:03Z"}}
@@ -339,12 +341,12 @@ def test_clear_dispatch_if_queued_refuses_a_claimed_row(tmp_path) -> None:
     job = _queued_job()
     job["payload"] = {"workflow": "standard", "hatchet": {"runId": "run-live"}}
     asyncio.run(repository.write(job))
-    asyncio.run(repository.claim_queued("job-1", "worker-1"))
+    claim = asyncio.run(repository.claim_queued("job-1", "worker-1"))
 
     assert asyncio.run(repository.clear_dispatch_if_queued("job-1")) is None
     untouched = asyncio.run(repository.read("job-1"))
     assert untouched["status"] == "running"
-    assert untouched["lockedBy"] == "worker-1"
+    assert untouched["lockedBy"] == claim.lease
     assert untouched["payload"]["hatchet"] == {"runId": "run-live"}
 
 

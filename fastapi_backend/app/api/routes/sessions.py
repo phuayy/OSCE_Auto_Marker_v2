@@ -3,8 +3,9 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
-from app.api.dependencies import current_actor, get_container, require_expensive_operation, require_session_owner
+from app.api.dependencies import EXPENSIVE_OPERATION, current_actor, get_container, require_session_owner
 from app.api.errors import http_error
+from app.core.rate_limit import Charge
 from app.domain.sessions import session_video_path
 from app.schemas.sessions import (
     AssessClipsRequest,
@@ -79,7 +80,7 @@ async def delete_session(session_id: str, container: AppContainer = Depends(get_
         raise http_error(error, fallback_message="Failed to delete session.", not_found_message="Session not found.") from error
 
 
-@router.post("/{session_id}/rerun", dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/rerun", dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
 async def rerun_session(session_id: str, container: AppContainer = Depends(get_container)) -> dict[str, object]:
     try:
         return await container.session_maintenance.rerun_session(session_id)
@@ -201,7 +202,7 @@ async def session_events(session_id: str, container: AppContainer = Depends(get_
 # ``processing`` with no job row for startup recovery to find.
 
 
-@router.post("/{session_id}/auto-crop", status_code=202, dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/auto-crop", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
 async def auto_crop_session(session_id: str, container: AppContainer = Depends(get_container)) -> dict[str, object]:
     try:
         return await container.session_maintenance.start_auto_crop(session_id)
@@ -209,7 +210,7 @@ async def auto_crop_session(session_id: str, container: AppContainer = Depends(g
         raise http_error(error, fallback_message="Auto-crop could not be queued.", not_found_message="Session not found.") from error
 
 
-@router.post("/{session_id}/process", status_code=202, dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/process", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
 async def process_session(session_id: str, container: AppContainer = Depends(get_container)) -> dict[str, object]:
     try:
         return await container.session_maintenance.start_processing(session_id)
@@ -217,7 +218,7 @@ async def process_session(session_id: str, container: AppContainer = Depends(get
         raise http_error(error, fallback_message="Processing could not be queued.", not_found_message="Session not found.") from error
 
 
-@router.post("/{session_id}/prepare-media", status_code=202, dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/prepare-media", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
 async def prepare_session_media(session_id: str, container: AppContainer = Depends(get_container)) -> dict[str, object]:
     """Queue the job that gives this session's video a poster frame, its
     duration and, when the browser cannot decode the original, a playable
@@ -228,7 +229,7 @@ async def prepare_session_media(session_id: str, container: AppContainer = Depen
         raise http_error(error, fallback_message="Video preparation could not be queued.", not_found_message="Session not found.") from error
 
 
-@router.post("/{session_id}/clips/manual", status_code=202, dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/clips/manual", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
 async def create_manual_clips(
     session_id: str,
     payload: ManualClipsRequest,
@@ -249,13 +250,14 @@ async def create_manual_clips(
         raise http_error(error, fallback_message="Manual clip split failed.", not_found_message="Session not found.") from error
 
 
-@router.post("/{session_id}/clips/{clip_id}/recrop", status_code=202, dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/clips/{clip_id}/recrop", status_code=202, dependencies=[Depends(require_session_owner)])
 async def recrop_clip(
     session_id: str,
     clip_id: str,
     payload: RecropClipRequest,
     response: Response,
     container: AppContainer = Depends(get_container),
+    charge: Charge = EXPENSIVE_OPERATION,
 ) -> dict[str, object]:
     """Move a clip's boundaries and queue the job that re-cuts its MP4.
 
@@ -267,7 +269,8 @@ async def recrop_clip(
 
     A clip that was never exported has no cut to replace: only its range moves,
     nothing is queued (``job`` is null) and the answer is 200 — the MP4 is cut
-    by the next "Export clips".
+    by the next "Export clips". That answer queues no work, so it gives back
+    its unit; the export that later cuts it is charged.
     """
     try:
         result = await container.clips.request_clip_recrop(session_id, clip_id, payload.start, payload.end)
@@ -275,15 +278,17 @@ async def recrop_clip(
         raise http_error(error, fallback_message="Recrop failed.", not_found_message="Session not found.") from error
     if result.get("job") is None:
         response.status_code = 200
+        charge.refund()
     return result
 
 
-@router.post("/{session_id}/clips/assess", status_code=202, dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/clips/assess", status_code=202, dependencies=[Depends(require_session_owner)])
 async def assess_clips(
     session_id: str,
     payload: AssessClipsRequest,
     request: Request,
     container: AppContainer = Depends(get_container),
+    charge: Charge = EXPENSIVE_OPERATION,
 ) -> dict[str, object]:
     """Queue every named clip's assessment as **one** admission.
 
@@ -295,15 +300,20 @@ async def assess_clips(
     the job queue still decide how many clips actually run at once.
 
     Each clip is answered on its own (``results[]``, in request order): one
-    clip with a missing file must not stop the rest of the cohort.
+    clip with a missing file must not stop the rest of the cohort. A batch in
+    which every clip was refused admitted nothing, so it gives its unit back
+    like any other refused request.
     """
     try:
-        return await container.clips.assess_clips(session_id, payload.clip_ids, actor=current_actor(request))
+        result = await container.clips.assess_clips(session_id, payload.clip_ids, actor=current_actor(request))
     except Exception as error:
         raise http_error(error, fallback_message="Clip assessments could not be queued.", not_found_message="Session not found.") from error
+    if not result["queued"]:
+        charge.refund()
+    return result
 
 
-@router.post("/{session_id}/clips/{clip_id}/assess", status_code=202, dependencies=[Depends(require_session_owner), Depends(require_expensive_operation)])
+@router.post("/{session_id}/clips/{clip_id}/assess", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
 async def assess_clip(
     session_id: str,
     clip_id: str,

@@ -258,8 +258,8 @@ def test_local_backend_retry_predicate_respects_remaining_attempts(tmp_path) -> 
 def test_arm_local_retry_ignores_a_result_that_did_not_fail(tmp_path) -> None:
     service = make_service(tmp_path, ScriptedPipeline(failures=0))
 
-    assert asyncio.run(service._arm_local_retry(JobRunResult())) is False
-    assert asyncio.run(service._arm_local_retry(JobRunResult(job={"id": "job-1"}))) is False
+    assert service._arm_local_retry(JobRunResult()) is False
+    assert service._arm_local_retry(JobRunResult(job={"id": "job-1"})) is False
 
 
 def test_run_job_reports_the_failure_to_its_caller(tmp_path) -> None:
@@ -277,7 +277,8 @@ def test_run_job_reports_the_failure_to_its_caller(tmp_path) -> None:
 
     assert result.failed is True
     assert isinstance(result.error, RuntimeError)
-    assert result.job is not None and result.job["status"] == "failed"
+    # The retry is already queued in the write that ended the attempt.
+    assert result.job is not None and result.job["status"] == "queued"
 
 
 def run_hatchet_attempts(service: JobQueueService, session_id: str, attempts: int) -> tuple[str, list[BaseException]]:

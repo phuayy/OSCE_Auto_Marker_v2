@@ -3,9 +3,11 @@
 Thin on purpose, like the credential repository: the rules — who may be
 disabled, when a link counts as valid, what a password must look like — live
 in ``UserAdminService`` and ``app/domain/users.py``. This layer moves rows,
-and the one piece of logic it does own is the atomic consumption of a token,
-because that has to be a conditional ``UPDATE`` rather than a read followed by
-a write to be single-use under two simultaneous clicks.
+and the logic it does own is what has to be atomic: the consumption of a
+token, a conditional ``UPDATE`` rather than a read followed by a write so it is
+single-use under two simultaneous clicks; and the lock that keeps the set of
+active administrators still while a change to someone's access is judged and
+written (``active_admins_locked``).
 
 Nothing here ever returns a password hash or a token hash to a caller outside
 the auth layer: ``to_public`` is the only serialisation, and it is a whitelist.
@@ -13,8 +15,9 @@ the auth layer: ``to_public`` is the only serialisation, and it is a whitelist.
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 from uuid import uuid4
 
 from sqlalchemy import delete, func, select, update
@@ -77,14 +80,32 @@ class UserRepository:
         async with self.database.session() as db:
             return await db.scalar(select(UserRecord).where(UserRecord.email == str(email)))
 
-    async def count_active_admins(self) -> int:
-        async with self.database.session() as db:
-            value = await db.scalar(
-                select(func.count())
-                .select_from(UserRecord)
+    @asynccontextmanager
+    async def active_admins_locked(self) -> AsyncIterator[int]:
+        """One transaction in which an account's access may change: yields how
+        many administrators are active, and holds them that way until it commits.
+
+        "Never remove the last active admin" is a rule about the whole set, so
+        a count read before the write let two admins each remove the other:
+        both counted two, both writes landed. Here the count and the write are
+        one unit of work. On PostgreSQL the active-admin rows are locked in id
+        order, so a second change waits here until the first commits and then
+        counts what the first left; ``FOR NO KEY UPDATE`` rather than ``FOR
+        UPDATE`` because that is the lock an ``UPDATE`` takes, and it leaves the
+        key-share lock a foreign-key check needs (a token issued for an admin)
+        free, so a token insert cannot deadlock with a delete. On SQLite,
+        ``unit_of_work`` has already taken the write lock. ``get`` / ``update``
+        / ``delete`` called inside join the transaction. Keep slow work (mail,
+        bcrypt) out of it.
+        """
+        async with self.database.unit_of_work() as db:
+            admins = await db.scalars(
+                select(UserRecord.id)
                 .where(UserRecord.role == UserRole.ADMIN.value, UserRecord.status == UserStatus.ACTIVE.value)
+                .order_by(UserRecord.id)
+                .with_for_update(key_share=True)
             )
-            return int(value or 0)
+            yield len(admins.all())
 
     async def create(
         self,

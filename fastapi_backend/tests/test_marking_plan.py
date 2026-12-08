@@ -39,6 +39,17 @@ PANEL = {
 }
 
 
+# Two models whose ids differ only in punctuation: both slug to the marker key
+# ``openrouter__vendor-model-v2``, so both would write one marker sheet.
+ONE_SHEET_PANEL = {
+    **PANEL,
+    "markers": [
+        {"providerId": "openrouter", "model": "vendor/model.v2"},
+        {"providerId": "openrouter", "model": "vendor-model-v2"},
+    ],
+}
+
+
 @pytest.fixture
 def clean_env(monkeypatch):
     for name in ALL_KEY_VARS:
@@ -147,6 +158,25 @@ def test_an_incoherent_stored_panel_degrades_rather_than_failing(tmp_path: Path,
     assert any("not configured correctly" in reason for reason in plan.warnings)
 
 
+def test_a_stored_panel_whose_markers_would_write_one_sheet_runs_single_mode(
+    tmp_path: Path, clean_env
+) -> None:
+    """A row saved before the write boundary refused it. Run as a panel, both
+    markers wrote one file and the adjudicator compared it with itself."""
+    service = build_service(tmp_path, openrouter="openrouter-key", deepseek="deepseek-key")
+    asyncio.run(service.preferences.app_settings.set_values({"llmMarkingMode": "panel", "llmPanel": ONE_SHEET_PANEL}))
+
+    plan = asyncio.run(service.marking_plan())
+
+    assert plan.mode is MarkingMode.SINGLE
+    assert plan.selected_mode is MarkingMode.PANEL
+    assert plan.markers == ()
+    assert any(
+        "openrouter:vendor/model.v2" in reason and "openrouter:vendor-model-v2" in reason
+        for reason in plan.warnings
+    ), plan.warnings
+
+
 def test_describe_reports_selected_and_effective_marking(tmp_path: Path, clean_env) -> None:
     clean_env.setenv("NVIDIA_API_KEY", "nvidia-key")
     client = build_client(tmp_path)
@@ -205,6 +235,16 @@ def test_panel_mode_with_an_incoherent_panel_is_rejected(tmp_path: Path) -> None
     no_adjudicator = _put(client, llmMarkingMode="panel", llmPanel={**PANEL, "adjudicator": {}})
     assert no_adjudicator.status_code == 422
     assert "adjudicator" in no_adjudicator.json()["detail"]
+
+
+def test_panel_mode_with_markers_that_would_write_one_sheet_is_rejected(tmp_path: Path) -> None:
+    client = build_client(tmp_path)
+
+    rejected = _put(client, llmMarkingMode="panel", llmPanel=ONE_SHEET_PANEL)
+
+    assert rejected.status_code == 422
+    detail = rejected.json()["detail"]
+    assert "openrouter:vendor/model.v2" in detail and "openrouter:vendor-model-v2" in detail
 
 
 def test_an_incomplete_panel_can_be_saved_under_single_mode(tmp_path: Path) -> None:

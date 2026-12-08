@@ -24,20 +24,26 @@ def request_for(user_id, ip='shared-nat'):
     return request
 
 
+def spend(request, container):
+    """Enter the dependency as FastAPI does before the handler runs; the
+    handler then admits its work, so the unit stays spent."""
+    return next(require_expensive_operation(request, container))
+
+
 def test_expensive_budget_is_per_account_shared_across_actions_and_expires(monkeypatch):
     now = [100.0]
     monkeypatch.setattr('app.core.rate_limit.time.monotonic', lambda: now[0])
     container = SimpleNamespace(expensive_operation_rate_limiter=FixedWindowRateLimiter(max_attempts=1, window_seconds=3600))
-    require_expensive_operation(request_for('a'), container)
-    require_expensive_operation(request_for('b'), container)
+    spend(request_for('a'), container)
+    spend(request_for('b'), container)
     with pytest.raises(AppError) as rejected:
-        require_expensive_operation(request_for('a', 'different-ip'), container)
+        spend(request_for('a', 'different-ip'), container)
     assert rejected.value.status_code == 429
     with pytest.raises(HTTPException) as unauthenticated:
-        require_expensive_operation(request_for(None), container)
+        spend(request_for(None), container)
     assert unauthenticated.value.status_code == 401
     now[0] += 3600
-    require_expensive_operation(request_for('a'), container)
+    spend(request_for('a'), container)
 
 
 def test_all_expensive_entry_points_share_the_guard():
