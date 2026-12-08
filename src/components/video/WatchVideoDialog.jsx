@@ -11,7 +11,8 @@ import { describeMediaState, describeVideoMedia } from '@/lib/videoMedia';
 // A read-only look at a session's video, for a session that cannot be opened
 // yet (it is still processing). No timeline, no results, nothing that writes.
 //
-// It reads the full session once on open (`files.video` carries the URLs the
+// It reads the full session once on open (`GET /api/sessions/{id}` answers
+// `{session}`) (`files.video` carries the URLs the
 // list row does not). When no source can play yet it shows the poster and the
 // conversion state, and re-reads when the dashboard's list row for this
 // session reports different media — the dashboard already refreshes on the
@@ -37,8 +38,8 @@ export default function WatchVideoDialog({ sessionId, sessionName, entry, onClos
       signal: controller.signal,
       fallbackMessage: 'Could not load this video.',
     })
-      .then((loaded) => {
-        setSession(loaded);
+      .then((body) => {
+        setSession(body?.session ?? null);
         setLoadError(null);
       })
       .catch((error) => {
