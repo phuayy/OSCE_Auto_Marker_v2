@@ -19,7 +19,13 @@ from app.core.exceptions import AppError
 from app.core.resources import ResourceLease
 from app.pipeline.media import MediaPipeline
 from app.services.clip_service import ClipService
-from app.services.job_tasks import get_task_spec, queue_owns_session_status
+from app.domain.jobs import IN_PROGRESS_JOB_STATUSES
+from app.services.job_tasks import (
+    OCCUPYING_TASK_TYPES,
+    get_task_spec,
+    queue_owns_session_status,
+    session_busy_message,
+)
 from tests.fixtures.session_store import SessionUpdateMixin
 from tests.fixtures.events import RecordingEvents as FakeEvents
 
@@ -70,6 +76,17 @@ class FakeJobs:
         }
         self.repository.rows[job["id"]] = job
         return job
+
+    async def ensure_session_unoccupied(self, session_id: str) -> None:
+        """The real rule over these rows: a queued or running job that occupies
+        the session refuses the request (``JobQueueService.ensure_session_unoccupied``)."""
+        for job in self.repository.rows.values():
+            if (
+                job["sessionId"] == session_id
+                and job["taskType"] in OCCUPYING_TASK_TYPES
+                and job["status"] in IN_PROGRESS_JOB_STATUSES
+            ):
+                raise AppError(session_busy_message(job["taskType"]), status_code=409)
 
     def public_job(self, job: dict[str, Any] | None) -> dict[str, Any] | None:
         return dict(job) if job else None

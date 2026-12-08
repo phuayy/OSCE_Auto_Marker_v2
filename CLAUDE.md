@@ -762,7 +762,7 @@ depends on it:
 
 **Every read-then-write transaction takes SQLite's write lock before it reads.**
 `claim_queued`, `_finish` (`mark_succeeded` / `mark_failed` / `mark_cancelled`),
-`requeue_interrupted_job`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
+`requeue_interrupted_job`, `requeue_failed_run`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
 `clear_dispatch_if_queued`, `write` and `delete_for_session` all call
 `OrmDatabase.ensure_write_locked` — `BEGIN
 IMMEDIATE` on SQLite, idempotent, a no-op on PostgreSQL — as their first
@@ -818,13 +818,24 @@ a rerun of a queued row). Three rules keep the second one harmless.
 `claim_queued` answers `held` — not `not_queued` — when the row is `running`
 under another worker, and `_execute_job` returns quietly on it: raising would
 make Hatchet retry, and that retry is what used to requeue the live row.
-`prepare_retry_attempt` (which takes the retrying `worker_id` and the reaper's
-`JOB_STALE_RUNNING_TIMEOUT_SECONDS`) requeues a `failed` row always, but a
-`running` one only when its `locked_by` is the retrying worker itself or its
-`locked_at` heartbeat is stale — in the `UPDATE`'s predicate, so a fresh row
-held by someone else is left alone. And `mark_succeeded` / `mark_failed` take
-the executing worker's id and only transition a `running` row it still owns,
-returning `None` when they did not (`mark_cancelled` stays unfenced: cancel
+The row is held by a *run*, not a process: `claim_queued` mints a lease
+for that one claim (`<worker_id>/<hex>`, stored in `locked_by` and
+returned as `JobClaim.lease`), and every later owner write presents it —
+one worker process can execute several runs of a job (a Hatchet worker with
+more than one slot, or a reaper requeue it re-claims), so the process id
+proved nothing. A failure that will be retried is never recorded as
+`failed`: `_execute_job` decides the retry first and `requeue_failed_run`
+moves the row `running` → `queued` in one fenced write, so `failed` means no
+retry follows and nobody revives it. `prepare_retry_attempt` (Hatchet's next
+attempt) therefore requeues only a `running` row whose `locked_at` heartbeat is
+older than `JOB_STALE_RUNNING_TIMEOUT_SECONDS` — in the `UPDATE`'s predicate,
+so a fresh row is left alone whoever asks, the retrying run's own process
+included. `touch_heartbeat`, `mark_succeeded` / `mark_failed`,
+`requeue_failed_run` and `requeue_interrupted_job` take the lease and only
+touch a `running` row it still holds (the reaper passes the lease it saw in its
+scan, and its staleness rule, re-judged in the `UPDATE`, so a heartbeat landing
+after the scan keeps the row), returning
+`None` / leaving the row when they did not (`mark_cancelled` stays unfenced: cancel
 comes from the API); `_execute_job` announces nothing and syncs no session for
 a finish that returned `None`, which is also why a late success on a cancelled
 row is no longer reported as `succeeded`. `JobRepository.rerun` closes the
@@ -1023,6 +1034,16 @@ guarantees keep that true across restarts:
   run elsewhere. The list projection carries `error` so the card shows the
   reason, and a failed session's card offers **Re-run**
   (`POST /sessions/{id}/rerun`) right there.
+* A cancel ends the run it cancels. `JobQueueService.cancel` marks the row
+  `cancelled`, and for a task that owns session status `_sync_session_job`
+  moves a session still `queued`/`processing` to `cancelled` with the cancel
+  reason as its `error` (`cancel_session` in
+  [domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py)).
+  A session another actor already settled — an aborted upload's `cancelled`,
+  an expired upload's `failed`, a run that completed first — keeps its
+  outcome. A cancel is not a failure: no `session.failed` notification, and
+  the session is re-runnable at once. It used to mirror only `running` and
+  `queued`, so a cancelled job left its session in flight until a restart.
 * Admission is one `SessionService.update` mutator (`SessionMaintenanceService
   ._admit`): it refuses with 409 if the *freshly read* status is in flight,
   else sets `queued` (plus a re-run's reset) in the same write, so two
@@ -1033,6 +1054,24 @@ guarantees keep that true across restarts:
   (`_release_admission`: `queued` → `failed`, guarded on it still being
   `queued`), so the session is re-runnable at once instead of waiting for a
   restart's reconciliation.
+
+**A job that rewrites a session occupies it, whatever `status` says.**
+`process_session`, `auto_crop` and `export_clips` each rewrite the session
+(outputs, clip list, `clipExport`), and `export_clips` never moves
+`session.status`, so admission also asks the job rows:
+`JobQueueService.ensure_session_unoccupied` answers 409 while one of them is
+queued or running (`JobTaskSpec.occupies_session`). `prepare_media` occupies
+nothing and runs beside all three, and a Re-run keeps
+`output/playback/<id>/` with the source video it was made from. Every door
+asks: start, auto-crop, Re-run, Export clips, recrop, and
+`POST /api/jobs/{id}/rerun` (inside the repository's requeue transaction);
+`enqueue` asks again under its lock. The writes that start each kind re-check
+the other kind's claim, so a race admits one: `_admit` refuses when
+`clipExport` moved since the check (an export writes its plan before its job
+exists) and an export's plan write refuses an in-flight `status`. A Re-run
+used to be admitted under a running export; it reset `clipExport` to null
+and the export crashed on its next checkpoint.
+
 **The GPU is leased, the queue is not enough.** `JOB_WORKER_CONCURRENCY` bounds
 jobs, which are mostly network-bound and cheap to overlap. The one step that is
 not is the accelerator: transcription (any engine, fallback included) and
@@ -2051,6 +2090,8 @@ usage errors, which the job queue does not retry.
 
 Content scorer has checkpoint/repair: saves after each LLM call, up to 2 repair passes on bad JSON output, resumes from checkpoint on crash.
 
+**An answer names the criterion it scores; its position does not.** Both prompts hand each criterion an `id` (content: its 1-based rubric position, added at prompt time, so the cached rubric is unchanged; communication: the rubric's own id), and each answer echoes it. `match_criteria_answers` in [core/scorer_utils.py](fastapi_backend/app/core/scorer_utils.py) is the one place either scorer pairs an answer with a criterion. It matches by `id`, and the answer's `label` must agree with that criterion (case and whitespace folded). An answer with no id is matched by an exact label, which is how a sheet written before `content-marking-v3` still re-validates. Position is never used. An answer that names no criterion, contradicts its own label, or repeats a criterion is a validation issue, so the repair loop runs. A criterion still unmatched after the repairs is written as "No" / "None" with the issue in `warnings`. The validator used to pair the i-th answer with the i-th criterion and overwrite its label, so a reordered reply moved a critical "No" onto another criterion and the student passed with no issue raised. The adjudicator's resolutions were always keyed by index; a disputed index answered twice is now an issue too, not "the last one wins".
+
 **The rubric is extracted from the case-study PDF once, not once per marker.**
 Pulling the clinical context, the rubric section and the criteria out of a PDF
 is a pure function of that file's bytes, so `scripts/case_study_rubric.py`
@@ -2243,6 +2284,18 @@ plan decides whether the sheet on disk still counts and what runs if it does
 not; a toggle flipped mid-run applies to the next run. `MarkingMode` and
 `TieBreak` are in the generated browser enums (`scripts/generate_enums.py`).
 
+**A marker's sheet is named by `marker_key`, which is readable, not
+injective.** `scores/panel/<id>/<markerKey>.json` lowercases provider and model
+and collapses punctuation (`vendor/model.v2` and `vendor-model-v2` are both
+`openrouter__vendor-model-v2`), and that spelling is the layout of every sheet
+already on disk, so it stays. Two markers sharing a key would share a file — one
+model reconciled against itself, reported as full agreement — so
+`PanelConfig.validate` compares markers by `marker_key`, not `target.key`: the
+settings route refuses such a panel (422), a row stored before the check runs
+single mode with the reason as a warning, and the settings form refuses it first
+(`markerKey` in `src/lib/llmProviders.js`). The same rule as the
+`OSCE_LLM_KEY_<ID>` collision in **Operator-defined providers**.
+
 **Every subprocess gets an environment that names only its own target and
 carries only its own key** — `subprocess_env_for(config, resolved)`, cut from
 the one `resolve()` snapshot. Markers have **no fallback chain**: a fallback
@@ -2333,7 +2386,7 @@ policy than a webhook's.** [llm/custom.py](fastapi_backend/app/llm/custom.py)'s
 `validate_provider_endpoint` and [core/webhook_url.py](fastapi_backend/app/core/webhook_url.py)'s
 `validate_webhook_url` share one resolve-and-classify core
 ([core/network_guard.py](fastapi_backend/app/core/network_guard.py)'s
-`AddressPolicy` / `resolve_hostname`), but a webhook always points *outside*
+`AddressPolicy` / `resolve_hostname`, and `GuardedTransport` at connect time), but a webhook always points *outside*
 this deployment while a custom provider routinely points at this
 deployment's own network on purpose — a self-hosted vLLM box, a departmental
 gateway, both explicitly documented use cases above. So private (RFC1918)
@@ -2345,7 +2398,7 @@ which would only ever fail to resolve; and it runs once, at the write
 boundary (`CustomProviderService.save`), not from `from_raw` — that function
 also rehydrates every already-stored row on each catalogue rebuild, the
 scoring hot path, where a DNS lookup has no business running and a transient
-resolution failure must never make a previously-accepted provider unreadable.
+resolution failure must never make a previously-accepted provider unreadable. That check judges a URL once; the request is judged again where it matters, at the connection. Every LLM HTTP client is built by `LLMProvider.http_client`: it never follows a redirect (a 3xx is `LLMConfigError`, a base URL to correct, for shipped vendors too), and a custom provider's carries `GuardedTransport` ([core/network_guard.py](fastapi_backend/app/core/network_guard.py)), which resolves the host, refuses any blocked address, and connects to the address it checked (`Host` and TLS SNI keep the name), so a DNS answer that changes after the save cannot reach loopback or the metadata address and no second lookup is added. Behind `HTTP(S)_PROXY` the proxy connects and resolves, so only the name is checked, the gap the webhook guard documents. Shipped vendors get no address policy: their endpoint is the operator's environment, and a NIM on localhost is legitimate. `test_llm_outbound_destination_guard.py` walks `app/llm` and fails if a provider builds its own SDK or httpx client.
 
 | Piece | Where |
 |---|---|
@@ -2680,4 +2733,4 @@ marker's input to a run.
 - Targeted verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_upload_records.py tests/test_session_pagination.py tests/test_session_maintenance.py tests/test_routes.py tests/test_alembic_migrations.py`; frontend pagination: `node --test test/sessionPages.test.mjs`.
 - Resource admission: `require_expensive_operation` shares one per-account hourly budget across upload initiation and session/clip/job compute entry points. Upload service admission locks the account and counts persisted active uploads in the creation transaction; retryable failed uploads retain a slot until abort/expiry, and assembly consumes capacity even after transfer expiry. Migration `0013` indexes the admission query. Verify with `uv run --no-sync pytest fastapi_backend/tests/test_resource_admission.py fastapi_backend/tests/test_auth_security.py` and `node --test test/streamTicket.test.mjs`.
 - Bearer credentials belong only in Authorization headers. Media/SSE use short-lived tickets; failed minting must never add a bearer query parameter. Query strings can still contain ticket credentials, so logs are not credential-free.
-- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored video (`files.video.absolutePath`) once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` deletes the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy, and records `purgedAt` only after that succeeded — a failed delete is retried by the next sweep — idempotent via the `files.video.purgedAt` field the browser reads to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention`.
+- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored video (`files.video.absolutePath`) once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, a live `clipExport`, a pending `files.video.media`) and in that same write. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop, `mark_media_queued` and `POST /api/jobs/{id}/rerun` (`JobRepository.rerun`, with the session row locked in its requeue transaction) all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A claim a crash interrupted (`purgedAt` set, path still recorded) is a candidate again and is finished, never undone. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py`.

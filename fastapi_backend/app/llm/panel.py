@@ -60,11 +60,16 @@ _SLUG = re.compile(r"[^a-z0-9]+")
 def marker_key(target: LLMTarget) -> str:
     """A filesystem-safe name for one marker, derived from provider and model.
 
-    Used to name a marker's output file, so a marker swapped in Settings can
-    never adopt the previous marker's sheet: two different targets always
-    resolve to two different keys. ``gemini:gemini-2.5-pro`` becomes
+    Used to name a marker's output file. ``gemini:gemini-2.5-pro`` becomes
     ``gemini__gemini-2-5-pro``; an empty model (provider default) becomes
     ``gemini__default``.
+
+    Readable, not injective: case and punctuation are folded, so
+    ``vendor/model.v2`` and ``vendor-model-v2`` share a key. The spelling is the
+    layout of every sheet already on disk (and lowercase keeps it safe on
+    case-insensitive filesystems), so it stays; ``PanelConfig.validate`` refuses
+    a panel whose markers collide. ``markerKey`` in ``src/lib/llmProviders.js``
+    is the browser copy.
     """
     provider = _SLUG.sub("-", target.provider_id.strip().lower()).strip("-") or "provider"
     model = _SLUG.sub("-", target.model.strip().lower()).strip("-") or "default"
@@ -108,12 +113,21 @@ class PanelConfig:
         if len(markers) < MIN_PANEL_MARKERS:
             errors.append(f"A panel needs at least {MIN_PANEL_MARKERS} markers; {len(markers)} configured.")
 
-        seen: dict[str, int] = {}
+        seen: dict[str, tuple[int, LLMTarget]] = {}
         for index, target in enumerate(markers, start=1):
-            first = seen.setdefault(target.key, index)
-            if first != index:
+            key = marker_key(target)
+            first, earlier = seen.setdefault(key, (index, target))
+            if first == index:
+                continue
+            if earlier.key == target.key:
                 errors.append(
                     f"Marker {index} repeats marker {first} ({target.key}); two samples of one model are not a panel."
+                )
+            else:
+                errors.append(
+                    f"Marker {index} ({target.key}) would write the same sheet as marker {first} "
+                    f"({earlier.key}), {key}.json; model ids that differ only in case or punctuation "
+                    "cannot both be markers."
                 )
 
         providers = {target.provider_id for target in markers}

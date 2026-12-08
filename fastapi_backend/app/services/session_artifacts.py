@@ -31,6 +31,10 @@ class SessionArtifacts:
                     continue
                 if keep_clips and category == paths.output_clips_dir:
                     continue
+                # The playable copy and poster are made from the source video
+                # (``prepare_media``), so whoever keeps the video keeps them.
+                if keep_upload and category == paths.output_playback_dir:
+                    continue
                 owned.add(category / session_id)
                 for item in category.iterdir():
                     if item.name.startswith(f"{session_id}.") or item.name.startswith(f".{session_id}."):

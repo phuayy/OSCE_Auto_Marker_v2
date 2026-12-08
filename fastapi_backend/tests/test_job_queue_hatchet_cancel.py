@@ -220,20 +220,20 @@ def test_prepare_retry_attempt_first_attempt_is_a_no_op(tmp_path) -> None:
     assert still_exists is True
 
 
-def test_prepare_retry_attempt_succeeds_for_an_existing_failed_job(tmp_path) -> None:
+def test_prepare_retry_attempt_answers_true_for_an_existing_failed_job(tmp_path) -> None:
     service = make_service(tmp_path)
 
     async def scenario() -> tuple[bool, dict[str, Any]]:
         job = await _enqueue_dispatched_job(service, "session-retry")
-        await service.repository.claim_queued(str(job["id"]), "worker-1")
-        await service.repository.mark_failed(str(job["id"]), "transient", worker_id="worker-1")
+        claim = await service.repository.claim_queued(str(job["id"]), "worker-1")
+        await service.repository.mark_failed(str(job["id"]), "transient", lease=claim.lease)
         still_exists = await service.prepare_hatchet_retry_attempt(str(job["id"]), retry_count=1)
         return still_exists, await service.repository.read(str(job["id"]))
 
     still_exists, updated = asyncio.run(scenario())
 
     assert still_exists is True
-    assert updated["status"] == "queued"
+    assert updated["status"] == "failed", "a failed row is final; only a dead run's running row is requeued"
 
 
 # --- _execute_job / run_job against a purged job -----------------------------

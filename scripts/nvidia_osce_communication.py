@@ -28,6 +28,7 @@ from llm_bootstrap import (
     build_router_from_env,
     clip_text,
     describe_routing,
+    match_criteria_answers,
     normalize_timestamp,
     read_bool_env,
     read_generic_text,
@@ -551,12 +552,31 @@ def validate_output(
             f"Expected {expected_count}, got {len(incoming_criteria)}."
         )
 
+    expected = [
+        (
+            int(rubric_item.get("id", index)),
+            str(rubric_item.get("label", f"Criterion {index}")).strip() or f"Criterion {index}",
+        )
+        for index, rubric_item in enumerate(rubric_criteria, start=1)
+    ]
+    matched, match_issues = match_criteria_answers(incoming_criteria, expected)
+    issues.extend(match_issues)
+
     normalized_criteria: list[dict[str, Any]] = []
-    for index, rubric_item in enumerate(rubric_criteria, start=1):
-        source_item = incoming_criteria[index - 1] if index - 1 < len(incoming_criteria) else {}
-        if not isinstance(source_item, dict):
-            issues.append(f"criteria[{index}] must be an object.")
-            source_item = {}
+    for index, ((criterion_id, label), rubric_item, matched_item) in enumerate(
+        zip(expected, rubric_criteria, matched, strict=True), start=1
+    ):
+        # An unmatched criterion already has its issue; it scores None and
+        # adds no per-field noise to the repair prompt.
+        source_item = (
+            {
+                "score_label": "None",
+                "evidence": "Insufficient evidence provided.",
+                "timestamp": "00:00:00",
+            }
+            if matched_item is None
+            else matched_item
+        )
 
         score_label = normalize_score_label(source_item.get("score_label"))
         if score_label is None:
@@ -589,9 +609,8 @@ def validate_output(
 
         normalized_criteria.append(
             {
-                "id": int(rubric_item.get("id", index)),
-                "label": str(rubric_item.get("label", f"Criterion {index}")).strip()
-                or f"Criterion {index}",
+                "id": criterion_id,
+                "label": label,
                 "section": rubric_item.get("section"),
                 "indicators_total": rubric_item.get("indicators", []),
                 "indicators_observed": [str(item).strip() for item in indicators_observed if str(item).strip()],

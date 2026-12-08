@@ -276,6 +276,20 @@ function targetKey(target) {
   return `${target?.providerId || ''}:${String(target?.model || '').trim()}`;
 }
 
+function slug(value) {
+  return String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+// Browser copy of marker_key() in app/llm/panel.py: the name of a marker's
+// sheet on the server. Two markers with one key would share a file.
+export function markerKey(target) {
+  return `${slug(target?.providerId) || 'provider'}__${slug(target?.model) || 'default'}`;
+}
+
 // Hard errors, keyed by control: the form cannot be saved in panel mode with
 // any of these. Mirrors PanelConfig.validate() so the server's 422 is never
 // the first the operator hears of it.
@@ -295,11 +309,14 @@ export function validatePanel({ description, mode, markers, adjudicator }) {
       errors[`marker${index}`] = 'Choose a model, or type a model id.';
     }
   });
-  const keys = chosen.map(targetKey);
+  const keys = chosen.map(markerKey);
   keys.forEach((key, index) => {
-    if (keys.indexOf(key) !== index) {
-      errors.markers = 'Two markers name the same model. Two samples of one model are not a panel.';
-    }
+    const first = keys.indexOf(key);
+    if (first === index) return;
+    errors.markers =
+      targetKey(chosen[first]) === targetKey(chosen[index])
+        ? 'Two markers name the same model. Two samples of one model are not a panel.'
+        : 'Two markers’ model ids differ only in case or punctuation, so they would write the same sheet. Choose different models.';
   });
 
   if (!adjudicator?.providerId) {

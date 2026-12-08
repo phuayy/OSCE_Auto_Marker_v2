@@ -17,6 +17,14 @@ job (``auto_crop`` or ``process_session``), so it does not even take over
 ``session.job`` — the card's gauge and the Re-run button read that record, and
 a side task finishing first must not replace the job they describe.
 
+A third question decides admission: does the task *occupy* the session?
+``process_session``, ``auto_crop`` and ``export_clips`` each rewrite what the
+session is — its outputs, its clip list, its ``clipExport`` record — so at most
+one of them may be queued or running per session, whatever ``session.status``
+says (an export never moves it). ``prepare_media`` only adds the player's
+derivatives beside whatever runs, so it occupies nothing. The job rows are the
+authority on this: ``JobQueueService.ensure_session_unoccupied`` reads them.
+
 Adding a task type means adding one entry here — the executor has no per-type
 branches left to edit.
 """
@@ -44,6 +52,12 @@ class JobTaskSpec:
     # True when the queue mirrors the job record onto ``session.job``. False
     # for a side task that runs alongside the session's main job.
     mirrors_session_job: bool = True
+    # True when the task rewrites the session (outputs, clip list,
+    # clipExport): no other occupying task may start while one is queued or
+    # running. False for a side task that only adds beside whatever runs.
+    occupies_session: bool = True
+    # What the user is told when this task is why a request was refused.
+    activity: str = "Another job"
 
 
 async def _run_process_session(pipeline: Any, _clips: Any, session_id: str, _payload: dict[str, Any]) -> None:
@@ -65,17 +79,30 @@ async def _run_export_clips(_pipeline: Any, clips: Any, session_id: str, payload
 JOB_TASK_TYPES: dict[str, JobTaskSpec] = {
     spec.name: spec
     for spec in (
-        JobTaskSpec(name=TaskType.PROCESS_SESSION, run=_run_process_session),
-        JobTaskSpec(name=TaskType.AUTO_CROP, run=_run_auto_crop),
-        JobTaskSpec(name=TaskType.EXPORT_CLIPS, run=_run_export_clips, owns_session_status=False),
+        JobTaskSpec(name=TaskType.PROCESS_SESSION, run=_run_process_session, activity="Processing"),
+        JobTaskSpec(name=TaskType.AUTO_CROP, run=_run_auto_crop, activity="Splitting into clips"),
+        JobTaskSpec(
+            name=TaskType.EXPORT_CLIPS,
+            run=_run_export_clips,
+            owns_session_status=False,
+            activity="A clip export",
+        ),
         JobTaskSpec(
             name=TaskType.PREPARE_MEDIA,
             run=_run_prepare_media,
             owns_session_status=False,
             mirrors_session_job=False,
+            occupies_session=False,
+            activity="Preparing the video",
         ),
     )
 }
+
+
+# Every task type that occupies its session (see the module docstring).
+OCCUPYING_TASK_TYPES: frozenset[str] = frozenset(
+    name for name, spec in JOB_TASK_TYPES.items() if spec.occupies_session
+)
 
 
 def get_task_spec(task_type: str) -> JobTaskSpec:
@@ -98,9 +125,12 @@ def queue_owns_session_status(task_type: str) -> bool:
 
 __all__ = [
     "JOB_TASK_TYPES",
+    "OCCUPYING_TASK_TYPES",
     "JobTaskSpec",
     "get_task_spec",
+    "occupies_session",
     "queue_owns_session_status",
+    "session_busy_message",
 ]
 
 
@@ -109,3 +139,18 @@ def queue_mirrors_session_job(task_type: str) -> bool:
     for an unknown type, like ``queue_owns_session_status``."""
     spec = JOB_TASK_TYPES.get(str(task_type))
     return True if spec is None else spec.mirrors_session_job
+
+
+def occupies_session(task_type: str) -> bool:
+    """Whether a job of this type occupies its session. Lenient for an unknown
+    type the other way round from a side task: it occupies, so a row written by
+    an older build is never run beside something it could overwrite."""
+    spec = JOB_TASK_TYPES.get(str(task_type))
+    return True if spec is None else spec.occupies_session
+
+
+def session_busy_message(task_type: str) -> str:
+    """The 409 a request gets when a job of ``task_type`` occupies its session."""
+    spec = JOB_TASK_TYPES.get(str(task_type))
+    activity = spec.activity if spec is not None else "Another job"
+    return f"{activity} is still running for this session. Wait for it to finish, then try again."

@@ -18,14 +18,18 @@ to reach — but they differ on which address classes count as "outside":
 
 This module holds the one implementation of "resolve and classify an address";
 each caller supplies its own :class:`AddressPolicy` and writes its own error
-type and message.
+type and message. A save-time check judges a URL once; :class:`GuardedTransport`
+applies the same policy to every connection an httpx client actually opens.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import socket
+import urllib.request
 from dataclasses import dataclass
+
+import httpx
 
 
 @dataclass(frozen=True)
@@ -65,11 +69,102 @@ def resolve_hostname(host: str) -> list[str]:
 
     All of them are checked by callers, not just the first: a hostname that
     resolves to one public and one blocked address must still be refused.
+    In the resolver's own order, so a connection made from this list tries
+    addresses in the order the system prefers.
     """
     try:
-        return sorted({info[4][0] for info in socket.getaddrinfo(host, None)})
+        return list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None)))
     except OSError:
         return []
 
 
-__all__ = ["AddressPolicy", "resolve_hostname"]
+class RefusedDestinationError(Exception):
+    """A request's destination is an address the policy refuses. Raised before
+    a connection is opened, so nothing — headers, key, body — was sent."""
+
+    def __init__(self, host: str, address: str) -> None:
+        super().__init__(
+            f"Refused to connect to '{host}': it resolves to {address}, an address this server "
+            "will not call (loopback, link-local, or another reserved range)."
+        )
+        self.host = host
+        self.address = address
+
+
+class GuardedTransport(httpx.BaseTransport):
+    """An httpx transport that applies an :class:`AddressPolicy` to the address
+    each request is actually sent to.
+
+    The host is resolved here, every address is judged, and a direct
+    connection is made to the address that was judged — the URL's host is
+    swapped for it, with ``Host`` and the TLS server name kept as the
+    original name. That replaces the lookup the socket would have made, so
+    there is no second answer for a rebinding DNS to change.
+
+    Behind a proxy (``HTTP_PROXY``/``HTTPS_PROXY``/``ALL_PROXY``, minus
+    ``NO_PROXY``, read the way urllib reads them) the proxy makes the
+    connection and resolves the name itself; the name is judged here first,
+    which leaves the same two-lookup gap the webhook guard documents.
+    Passing a transport to ``httpx.Client`` turns off httpx's own proxy
+    handling, which is why it is repeated here.
+    """
+
+    def __init__(self, policy: AddressPolicy) -> None:
+        self._policy = policy
+        self._direct = httpx.HTTPTransport()
+        self._proxied: dict[str, httpx.HTTPTransport] = {}
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        addresses = resolve_hostname(host)
+        if not addresses:
+            raise httpx.ConnectError(f"Could not resolve '{host}'.", request=request)
+        for address in addresses:
+            if self._policy.is_blocked(address):
+                raise RefusedDestinationError(host, address)
+        proxy = _environment_proxy(request.url)
+        if proxy is not None:
+            transport = self._proxied.get(proxy)
+            if transport is None:
+                transport = self._proxied[proxy] = httpx.HTTPTransport(proxy=proxy)
+            return transport.handle_request(request)
+        failure: httpx.ConnectError | None = None
+        for address in addresses:
+            try:
+                return self._direct.handle_request(_pinned(request, address))
+            except httpx.ConnectError as error:
+                failure = error
+        assert failure is not None
+        raise failure
+
+    def close(self) -> None:
+        self._direct.close()
+        for transport in self._proxied.values():
+            transport.close()
+
+
+def _pinned(request: httpx.Request, address: str) -> httpx.Request:
+    """``request`` sent to ``address``, still naming its host in ``Host`` and SNI."""
+    extensions = dict(request.extensions)
+    if request.url.scheme == "https":
+        extensions.setdefault("sni_hostname", request.url.host)
+    return httpx.Request(
+        request.method,
+        request.url.copy_with(host=address),
+        headers=request.headers,
+        stream=request.stream,
+        extensions=extensions,
+    )
+
+
+def _environment_proxy(url: httpx.URL) -> str | None:
+    """The proxy the environment names for ``url``, read the way urllib reads it.
+    ``NO_PROXY`` is matched by urllib, which differs slightly from httpx (no CIDR
+    entries); the difference is accepted rather than reimplemented."""
+    if urllib.request.proxy_bypass(url.host):
+        return None
+    proxies = urllib.request.getproxies()
+    return proxies.get(url.scheme) or proxies.get("all") or None
+
+
+__all__ = ["AddressPolicy", "GuardedTransport", "RefusedDestinationError", "resolve_hostname"]

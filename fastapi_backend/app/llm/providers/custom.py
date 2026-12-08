@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.llm.base import ChatRequest, LLMProvider, ProviderCredentials, RequestMode
-from app.llm.custom import API_FORMAT_ANTHROPIC, CustomProviderSpec
+from app.llm.custom import API_FORMAT_ANTHROPIC, ENDPOINT_ADDRESS_POLICY, CustomProviderSpec
 from app.llm.providers.anthropic_provider import AnthropicProvider
 from app.llm.providers.openai_compatible import OpenAICompatibleProvider
 
@@ -35,6 +35,8 @@ class CustomOpenAIProvider(OpenAICompatibleProvider):
     SDK's private sentinels.
     """
 
+    address_policy = ENDPOINT_ADDRESS_POLICY
+
     def __init__(self, credentials: ProviderCredentials, spec: CustomProviderSpec) -> None:
         super().__init__(credentials)
         self.spec = spec
@@ -49,18 +51,22 @@ class CustomOpenAIProvider(OpenAICompatibleProvider):
         key = self.credentials.api_key
         headers = {**self.spec.headers(key), **dict(self.credentials.extra_headers or {})}
         query = self.spec.query(key)
+        # A definition may cap its own requests — a local box on slow hardware,
+        # or a gateway that closes idle connections — but never raise a
+        # ceiling the caller set for this particular call.
+        timeout = (
+            min(timeout_seconds, self.spec.request_timeout_seconds)
+            if self.spec.request_timeout_seconds
+            else timeout_seconds
+        )
         return OpenAI(
             base_url=self.base_url,
             api_key=key,
-            # A definition may cap its own requests — a local box on slow
-            # hardware, or a gateway that closes idle connections — but never
-            # raise a ceiling the caller set for this particular call.
-            timeout=min(timeout_seconds, self.spec.request_timeout_seconds)
-            if self.spec.request_timeout_seconds
-            else timeout_seconds,
+            timeout=timeout,
             max_retries=0,  # The router owns retries; double backoff hides failures.
             default_headers=headers or None,
             default_query=query or None,
+            http_client=self.http_client(timeout),
         )
 
     def supports_json_mode(self, model: str) -> bool:
@@ -89,6 +95,8 @@ class CustomAnthropicProvider(AnthropicProvider):
     or any relay that speaks ``/messages``. The version header defaults to the
     one the shipped provider sends, so a definition that omits it still works.
     """
+
+    address_policy = ENDPOINT_ADDRESS_POLICY
 
     def __init__(self, credentials: ProviderCredentials, spec: CustomProviderSpec) -> None:
         super().__init__(credentials)

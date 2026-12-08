@@ -393,8 +393,12 @@ class SessionRepository:
             return [str(row) for row in result.scalars().all()]
 
     async def list_video_retention_candidates(self, cutoff: datetime, *, limit: int = 200) -> list[str]:
-        """Ids of top-level sessions created before ``cutoff`` whose stored
-        video has not yet been purged by the retention sweep.
+        """Ids of top-level sessions created before ``cutoff`` that still
+        record a stored video — including one whose purge was claimed
+        (``purgedAt``) but interrupted before the file was deleted, so the
+        next sweep finishes it. Whether the video is in use is not judged
+        here; ``SessionMaintenanceService.purge_expired_video`` decides that
+        in the write that claims it.
 
         Only a session with no parent owns the file on disk — a clip
         child's ``files.video`` points at its parent's exported clip, not a
@@ -411,7 +415,6 @@ class SessionRepository:
                 SessionRecord.parent_session_id.is_(None),
                 SessionRecord.created_at < cutoff,
                 payload["files", "video", "absolutePath"].as_string().isnot(None),
-                payload["files", "video", "purgedAt"].as_string().is_(None),
             )
             .order_by(SessionRecord.created_at.asc())
             .limit(limit)

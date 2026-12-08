@@ -67,6 +67,27 @@ def test_the_same_model_twice_is_not_a_panel() -> None:
     assert any("repeats marker 1" in error for error in validation.errors)
 
 
+@pytest.mark.parametrize(("first", "second"), [
+    # '/' and '.' both become '-' in the marker key.
+    ("vendor/model.v2", "vendor-model-v2"),
+    # The key is lowercased, so ids differing only in case share it too.
+    ("Llama-3.1-70B", "llama-3.1-70b"),
+    # An empty model is the provider default, spelled ``default`` in the key.
+    ("", "default"),
+])
+def test_two_markers_that_would_write_one_sheet_are_not_a_panel(first: str, second: str) -> None:
+    """Both markers would write ``scores/panel/<id>/<markerKey>.json``: the
+    panel would be one model's sheet reconciled against itself."""
+    validation = _panel(
+        markers=[{"providerId": "openrouter", "model": first}, {"providerId": "openrouter", "model": second}]
+    ).validate()
+
+    assert not validation.ok
+    assert any(
+        f"openrouter:{first}" in error and f"openrouter:{second}" in error for error in validation.errors
+    ), validation.errors
+
+
 def test_a_missing_adjudicator_is_an_error() -> None:
     validation = _panel(adjudicator={}).validate()
 
@@ -103,10 +124,12 @@ def test_from_raw_never_raises_on_shape(raw: object) -> None:
     assert not panel.validate().ok
 
 
-def test_marker_key_is_filesystem_safe_and_distinct_per_target() -> None:
+def test_marker_key_is_a_stable_filesystem_safe_slug() -> None:
+    """Marker sheets already on disk are named by this key, so its spelling
+    is part of the storage layout: changing it orphans every existing sheet."""
     assert marker_key(LLMTarget("gemini", "gemini-2.5-pro")) == "gemini__gemini-2-5-pro"
     assert marker_key(LLMTarget("nvidia", "nvidia/nemotron-3-super-120b-a12b")) == "nvidia__nvidia-nemotron-3-super-120b-a12b"
-    # An empty model is the provider default, and still a distinct key from any named model.
+    # An empty model is the provider default.
     assert marker_key(LLMTarget("gemini", "")) == "gemini__default"
     assert marker_key(LLMTarget("Campus Gateway", "GPT 4.1")) == "campus-gateway__gpt-4-1"
 

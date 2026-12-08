@@ -153,3 +153,89 @@ def normalize_timestamp(value: object) -> str | None:
             total = hours * 3600 + int(minutes) * 60 + int(seconds) + float(f"0.{fraction or '0'}")
             return format_timestamp_seconds(total, include_ms=False)
     return None
+
+
+def fold_criterion_label(label: object) -> str:
+    """Case and whitespace do not make two criterion labels different."""
+    return " ".join(str(label or "").split()).casefold()
+
+
+def _criterion_id(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip()
+    return int(text) if text.isdigit() else None
+
+
+def match_criteria_answers(
+    answers: list[object],
+    expected: list[tuple[int, str]],
+) -> tuple[list[dict | None], list[str]]:
+    """Pair each rubric criterion with the one answer that names it.
+
+    ``expected`` is the rubric as ``(id, label)`` pairs in rubric order. An
+    answer names its criterion by ``id``; its ``label``, when given, must agree
+    with that criterion. An answer with no id may name it by an exact (folded)
+    label instead. Position is never used: a reply in another order is matched
+    the same, and an answer that names no criterion, contradicts itself, or
+    names one already answered is an issue for the repair loop, never a guess.
+
+    Returns, in rubric order, the matched answer or ``None``, and the issues.
+    """
+    issues: list[str] = []
+    position_of_id = {cid: position for position, (cid, _label) in enumerate(expected)}
+    positions_of_label: dict[str, list[int]] = {}
+    for position, (_cid, label) in enumerate(expected):
+        positions_of_label.setdefault(fold_criterion_label(label), []).append(position)
+
+    claims: dict[int, list[dict]] = {}
+    for number, answer in enumerate(answers, start=1):
+        if not isinstance(answer, dict):
+            issues.append(f"criteria item {number} must be an object.")
+            continue
+        raw_id = answer.get("id")
+        label = str(answer.get("label") or "").strip()
+        if raw_id is not None and str(raw_id).strip() != "":
+            cid = _criterion_id(raw_id)
+            if cid not in position_of_id:
+                issues.append(
+                    f"criteria item {number} has id {raw_id!r}, which is not a rubric criterion id."
+                )
+                continue
+            position = position_of_id[cid]
+            expected_label = expected[position][1]
+            if label and fold_criterion_label(label) != fold_criterion_label(expected_label):
+                issues.append(
+                    f"criteria item {number} has id {cid} but is labelled {label!r}; "
+                    f"criterion {cid} is {expected_label!r}. Give each answer the id and label "
+                    "of the criterion it answers, exactly as listed."
+                )
+                continue
+        elif label:
+            matches = positions_of_label.get(fold_criterion_label(label), [])
+            if len(matches) != 1:
+                issues.append(
+                    f"criteria item {number} has no id and its label {label!r} does not name "
+                    "exactly one rubric criterion."
+                )
+                continue
+            position = matches[0]
+        else:
+            issues.append(f"criteria item {number} has neither an id nor a label.")
+            continue
+        claims.setdefault(position, []).append(answer)
+
+    matched: list[dict | None] = []
+    for position, (cid, label) in enumerate(expected):
+        found = claims.get(position, [])
+        if len(found) == 1:
+            matched.append(found[0])
+            continue
+        if found:
+            issues.append(f"Criterion {cid} ({label!r}) was answered {len(found)} times; answer it exactly once.")
+        else:
+            issues.append(f"Criterion {cid} ({label!r}) has no answer.")
+        matched.append(None)
+    return matched, issues
