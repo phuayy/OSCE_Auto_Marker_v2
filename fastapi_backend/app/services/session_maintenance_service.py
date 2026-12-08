@@ -27,7 +27,7 @@ from app.repositories.notification_repository import NotificationRepository
 from app.repositories.video_repository import VideoRepository
 from app.services.assessment_service import AssessmentService
 from app.services.job_queue_service import JobQueueService
-from app.services.media_preparation import mark_media_queued
+from app.services.media_preparation import mark_media_queued, release_media_queued
 from app.services.session_service import SessionMutator, SessionService
 from app.services.session_artifacts import SessionArtifacts
 
@@ -372,7 +372,19 @@ class SessionMaintenanceService:
         if source_video(session) is None:
             raise AppError("This session has no stored video to prepare.", status_code=409, retryable=False)
         session = await self.sessions.update(session_id, mark_media_queued())
-        job = await self.jobs.enqueue(session_id, TaskType.PREPARE_MEDIA, {"requestedAt": utc_now_iso()})
+        try:
+            job = await self.jobs.enqueue(session_id, TaskType.PREPARE_MEDIA, {"requestedAt": utc_now_iso()})
+        except Exception:
+            # The record says a copy is on its way and no job will make it:
+            # release it (guarded, like ClipService._enqueue_export) and let
+            # the caller's error stand.
+            try:
+                await self.sessions.update(
+                    session_id, release_media_queued("Could not queue the conversion; try again.")
+                )
+            except Exception:
+                logger.error("Could not release the queued media record of session %s.", session_id, exc_info=True)
+            raise
         return {"session": self.sessions.public_session(session), "job": self.jobs.public_job(job)}
 
     async def start_processing(self, session_id: str) -> dict[str, Any]:

@@ -161,14 +161,34 @@ def abandon_media(message: str) -> SessionMutator:
 def mark_media_queued() -> SessionMutator:
     """What enqueueing ``prepare_media`` writes, so the workspace can say a copy
     is on its way before the job starts. Refuses (409) a video the retention
-    sweep has claimed, in the same write that would admit the job."""
+    sweep has claimed, in the same write that would admit the job. A record
+    that is already ``running`` is left alone: the request reuses the running
+    job, and resetting it would show ``queued`` under a live transcode."""
     queue = update_media(
         status=MediaPreparationStatus.QUEUED, stage=None, progress=None, error=None
     )
 
     def mutate(current: dict[str, Any]) -> Any:
         ensure_source_video_kept(current)
+        video = source_video(current)
+        if ((video or {}).get("media") or {}).get("status") == MediaPreparationStatus.RUNNING:
+            return False
         return queue(current)
+
+    return mutate
+
+
+def release_media_queued(message: str) -> SessionMutator:
+    """Undo :func:`mark_media_queued` when no job followed it: ``failed`` with
+    ``message``. Guarded on the record still being ``queued`` — what the mark
+    wrote — so a job that has since started, or a result that landed, is never
+    overwritten."""
+
+    def mutate(current: dict[str, Any]) -> Any:
+        video = source_video(current)
+        if ((video or {}).get("media") or {}).get("status") != MediaPreparationStatus.QUEUED:
+            return False
+        return update_media(status=MediaPreparationStatus.FAILED, error=message, stage=None, progress=None)(current)
 
     return mutate
 

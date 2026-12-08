@@ -232,6 +232,55 @@ def test_mark_media_queued_resets_an_earlier_failure() -> None:
     assert session["files"]["video"]["media"]["error"] is None
 
 
+def test_mark_media_queued_leaves_a_running_record_running() -> None:
+    from app.services.media_preparation import update_media
+
+    session = {"files": {"video": {"absolutePath": "/x.mp4", "media": {
+        "status": "running", "stage": "converting", "progress": 0.4, "attempts": 1}}}}
+    mark_media_queued()(session)  # a re-request while the job converts reuses that job
+    update_media(progress=0.55)(session)  # the running job's next progress write
+    media = session["files"]["video"]["media"]
+    assert media["status"] == MediaPreparationStatus.RUNNING
+    assert media["progress"] == 0.55 and media["stage"] == "converting"
+
+
+def test_a_failed_enqueue_releases_the_queued_record(tmp_path: Path) -> None:
+    from app.core.exceptions import AppError
+    from app.schemas.uploads import CompleteUploadRequest
+    from app.services.container import create_container
+    from tests.fixtures.local_upload import PDF, local_upload, settled, stub_ffprobe
+    from tests.test_session_maintenance import _init, _settings
+
+    async def _run() -> None:
+        c = create_container(_settings(tmp_path))
+        await _init(c)
+        stub_ffprobe(c)
+
+        async def noop(_job):
+            return None
+
+        c.jobs.start_job = noop  # nothing executes prepare_media
+        uid, sid = await local_upload(c, PDF)
+        await c.async_uploads.complete(uid, CompleteUploadRequest())
+        await settled(c, sid)
+        for job in await c.jobs.list_jobs(sid):
+            if job["taskType"] == "prepare_media":
+                await c.jobs.cancel(job["id"], "x")
+
+        async def down(*_a, **_k):
+            raise AppError("queue down", status_code=503)
+
+        c.jobs.enqueue = down
+        with pytest.raises(AppError) as refused:
+            await c.session_maintenance.request_media_preparation(sid)
+        assert refused.value.status_code == 503
+        media = (await c.sessions.read(sid))["files"]["video"]["media"]
+        assert media["status"] == MediaPreparationStatus.FAILED and media["error"]
+        await c.shutdown()
+
+    asyncio.run(_run())
+
+
 def test_prepare_media_is_a_side_task_of_the_queue() -> None:
     # It runs beside auto_crop / process_session: the session card's status
     # and job record belong to those, not to this.

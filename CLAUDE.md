@@ -1107,7 +1107,7 @@ a duration ([lib/videoMedia.js](src/lib/videoMedia.js)) — which is what keeps
 **Export clips** usable for a recording that will not play. A session from
 before this, or one whose copy failed, is (re)queued by
 `POST /api/sessions/{id}/prepare-media` (owner-gated, shares the expensive-
-operation budget), offered as "Make a playable copy" under the player. Failures
+operation budget), offered as "Make a playable copy" under the player. Re-requesting while the job runs reuses it and leaves the record `running`; if the enqueue fails after the record was marked `queued`, the record is released as `failed` (guarded on still being `queued`) and the error is answered. Failures
 never fail the job: they land on `media.status = failed` / `media.error`.
 `prepare_session_media` returns a `MediaPreparationOutcome`, and
 `PipelineService.prepare_media_by_id` announces only two of them: `media.ready`
