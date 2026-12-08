@@ -101,6 +101,8 @@ import { SessionCardActions } from '@/dashboard/SessionCardActions.jsx';
 import { workspaceBelongsToUpload } from '@/lib/uploadCompletion';
 import { indexClipAssessments } from '@/lib/clipAssessments';
 import { describeRerunAction } from '@/lib/rerunAction';
+import { describeRescoreResult } from '@/lib/rescoreAction';
+import { RescoreDialog } from '@/components/RescoreDialog.jsx';
 import { describeStartAction } from '@/lib/sessionStartAction';
 import {
   buildRegionFocusOptions,
@@ -265,6 +267,8 @@ export default function OSCEAiMarkerMockup({
   const [watchingSessionId, setWatchingSessionId] = useState(null);
   const [deletingSessionId, setDeletingSessionId] = useState(null);
   const [rerunningSessionId, setRerunningSessionId] = useState(null);
+  // The open Re-score dialog: { sessionId, clips } (clips = a whole recording's clips).
+  const [rescoreTarget, setRescoreTarget] = useState(null);
   const [startingSessionId, setStartingSessionId] = useState(null);
 
   const [session, setSession] = useState(null);
@@ -1236,6 +1240,26 @@ export default function OSCEAiMarkerMockup({
     } finally {
       setRerunningSessionId(null);
     }
+  }
+
+  // The server accepted a re-score. A single session is now in flight, which
+  // the workspace cannot show: an opened clip child hands back to its
+  // recording's clip list (restoreParentSession: the in-memory snapshot, else a
+  // reopen by id), where the clip's row gauges the run; any other opened
+  // session goes to the list, where its card does. A clip batch stays on the
+  // clip list, whose rows follow the session index.
+  function finishRescore(response) {
+    const leavesWorkspace = showWorkspace && !rescoreTarget?.clips;
+    setRescoreTarget(null);
+    if (leavesWorkspace) {
+      if (session?.parentSessionId) {
+        restoreParentSession();
+      } else {
+        goHome();
+      }
+    }
+    setNotice(describeRescoreResult(response));
+    refreshSessionIndex({ silent: true });
   }
 
   function goHome() {
@@ -2775,6 +2799,7 @@ export default function OSCEAiMarkerMockup({
                             rerunningSessionId={rerunningSessionId}
                             onStart={startSession}
                             onRerun={rerunSession}
+                            onRescore={(entry) => setRescoreTarget({ sessionId: entry.id, clips: false })}
                             onOpen={openExistingSession}
                             onPreloadWorkspace={() => preloadComponent(SessionWorkspace)}
                           />
@@ -2877,6 +2902,8 @@ export default function OSCEAiMarkerMockup({
               runSelectedClipAssessments={runSelectedClipAssessments}
               runClipAssessment={runClipAssessment}
               rerunClipAssessment={rerunClipAssessment}
+              authUser={authUser}
+              onRequestRescore={setRescoreTarget}
               deleteClipAssessment={deleteClipAssessment}
               openClipAssessmentView={openClipAssessmentView}
               deletingSessionId={deletingSessionId}
@@ -2890,6 +2917,17 @@ export default function OSCEAiMarkerMockup({
         )}
         </AnimatePresence>
       </main>
+
+      <AnimatePresence>
+        {rescoreTarget && (
+          <RescoreDialog
+            sessionId={rescoreTarget.sessionId}
+            clips={rescoreTarget.clips}
+            onClose={() => setRescoreTarget(null)}
+            onDone={finishRescore}
+          />
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {showConfirmStart && (
