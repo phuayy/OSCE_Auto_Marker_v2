@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from ipaddress import ip_address, ip_network
+from collections.abc import Iterator
 from typing import Any, Callable
 
 from fastapi import Depends, HTTPException, Request, status
 
 from app.core.exceptions import AppError
+from app.core.rate_limit import Charge
 from app.domain.access import ensure_may_mutate
 from app.domain.actors import Actor
 from app.domain.users import UserRole
@@ -111,11 +113,26 @@ def current_actor(request: Request) -> Actor | None:
 
 def require_expensive_operation(
     request: Request, container: AppContainer = Depends(get_container)
-) -> None:
+) -> Iterator[Charge]:
+    """Spend one unit of the account's shared hourly compute budget on work
+    this request admits.
+
+    The unit is taken before the handler runs, so concurrent requests cannot
+    overspend the budget, and given back if the handler raises: a refused
+    request (a 409, an invalid body, the upload cap) did no work. A route
+    whose success can still queue nothing takes the :class:`Charge` as a
+    parameter and refunds it itself. Cancellation is not caught: a request
+    cut off mid-way may already have queued its job, so it keeps the unit.
+    """
     actor = current_actor(request)
     if actor is None:
         raise HTTPException(status_code=401, detail="Authentication required.")
-    container.expensive_operation_rate_limiter.check(actor.user_id)
+    charge = container.expensive_operation_rate_limiter.check(actor.user_id)
+    try:
+        yield charge
+    except Exception:
+        charge.refund()
+        raise
 
 
 def require_role(*roles: UserRole) -> Callable[[Request], dict[str, Any]]:
