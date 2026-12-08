@@ -71,6 +71,7 @@ import {
   resolveSaved,
   rowError,
 } from '@/lib/sessionRename';
+import { buildManualSplitPayload, seedTimelineFromClips } from '@/lib/timelineSeed';
 import { indexClipAssessments } from '@/lib/clipAssessments';
 import { describeRerunAction } from '@/lib/rerunAction';
 import { describeStartAction } from '@/lib/sessionStartAction';
@@ -85,7 +86,6 @@ import {
 import {
   INTERMISSION_KIND,
   MIN_BOUNDARY_GAP_SECONDS,
-  ensureKinds,
   hitTestTimeline,
   insertSeparator,
   normalizeLabels,
@@ -391,20 +391,6 @@ export default function OSCEAiMarkerMockup({
     [videoClips]
   );
   const intermissionClipCount = videoClips.length - sessionClipCount;
-  // The session/intermission distinction exists only for human-detection
-  // segmentation. Bell detection splits AT bells (its constraint) — every
-  // segment is a student clip, so the toggle is not offered there.
-  const isPersonSegmentedSession = useMemo(
-    () =>
-      Boolean(
-        session?.segmentation === SegmentationMethod.PERSON ||
-          videoClips.some(
-            (clip) =>
-              clip?.kind === INTERMISSION_KIND || clip?.source?.type === 'person_detection_rtdetr'
-          )
-      ),
-    [session?.segmentation, videoClips]
-  );
   // While viewing a session, the session's own workflow (or the presence of
   // detected clips) is the source of truth — NOT the transient upload-form tab,
   // which is only correct right after picking it. This guarantees a long session
@@ -440,24 +426,14 @@ export default function OSCEAiMarkerMockup({
     }
 
     if (videoClips.length > 1) {
-      const sortedClips = [...videoClips].sort((a, b) => Number(a.start || 0) - Number(b.start || 0));
-      const nextBoundaries = [];
-      for (let index = 0; index < sortedClips.length - 1; index += 1) {
-        const boundary = Number(sortedClips[index].end || 0);
-        if (boundary > 0 && boundary < videoDurationSeconds) {
-          nextBoundaries.push(boundary);
-        }
-      }
-
-      // The person detector emits a full timeline partition — seed each
-      // segment's kind so intermissions render greyed from the first paint.
-      const nextKinds = sortedClips.map((clip) =>
-        clip.kind === INTERMISSION_KIND ? INTERMISSION_KIND : 'session'
-      );
-      setManualSegmentCount(sortedClips.length);
-      setManualBoundaries(nextBoundaries);
-      setManualSegmentKinds(nextKinds);
-      setManualLabels(normalizeLabels(sortedClips.map((clip) => String(clip.label || '')), nextKinds));
+      // Gaps between clips (bell detection) seed as intermissions, so an
+      // unchanged Export reproduces the detected clips; the person detector's
+      // full partition passes through as it always did.
+      const seed = seedTimelineFromClips({ clips: videoClips, duration: videoDurationSeconds });
+      setManualSegmentCount(seed.kinds.length);
+      setManualBoundaries(seed.boundaries);
+      setManualSegmentKinds(seed.kinds);
+      setManualLabels(seed.labels);
       return;
     }
 
@@ -1772,10 +1748,6 @@ export default function OSCEAiMarkerMockup({
     }
 
     if (action === 'toggle' && hit.segmentIndex !== null) {
-      if (!isPersonSegmentedSession) {
-        // Bell-segmented sessions split at bells only — no intermission concept.
-        return;
-      }
       const next = toggleSegmentKind({
         labels: manualLabels,
         kinds: manualSegmentKinds,
@@ -1875,17 +1847,13 @@ export default function OSCEAiMarkerMockup({
     setIsSavingManualSegments(true);
     setError('');
     try {
-      const sortedBoundaries = [...manualBoundaries].sort((a, b) => a - b).map((value) => Number(value));
-      const expectedSegmentCount = sortedBoundaries.length + 1;
-      const kinds = ensureKinds(manualSegmentKinds, expectedSegmentCount);
-      const payload = {
-        boundaries: sortedBoundaries,
-        labels: normalizeLabels(manualLabels, kinds),
-        // Kinds are a human-detection concept: intermission segments export as
-        // greyed markers — no MP4 is cut, no downstream compute is spent. Bell
-        // splits have no intermissions, so the field is omitted (all sessions).
-        ...(isPersonSegmentedSession ? { kinds } : {}),
-      };
+      const payload = buildManualSplitPayload({
+        boundaries: manualBoundaries,
+        labels: manualLabels,
+        kinds: manualSegmentKinds,
+        // Intermission segments export as greyed markers — no MP4 is cut, no
+        // downstream compute is spent — on any split, bell or person.
+      });
       const body = await apiJson(`/api/sessions/${session.id}/clips/manual`, {
         method: 'POST',
         json: payload,
@@ -2208,7 +2176,6 @@ export default function OSCEAiMarkerMockup({
     hasDraftClips,
     intermissionClipCount,
     isClipExportRunning,
-    isPersonSegmentedSession,
     isSavingManualSegments,
     manualBoundaries,
     manualLabels,
