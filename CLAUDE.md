@@ -737,7 +737,7 @@ budget — and the unit is handed back when the initiate fails (the
 flight" costs nothing. The concurrent-uploads cap applies to batched initiates too. The
 store is in process and keyed by account id, the same single-process scope as the rate
 limiters; ids are 128-bit random and compared in constant time among the account's own
-batches; expired and spent batches are pruned on access.
+batches; expired batches are pruned on access, and a spent one is kept until it expires (it no longer counts toward the open cap) so the unit of an initiate still in flight can be handed back if that initiate fails.
 
 The browser side is `lib/batchUpload.js` (see its header): the dashboard's
 "Several recordings" toggle shows one shared case-study picker and a
@@ -746,7 +746,16 @@ The browser side is `lib/batchUpload.js` (see its header): the dashboard's
 `initiateHeaders: {X-Upload-Batch}`, at most two at a time. A recording refused
 with "uploads in flight" waits and retries with bounded backoff; any other failure
 marks that row failed and aborts its upload (a failed upload otherwise keeps
-holding a concurrent-upload slot) without stopping the rest. Cancel stops
+holding a concurrent-upload slot) without stopping the rest. **Retry reuses the open
+allowance**: `runBatch` returns the `batch` it used (`{batchId, remaining,
+expiresAt}`, `remaining` decremented per session created, since a refused
+initiate hands its unit back and a created session does not), and the next
+run over `resetFailed(items)` is given it back (`useBatchUpload` holds it in a
+ref, cleared with the list). It is reused while it covers the queue and has not
+expired; a fresh one is reserved only otherwise, because every retry that
+reserved anew left the earlier batch open server-side and the third hit
+`MAX_OPEN_UPLOAD_BATCHES_PER_USER`. Row ids are numbered past the highest in
+the list, so removing a row never repeats one. Cancel stops
 *starting* recordings; a transfer already under way finishes. A lone recording
 takes no allowance (the server refuses a batch of one). Each rubric asset is
 deduplicated by content hash server-side, so one PDF per session costs one asset.

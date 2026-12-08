@@ -188,7 +188,19 @@ export function batchConcurrency(limits) {
 }
 
 /**
- * Upload every `waiting` item. Resolves `{ items, error }`; `error` is set only
+ * Can `batch` (`{ batchId, remaining, expiresAt }`, as `runBatch` last returned
+ * it) cover `needed` more initiates? `remaining` is the client's own count: the
+ * reservation minus the sessions it saw created, because an initiate the server
+ * refused handed its unit back, and one that created a session did not.
+ */
+export function allowanceCovers(batch, needed, nowMs = Date.now()) {
+  if (!batch?.batchId || !(batch.remaining >= needed)) return false;
+  const expires = batch.expiresAt ? Date.parse(batch.expiresAt) : NaN;
+  return !Number.isFinite(expires) || expires > nowMs;
+}
+
+/**
+ * Upload every `waiting` item. Resolves `{ items, error, batch }`; `error` is set only
  * when the batch could not start at all (bad case study, allowance refused) —
  * then every waiting item is marked failed with that message. A failure of one
  * recording never stops the others.
@@ -202,7 +214,13 @@ export function batchConcurrency(limits) {
  * its card and its upload aborted, because a failed upload keeps counting
  * against the account's concurrent-uploads cap until it is.
  *
- * Retrying is `runBatch` again over `resetFailed(items)`.
+ * Retrying is `runBatch` again over `resetFailed(items)`, passing back the
+ * `batch` the last run returned. An allowance with units left and time to run
+ * is reused: reserving a fresh one each retry leaves the earlier one open
+ * server-side (its refused units were handed back), and the account may hold
+ * only `MAX_OPEN_UPLOAD_BATCHES_PER_USER` of them. A new one is reserved only
+ * when the old one cannot cover the queue. `batch` is `null` when the run
+ * needed no allowance.
  */
 export async function runBatch({
   items,
@@ -219,6 +237,8 @@ export async function runBatch({
   signal,
   sleep = defaultSleep,
   retry = IN_FLIGHT_RETRY,
+  batch: previousBatch = null,
+  now = Date.now,
 }) {
   let current = items.map((item) => ({ ...item }));
   const emit = () => onChange?.(current);
@@ -229,18 +249,21 @@ export async function runBatch({
   const skipWaiting = () => {
     current = current.map((item) => (item.status === ITEM_STATUS.WAITING ? { ...item, status: ITEM_STATUS.SKIPPED } : item));
     emit();
-    return { items: current, error: '' };
+    return { items: current, error: '', batch: allowance };
   };
   const failWaiting = (error) => {
     current = current.map((item) =>
       item.status === ITEM_STATUS.WAITING ? { ...item, status: ITEM_STATUS.FAILED, error } : item,
     );
     emit();
-    return { items: current, error };
+    return { items: current, error, batch: allowance };
   };
 
+  // What the next run may reuse: the allowance in force, `remaining` kept in
+  // step with the sessions this run creates.
+  let allowance = previousBatch ? { ...previousBatch } : null;
   const queue = current.filter((item) => item.status === ITEM_STATUS.WAITING).map((item) => item.id);
-  if (queue.length === 0) return { items: current, error: '' };
+  if (queue.length === 0) return { items: current, error: '', batch: allowance };
   if (queue.length > limits.maxBatchSize) {
     return failWaiting(`A batch holds at most ${limits.maxBatchSize} recordings.`);
   }
@@ -253,13 +276,20 @@ export async function runBatch({
   let initiateHeaders;
   if (queue.length >= MIN_BATCH_SIZE) {
     try {
-      const batch = await api.apiJson('/api/uploads/batches', {
-        method: 'POST',
-        json: { count: queue.length },
-        signal,
-        fallbackMessage: 'Could not reserve the batch.',
-      });
-      initiateHeaders = { [BATCH_HEADER]: batch.batchId };
+      if (!allowanceCovers(allowance, queue.length, now())) {
+        const reserved = await api.apiJson('/api/uploads/batches', {
+          method: 'POST',
+          json: { count: queue.length },
+          signal,
+          fallbackMessage: 'Could not reserve the batch.',
+        });
+        allowance = {
+          batchId: reserved.batchId,
+          remaining: Number.isFinite(reserved.remaining) ? reserved.remaining : queue.length,
+          expiresAt: reserved.expiresAt || null,
+        };
+      }
+      initiateHeaders = { [BATCH_HEADER]: allowance.batchId };
     } catch (error) {
       if (error instanceof ApiError && error.kind === ERROR_KIND.ABORT) {
         return skipWaiting();
@@ -302,6 +332,7 @@ export async function runBatch({
           initiateHeaders,
           onSessionCreated: (session) => {
             sessionId = session.id;
+            if (initiateHeaders && allowance) allowance.remaining -= 1;
             patch(id, { sessionId });
             onSessionCreated?.(session, item);
           },

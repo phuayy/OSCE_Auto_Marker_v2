@@ -410,3 +410,66 @@ test('row ids stay unique for the life of the list after a row is removed and mo
   const again = items.map((item) => item.id);
   assert.equal(new Set(again).size, again.length, `duplicate ids: ${again}`);
 });
+
+const refusedAtInitiate = async () => {
+  throw new ApiError('Session name already exists', { status: 409, kind: ERROR_KIND.CLIENT });
+};
+const batchApi = (counter, { expiresAt } = {}) => async (url, options) => {
+  if (url !== '/api/uploads/batches') return undefined;
+  counter.n += 1;
+  return { batchId: `b${counter.n}`, count: options.json.count, remaining: options.json.count, expiresAt };
+};
+
+test('retrying rows refused at initiate reuses the open allowance instead of reserving another', async () => {
+  const counter = { n: 0 };
+  const h = harness({ submit: refusedAtInitiate, apiImpl: batchApi(counter) });
+  let result = await h.run(plan(2)).promise;
+  for (let i = 0; i < 3; i += 1) {
+    result = await h.run(resetFailed(result.items), { batch: result.batch }).promise;
+  }
+  assert.equal(counter.n, 1, 'one reservation serves every retry');
+  assert.deepEqual(h.log.headers.map((header) => header['X-Upload-Batch']), Array(8).fill('b1'));
+});
+
+test('a unit spent by a created session is not offered again: retry reserves anew only when short', async () => {
+  const counter = { n: 0 };
+  const fail = new Set(['r2']);
+  const h = harness({
+    apiImpl: batchApi(counter),
+    submit: async (args) => {
+      const name = args.request.sessionName;
+      args.onSessionCreated({ id: `s-${name}` });
+      if (fail.has(name)) throw new Error('transfer broke'); // after initiate: the unit stays spent
+      return { sessionId: `s-${name}` };
+    },
+  });
+  const first = await h.run(plan(3)).promise; // b1 holds 3, all spent
+  fail.clear();
+  const second = await h.run(resetFailed(first.items), { batch: first.batch }).promise; // lone retry: no header needed
+  assert.equal(counter.n, 1);
+  assert.equal(h.log.headers.at(-1), undefined);
+  assert.ok(second.items.every((item) => item.status === ITEM_STATUS.DONE));
+  // two failures in a row with a 3-unit allowance leave 1 unit: a retry of 2 is short.
+  fail.add('r1').add('r2');
+  const h2 = harness({
+    apiImpl: batchApi(counter),
+    submit: async (args) => {
+      const name = args.request.sessionName;
+      args.onSessionCreated({ id: `s-${name}` });
+      if (fail.has(name)) throw new Error('transfer broke');
+      return { sessionId: `s-${name}` };
+    },
+  });
+  const a = await h2.run(plan(3)).promise; // b2 (3 units): r1, r2 fail, r3 done: 0 left
+  fail.clear();
+  await h2.run(resetFailed(a.items), { batch: a.batch }).promise;
+  assert.equal(counter.n, 3, 'a spent allowance cannot cover the retry, so a new one is reserved');
+});
+
+test('an expired allowance is not reused', async () => {
+  const counter = { n: 0 };
+  const h = harness({ submit: refusedAtInitiate, apiImpl: batchApi(counter, { expiresAt: '2026-01-01T00:00:00Z' }) });
+  const first = await h.run(plan(2), { now: () => Date.parse('2026-01-01T00:00:00Z') - 1000 }).promise;
+  await h.run(resetFailed(first.items), { batch: first.batch, now: () => Date.parse('2026-01-01T00:00:00Z') + 1 }).promise;
+  assert.equal(counter.n, 2);
+});

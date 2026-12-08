@@ -21,6 +21,8 @@ export function useBatchUpload({ enabled, caseStudy, buildRequest, tracker, tran
   const [error, setError] = useState('');
   const itemsRef = useRef(items);
   const controllerRef = useRef(null);
+  // The server allowance the last run used, handed back so a retry reuses it.
+  const batchRef = useRef(null);
   // The latest of these at the time a run starts; a run keeps what it began with.
   const optionsRef = useRef({});
   optionsRef.current = { caseStudy, buildRequest, tracker, transports, onSessionCreated, onItemFinished, limits };
@@ -71,6 +73,7 @@ export function useBatchUpload({ enabled, caseStudy, buildRequest, tracker, tran
   const clear = useCallback(() => {
     if (controllerRef.current) return;
     commit([]);
+    batchRef.current = null;
     setRejected([]);
     setError('');
   }, [commit]);
@@ -94,11 +97,13 @@ export function useBatchUpload({ enabled, caseStudy, buildRequest, tracker, tran
           api: { apiJson },
           tracker: options.tracker,
           transports: options.transports,
+          batch: batchRef.current,
           signal: controller.signal,
           onChange: commit,
           onSessionCreated: (session) => options.onSessionCreated?.(session),
           onItemFinished: (item) => options.onItemFinished?.(item),
         });
+        batchRef.current = result.batch ?? batchRef.current;
         setError(result.error);
       } finally {
         controllerRef.current = null;
