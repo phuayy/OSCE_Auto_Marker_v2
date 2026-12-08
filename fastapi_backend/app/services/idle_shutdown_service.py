@@ -132,7 +132,7 @@ class IdleShutdownService:
         return False
 
     async def loop(self) -> None:
-        """Template: ``SessionMaintenanceService.video_retention_sweep_loop`` —
+        """Template: ``core.tasks.periodic_loop`` —
         sleep first, log and continue past a bad check, no ``CancelledError``
         handler so shutdown cancels it cleanly out of ``asyncio.sleep``."""
         while True:
