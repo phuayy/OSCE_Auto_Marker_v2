@@ -14,6 +14,8 @@ import asyncio
 import json
 from datetime import timedelta
 
+from fastapi.testclient import TestClient
+
 from app.core.security import hash_password
 from app.database.models import utc_now
 from app.domain.users import ActionTokenPurpose, UserRole, UserStatus
@@ -599,6 +601,58 @@ def test_public_token_endpoints_are_rate_limited_per_ip(tmp_path) -> None:
         assert client.get("/api/auth/invitations/nope").status_code == 200
     throttled = client.get("/api/auth/invitations/nope")
     assert throttled.status_code == 429
+
+
+def _change_password(client, token: str, current: str, new: str = "brand-new-password-1"):
+    return client.post(
+        "/api/auth/password",
+        json={"currentPassword": current, "newPassword": new},
+        headers=_headers(token),
+    )
+
+
+def _from_address(client, address: str) -> TestClient:
+    """The same app, reached from another client address."""
+    return TestClient(client.app, client=(address, 50000))
+
+
+def test_guesses_at_the_current_password_are_throttled_per_account(tmp_path) -> None:
+    """A stolen session must not be a faster password oracle than the sign-in
+    form: guesses at the current password are counted against the account, so
+    spreading them over many addresses buys nothing, a second session for it
+    shares the budget, and the right guess is refused with the rest."""
+    client = build_test_client(tmp_path)
+    limit = client.app.state.container.settings.login_rate_limit_max_attempts
+    _activate_marker(client, _token(client))
+    stolen = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
+
+    for attempt in range(limit):
+        attacker = _from_address(client, f"198.51.100.{attempt + 1}")
+        assert _change_password(attacker, stolen, f"guess-number-{attempt}").status_code == 400
+
+    another_tab = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
+    throttled = _change_password(_from_address(client, "203.0.113.9"), another_tab, GOOD_PASSWORD)
+    assert throttled.status_code == 429
+    assert _login(client, MARKER_EMAIL, GOOD_PASSWORD).status_code == 200
+    assert _login(client, MARKER_EMAIL, "brand-new-password-1").status_code == 401
+
+
+def test_the_password_change_throttle_spares_other_accounts_and_signing_in(tmp_path) -> None:
+    """The budget is the account's, not the address's: every request here
+    comes from one client address, yet another account still changes its
+    password and the throttled one still signs in."""
+    client = build_test_client(tmp_path)
+    limit = client.app.state.container.settings.login_rate_limit_max_attempts
+    admin_token = _token(client)
+    _activate_marker(client, admin_token)
+    marker_token = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
+
+    for attempt in range(limit):
+        _change_password(client, marker_token, f"guess-number-{attempt}")
+    assert _change_password(client, marker_token, "one-guess-too-many").status_code == 429
+
+    assert _change_password(client, admin_token, "admin").status_code == 200
+    assert _login(client, MARKER_EMAIL, GOOD_PASSWORD).status_code == 200
 
 
 def test_public_token_endpoints_need_no_session_but_everything_else_still_does(tmp_path) -> None:

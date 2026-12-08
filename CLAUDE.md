@@ -107,7 +107,7 @@ OSCE-AI-FYP/
 │       ├── core/
 │       │   ├── config.py       # Settings (pydantic-settings), all env vars
 │       │   ├── process.py      # CommandRunner — async subprocess wrapper
-│       │   ├── rate_limit.py   # FixedWindowRateLimiter (login + the public link endpoints)
+│       │   ├── rate_limit.py   # FixedWindowRateLimiter (login, own password change, the public link endpoints)
 │       │   ├── security.py     # bcrypt, HMAC tokens (TokenSubject), action-token mint/hash
 │       │   ├── secret_box.py   # AES-256-GCM for operator-entered secrets at rest
 │       │   ├── snapshot_cache.py # One cached value, evicted by the database's own change feed
@@ -290,7 +290,8 @@ AppContainer
  ├── user_admin        UserAdminService(settings, users, user_directory, auth, mailer)
  ├── mailer            EmailSender — create_email_sender(settings), or the double a test injects
  ├── login_rate_limiter FixedWindowRateLimiter
- └── token_rate_limiter FixedWindowRateLimiter (accept-invite / password-reset endpoints)
+ ├── token_rate_limiter FixedWindowRateLimiter (accept-invite / password-reset endpoints)
+ └── password_change_rate_limiter FixedWindowRateLimiter (own password change; login limits, per account)
 ```
 
 `startup(role=ContainerRole.API)` runs: config warnings -> storage layout -> **alembic upgrade head** -> revision validation -> change-tracking validation -> auth init -> **bootstrap admin** (`user_admin.startup()`: seed the first account when the table is empty, sweep spent tokens) -> legacy session migration -> rubric parse -> stale upload recovery -> job queue startup (recover + dispatch) -> background transcription-model prefetch.
@@ -1315,7 +1316,13 @@ copied `?ticket=` URL stops working at logout rather than at its own expiry
 `users`, so a restart or a second API process honours the logout immediately
 rather than only the process that handled the request remembering it; `POST
 /api/auth/password` changes the caller's own password, ends every *other*
-session, and answers with a fresh token so the tab stays in.
+session, and answers with a fresh token so the tab stays in. Its current
+password is a guess like any at the sign-in form, so it is throttled at the
+login limits, but counted per **account** in a budget of its own
+(`password_change_rate_limiter`): the token already names whose password is
+being guessed and a stolen one works from any address. A per-IP count would
+give its holder one budget per address, and would spend the sign-in budget
+of everyone behind the same address.
 
 **Authorization is a router-level dependency.** `require_admin`
 ([api/dependencies.py](fastapi_backend/app/api/dependencies.py)) is declared on
