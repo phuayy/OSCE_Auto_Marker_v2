@@ -3,7 +3,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
-from app.api.dependencies import EXPENSIVE_OPERATION, current_actor, get_container, require_session_owner
+from app.api.dependencies import (
+    EXPENSIVE_OPERATION,
+    charge_expensive_operation,
+    current_actor,
+    get_container,
+    require_session_owner,
+)
 from app.api.errors import http_error
 from app.core.rate_limit import Charge
 from app.domain.actors import Actor
@@ -11,6 +17,7 @@ from app.domain.session_filters import SessionListFilter
 from app.domain.sessions import session_video_path
 from app.schemas.sessions import (
     AssessClipsRequest,
+    BulkSessionsRequest,
     ManualClipsRequest,
     RecropClipRequest,
     RenameClipRequest,
@@ -45,6 +52,36 @@ async def list_sessions(
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@router.post("/bulk")
+async def bulk_sessions(
+    payload: BulkSessionsRequest,
+    request: Request,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Apply one action to up to 100 sessions; each answers for itself (always 200).
+
+    Not behind ``require_session_owner`` (there is no ``{session_id}`` to read):
+    the creator-or-admin gate runs per item inside the service. An action that
+    spends the expensive-operation budget spends one unit for the request,
+    after validation, and gives it back when no item was admitted — a request
+    that queued nothing did no work.
+    """
+    try:
+        plan = container.session_bulk.prepare(payload.action, payload.session_ids, payload.options)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    charge = charge_expensive_operation(request, container) if plan.charges_budget else None
+    try:
+        response = await container.session_bulk.run(plan, current_actor(request))
+    except Exception:
+        if charge is not None:
+            charge.refund()
+        raise
+    if charge is not None and response.summary.ok == 0:
+        charge.refund()
+    return response.model_dump(by_alias=True, exclude_none=True)
 
 
 @router.patch("/{session_id}/name", dependencies=[Depends(require_session_owner)])

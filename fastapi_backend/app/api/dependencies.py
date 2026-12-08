@@ -111,6 +111,17 @@ def current_actor(request: Request) -> Actor | None:
     return Actor.from_auth_payload(get_auth_payload(request))
 
 
+def charge_expensive_operation(request: Request, container: AppContainer) -> Charge:
+    """Take one unit of the account's hourly budget for ``request``'s account.
+
+    The one place the budget is spent; a route that admits work only some of
+    the time (bulk actions) calls it directly and owns the refund."""
+    actor = current_actor(request)
+    if actor is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return container.expensive_operation_rate_limiter.check(actor.user_id)
+
+
 def require_expensive_operation(
     request: Request, container: AppContainer = Depends(get_container)
 ) -> Iterator[Charge]:
@@ -125,10 +136,7 @@ def require_expensive_operation(
     a parameter and refunds it itself. Cancellation is not refunded: whether
     the work was admitted is unknown, so the unit stays spent.
     """
-    actor = current_actor(request)
-    if actor is None:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-    charge = container.expensive_operation_rate_limiter.check(actor.user_id)
+    charge = charge_expensive_operation(request, container)
     try:
         yield charge
     except Exception:
