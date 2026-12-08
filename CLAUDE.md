@@ -2448,6 +2448,14 @@ Five properties the design rests on:
   otherwise). The admin-only write routes, and the settings screen's own edit
   form re-reading through the same GET as an admin, still get the connection
   verbatim — that form has to pre-fill itself from it.
+  The base URL is not one of those places: it is public shape, shown to
+  every marker as `baseUrl` / `resolvedBaseUrl` and logged on save, so
+  `from_raw` refuses a user name, password, query string or fragment in it,
+  judged with the placeholders filled in (a query never worked there anyway:
+  both adapters append their request path to it). A gateway login goes in
+  `extraHeaders` as `Authorization`, a parameter in `extraQuery`. A row
+  stored before the rule is skipped by the catalogue with a warning that
+  names the provider, not the URL.
 
 Deleting a custom provider removes its stored key with it — an orphaned
 ciphertext row is a credential nothing can use and nothing will ever rotate.

@@ -314,7 +314,7 @@ export default function CustomProvidersSettings({ version = 0, onProvidersChange
         <div className="grid gap-3 sm:grid-cols-2">
           {field('baseUrl', 'Inference endpoint (base URL)', {
             placeholder: 'https://api.example.com/v1',
-            hint: 'Without the /chat/completions suffix. {region} and {accountId} are filled in from the fields below.',
+            hint: 'Without the /chat/completions suffix, a password or a query string: every marker sees it. {region} and {accountId} are filled in from the fields below.',
             mono: true,
           })}
           <div className="flex flex-col gap-1">

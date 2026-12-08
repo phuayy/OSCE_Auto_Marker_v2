@@ -91,6 +91,19 @@ test('a provider with no endpoint is refused: there would be nothing to call', (
   assert.ok(validateDraft({ ...GATEWAY, baseUrl: 'file:///etc/passwd' }, { isNew: true }).baseUrl);
 });
 
+test('an endpoint cannot carry a credential: every marker sees the base URL', () => {
+  for (const baseUrl of [
+    'https://svc-user:secret@llm.example.edu/v1',
+    'https://token@llm.example.edu/v1',
+    'https://llm.example.edu/v1?token=secret',
+    'https://llm.example.edu/v1#secret',
+  ]) {
+    assert.ok(validateDraft({ ...GATEWAY, baseUrl }, { isNew: true }).baseUrl, baseUrl);
+  }
+  const templated = { ...GATEWAY, baseUrl: 'https://{region}.api.example.com/accounts/{accountId}/v1' };
+  assert.equal(validateDraft(templated, { isNew: true }).baseUrl, undefined);
+});
+
 test('an http endpoint is allowed, because a self-hosted box is on this network', () => {
   const draft = { ...GATEWAY, baseUrl: 'http://localhost:8000/v1' };
   assert.equal(validateDraft(draft, { isNew: true }).baseUrl, undefined);

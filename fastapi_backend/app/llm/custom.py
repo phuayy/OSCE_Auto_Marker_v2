@@ -457,7 +457,7 @@ class CustomProviderSpec:
         if documentation_url:
             _validate_url(documentation_url, field="documentation URL")
 
-        return cls(
+        spec = cls(
             id=resolved_id,
             label=label,
             vendor=_text(payload.get("vendor"), limit=MAX_LABEL_LENGTH),
@@ -519,6 +519,8 @@ class CustomProviderSpec:
             updated_at=_text(payload.get("updatedAt") or payload.get("updated_at"), limit=64),
             updated_by=_text(payload.get("updatedBy") or payload.get("updated_by"), limit=120),
         )
+        _validate_endpoint(spec.resolved_base_url())
+        return spec
 
 
 # The three fields the module docstring calls out as able to carry a *second*
@@ -557,6 +559,33 @@ def _validate_url(url: str, *, field: str = "base URL") -> None:
         )
     if not parsed.netloc:
         raise CustomProviderError(f"The {field} is missing a host name.")
+    _refuse_login(parsed.netloc, field)
+
+
+def _refuse_login(netloc: str, field: str) -> None:
+    if "@" in netloc:
+        raise CustomProviderError(
+            f"The {field} cannot contain a user name or password, because every signed-in "
+            "marker can read it. Keep credentials in the API key, Extra headers or Extra "
+            "query parameters, which only administrators can read back."
+        )
+
+
+def _validate_endpoint(resolved_url: str) -> None:
+    """Refuse a credential in the base URL, judged with placeholders filled in.
+
+    The base URL is public shape: every marker reads it, it is logged on save
+    and it names the provider in its description. A query never worked there
+    (both adapters append their request path to it). Messages never echo the
+    URL, because a stored row skipped at load is logged with them.
+    """
+    _refuse_login(urlparse(resolved_url).netloc, "base URL")
+    if "?" in resolved_url or "#" in resolved_url:
+        raise CustomProviderError(
+            "The base URL cannot contain a query string or a fragment, because every "
+            "signed-in marker can read it. Put a parameter the endpoint needs under Extra "
+            "query parameters, which only administrators can read back."
+        )
 
 
 # A custom provider's endpoint routinely lives on this deployment's own
