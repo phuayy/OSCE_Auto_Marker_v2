@@ -114,3 +114,32 @@ def test_gcs_failure_removes_the_bucket_objects_through_the_same_call(tmp_path, 
         await container.shutdown()
 
     asyncio.run(_run())
+
+
+def test_gcs_retryable_failure_keeps_the_direct_upload_so_complete_can_retry(tmp_path, monkeypatch) -> None:
+    from tests.test_gcs_upload_lifecycle import _gcs_container, _init_gcs, _upload_directly, _until_settled
+
+    async def _run() -> None:
+        container, bucket = _gcs_container(tmp_path, monkeypatch)
+        await _init_gcs(container)
+        real = container.async_uploads._commit_assembled
+        calls = {"n": 0}
+
+        async def flaky(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise AppError("database busy", status_code=503)
+            return await real(*args, **kwargs)
+
+        container.async_uploads._commit_assembled = flaky
+        upload_id, session_id, keys = await _upload_directly(container, bucket)
+        await container.async_uploads.complete(upload_id, CompleteUploadRequest())
+        assert (await _until_settled(container, session_id))["status"] == "failed"
+        # The documented retry: the bucket object is the only copy and must survive.
+        assert keys["video"] in bucket.objects and keys["caseStudy"] in bucket.objects
+
+        await container.async_uploads.complete(upload_id, CompleteUploadRequest())
+        assert (await _until_settled(container, session_id))["status"] != "failed"
+        await container.shutdown()
+
+    asyncio.run(_run())

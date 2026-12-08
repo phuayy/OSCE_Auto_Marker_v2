@@ -719,7 +719,7 @@ committed record — cleans up; `abort_upload` is only for uploads that never
 committed, because on GCS it deletes the objects by key, which after a commit
 are the session's source files. `delete_committed_object(storageRef)` removes
 one committed source (GCS: generation-scoped; `NotFound` counts as done), and
-is what retention and session deletion call. Session state: `waiting_for_upload -> assembling -> uploaded -> queued -> processing -> completed`.
+is what retention and session deletion call. A *retryable* assembly failure keeps a direct upload's committed objects (on GCS the object is the only copy, and `POST /complete` again is the documented retry); they are discarded only when the failure is final, or the failed upload is aborted or expires. A relayed upload's objects are rebuilt from the kept parts, so they are discarded on any failure. Session state: `waiting_for_upload -> assembling -> uploaded -> queued -> processing -> completed`.
 
 **Many recordings: limits and batches.** `GET /api/uploads/limits` (any signed-in
 user) publishes what the server will accept — `maxVideoBytes`, `maxPdfBytes`,

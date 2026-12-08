@@ -9,7 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from app.core.config import Settings
-from app.core.exceptions import AppError
+from app.core.exceptions import AppError, is_retryable_failure
 from app.core.locks import KeyedLocks
 from app.core.tasks import BackgroundTaskRegistry
 from app.core.utils import parse_iso, utc_now_iso
@@ -539,8 +539,14 @@ class AsyncUploadService:
                 logger.warning("Post-assembly operation failed for %s", upload_id, exc_info=error)
                 return
             # Only while the upload is still assembling: once the commit is
-            # durable these objects belong to the session.
-            await self._discard_committed_objects(upload_id, owned_refs or [])
+            # durable these objects belong to the session. And only when they
+            # are not the sender's only copy: a relayed upload's objects are
+            # rebuilt from the parts it keeps, but a direct (GCS) upload *is*
+            # the object, so a failure the retry of /complete could clear must
+            # keep it — it is discarded when the failure is final, or when the
+            # failed upload is aborted or expires (``abort_upload``).
+            if self.storage.relays_parts or not is_retryable_failure(error):
+                await self._discard_committed_objects(upload_id, owned_refs or [])
             # Mark the upload itself failed — leaving it on "assembling" would
             # make every retry of /complete hit the idempotency branch and
             # return "assembling" forever, with no way to recover client-side.
