@@ -68,10 +68,18 @@ function criteriaOf(editable) {
   return Array.isArray(editable?.criteria) ? editable.criteria : [];
 }
 
-/** Default pass mark: 11 for 7 criteria at 21 points, else ceil(max / 2). */
-export function defaultPassThreshold(criterionCount, maxScore) {
-  if (criterionCount === 7 && maxScore === 21) return 11;
-  return Math.ceil(maxScore / 2);
+/** The lowest and highest total a sheet can score: every criterion at 'None', every one at 'All'. */
+export function scoreBounds(criterionCount, scale) {
+  return { minScore: criterionCount * scale.None, maxScore: criterionCount * scale.All };
+}
+
+/**
+ * Halfway from the lowest possible total to the highest, rounded up: 11 for 7
+ * criteria at 3/2/1/0. Always above the lowest total, so it can fail someone.
+ */
+export function defaultPassThreshold(criterionCount, scale) {
+  const { minScore, maxScore } = scoreBounds(criterionCount, scale);
+  return minScore + Math.ceil((maxScore - minScore) / 2);
 }
 
 function newIndicator(text = '') {
@@ -109,7 +117,7 @@ export function toEditableRubric(rubric) {
   const stored = parseWhole(storedRaw);
   let passThreshold = null;
   if (Number.isFinite(stored)) {
-    const auto = defaultPassThreshold(criteria.length, criteria.length * scoringScale.All);
+    const auto = defaultPassThreshold(criteria.length, scoringScale);
     passThreshold = stored === auto ? null : stored;
   }
 
@@ -155,14 +163,19 @@ export function fromEditableRubric(editable) {
 /** Totals derived from the editable state. */
 export function deriveRubricTotals(editable) {
   const criteriaCount = criteriaOf(editable).length;
-  const all = parseWhole(editable?.scoringScale?.All);
-  const maxScore = Number.isFinite(all) && all >= 0 ? criteriaCount * all : 0;
-  const defaultThreshold = defaultPassThreshold(criteriaCount, maxScore);
+  const lenient = (label) => {
+    const n = parseWhole(editable?.scoringScale?.[label]);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  };
+  const scale = { All: lenient('All'), None: lenient('None') };
+  const { minScore, maxScore } = scoreBounds(criteriaCount, scale);
+  const defaultThreshold = defaultPassThreshold(criteriaCount, scale);
   const raw = editable?.passThreshold;
   const isAutomatic = raw === null || raw === undefined;
   const parsed = isAutomatic ? NaN : parseWhole(raw);
   return {
     criteriaCount,
+    minScore,
     maxScore,
     defaultPassThreshold: defaultThreshold,
     passThreshold: isAutomatic ? defaultThreshold : Number.isFinite(parsed) ? parsed : null,
@@ -281,8 +294,11 @@ export function validateEditableRubric(editable) {
       fieldErrors.passThreshold = 'The pass mark cannot be negative.';
       fail(fieldErrors.passThreshold);
     } else if (!fieldErrors.scale) {
-      const { maxScore } = deriveRubricTotals(editable);
-      if (n > maxScore) {
+      const { minScore, maxScore } = deriveRubricTotals(editable);
+      if (n <= minScore) {
+        fieldErrors.passThreshold = `The pass mark must be more than the lowest possible score (${minScore}), or every student passes.`;
+        fail(fieldErrors.passThreshold);
+      } else if (n > maxScore) {
         fieldErrors.passThreshold = `The pass mark cannot be more than the maximum score (${maxScore}).`;
         fail(fieldErrors.passThreshold);
       }

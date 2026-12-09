@@ -80,15 +80,17 @@ test('passThreshold: default stored is automatic, other stored is explicit', () 
 });
 
 test('defaultPassThreshold', () => {
-  assert.equal(R.defaultPassThreshold(7, 21), 11);
-  assert.equal(R.defaultPassThreshold(5, 15), 8);
-  assert.equal(R.defaultPassThreshold(6, 18), 9);
+  const scale = { All: 3, Most: 2, Some: 1, None: 0 };
+  assert.equal(R.defaultPassThreshold(7, scale), 11);
+  assert.equal(R.defaultPassThreshold(5, scale), 8);
+  assert.equal(R.defaultPassThreshold(6, scale), 9);
+  assert.equal(R.defaultPassThreshold(7, { All: 4, Most: 3, Some: 2, None: 2 }), 21);
 });
 
 test('deriveRubricTotals: automatic follows count, explicit stays', () => {
   let e = editable();
   let t = R.deriveRubricTotals(e);
-  assert.deepEqual(t, { criteriaCount: 7, maxScore: 21, defaultPassThreshold: 11, passThreshold: 11, isAutomatic: true });
+  assert.deepEqual(t, { criteriaCount: 7, minScore: 0, maxScore: 21, defaultPassThreshold: 11, passThreshold: 11, isAutomatic: true });
   e = R.addCriterion(e);
   t = R.deriveRubricTotals(e);
   assert.equal(t.criteriaCount, 8);
@@ -201,7 +203,8 @@ test('scale rules, each', () => {
 test('pass threshold rules', () => {
   const check = (v) => R.validateEditableRubric(R.setPassThreshold(editable(), v));
   assert.equal(check(null).valid, true);
-  assert.equal(check(0).valid, true);
+  assert.ok(check(0).fieldErrors.passThreshold, 'a pass mark of 0 passes everyone');
+  assert.equal(check(1).valid, true);
   assert.equal(check(21).valid, true);
   assert.equal(check(' 12 ').valid, true);
   assert.ok(check(22).fieldErrors.passThreshold);
