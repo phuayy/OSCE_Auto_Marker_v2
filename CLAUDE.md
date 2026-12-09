@@ -341,6 +341,7 @@ Step 3: transcript_normalization
   corpus term correction (app/pipeline/transcript_correction.py) -> transcript["corrections"]
     two channels: orthographic (difflib) + phonetic (Double Metaphone, app/pipeline/phonetics.py)
     the phonetic channel spans word boundaries: "para set a mole" -> "paracetamol"
+    a correctly spelled clinical word (app/pipeline/clinical_words.py) is never replaced: "quinine" stays "quinine" under a "quinidine" corpus
   -> storage/output/transcripts/<session_id>.json
   SSE milestone: transcription_complete
 
@@ -415,6 +416,8 @@ a corpus later never changes what an already-uploaded session corrects
 against. The same term list also biases WhisperX's own decoding
 (`--hotwords`) before `transcript_correction.py`'s orthographic/phonetic
 passes run over the result.
+
+**A clinical word in the transcript was said, not misheard.** A speech model does not misspell clinical vocabulary; it decodes ordinary words that sound right ("para set a mole"). So the corrector never rewrites a window that spells a word in [clinical_words.py](fastapi_backend/app/pipeline/clinical_words.py) (medicines, conditions, symptoms, anatomy, investigations, drug classes; one token each) into a term that does not say that word, unless the window is the term broken up by spaces ("hydroxy chloroquine"). Rewriting "hypotension" into the corpus's "hypertension" would hand the scorers the expected answer the student did not give. Everyday words are not protected, clinical ones included ("pain", "block", "tension"): they are what a transcriber breaks a term into. Extending the list is a data change.
 
 ---
 
