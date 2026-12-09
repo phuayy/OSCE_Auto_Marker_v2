@@ -114,7 +114,7 @@ for the production overlay).
 
 ### 3.6 OK — model caches reach subprocesses under a service account
 `.env` is loaded into `os.environ` at import (`core/config.py:12–35`), and
-the subprocess allowlist forwards every `HF_*`, `TORCH_*`, `CUDA_*` variable
+the subprocess allowlist forwards every `HF_*`, `TORCH_*`, `CUDA_*` variable except a credential (`HF_TOKEN`; the token reaches the model subprocesses from `WHISPERX_HF_TOKEN`)
 (`app/core/subprocess_env.py`). So `HF_HOME=D:\osce\data\cache\hf` in `.env`
 reaches WhisperX/Canary even when the service runs as an account with no
 interactive profile.

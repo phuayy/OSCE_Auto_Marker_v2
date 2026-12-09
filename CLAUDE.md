@@ -1951,7 +1951,7 @@ recording; its Student column the scored subject.
 | `LLM_INITIAL_BACKOFF_SECONDS` / `LLM_MAX_BACKOFF_SECONDS` / `LLM_BACKOFF_JITTER_RATIO` | `1.5` / `8` / `0.25` | Retry backoff. Jitter keeps the parallel content and communication branches from retrying in lockstep |
 | `LLM_CIRCUIT_FAILURE_THRESHOLD` / `LLM_CIRCUIT_COOLDOWN_SECONDS` | `6` / `60` | Consecutive failures before a provider is skipped, and for how long |
 | `LLM_TEMPERATURE` / `LLM_TOP_P` / `LLM_MAX_TOKENS` / `LLM_REQUEST_TIMEOUT_SECONDS` | `0.2` / `0.9` / `24576` / `360` | Sampling, shared by all providers — except that `max_tokens` is the *requested* budget: each target clamps it to its model's declared `ModelSpec.max_output_tokens` (`LLMProvider.output_budget`). The `NVIDIA_*` spellings still work |
-| `WHISPERX_HF_TOKEN` | — | HuggingFace token for pyannote diarisation |
+| `WHISPERX_HF_TOKEN` | — | HuggingFace token for the gated weights: handed to WhisperX (`--hf_token`), the pyannote diarisation pass and the Canary-Qwen run and prefetch, and to no other subprocess. An `HF_TOKEN` in the API's own environment reaches no child (`inherited_env()` withholds credential-named variables) |
 | `ENVIRONMENT` | `development` | Declares the deployment shape rather than any one behaviour. Most insecure config here stays a startup *warning* either way (`collect_runtime_warnings`) so a local checkout is never surprised by a hard crash over a default it did not touch; `production` additionally refuses to **start** with the handful of combinations in `Settings.startup_fatal_errors()` — currently just `PROTECT_MEDIA_ENDPOINTS=false` — where starting anyway would be actively unsafe. Never set this in local development |
 | `PROTECT_MEDIA_ENDPOINTS` | `true` | Auth-gate `/media/*`. `ENVIRONMENT=production` refuses to start with this off |
 | `API_DOCS_ENABLED` | `false` | Serve `/docs`, `/redoc`, `/openapi.json` — the whole API surface, admin routes included, with no auth of their own. Local-dev convenience only |
@@ -2283,7 +2283,7 @@ a `.env` load cannot readmit `AUTH_SECRET`, `DATABASE_URL` or every provider
 key this deployment holds into a scorer's environment — nearly all of them
 would otherwise be unset in the curated environment a real run starts with,
 so an unrestricted load re-admitted the very secrets `inherited_env()`
-(`app/core/subprocess_env.py`) exists to withhold.
+(`app/core/subprocess_env.py`) exists to withhold. `inherited_env()` admits configuration namespaces by prefix (`HF_`, `CUDA_`, `TORCH_`, ...) but never a name with a credential word in it (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `CREDENTIAL`), whichever list would admit it: `HF_HOME` reaches a model subprocess, `HF_TOKEN` does not. A credential reaches a subprocess only from the caller that resolved it.
 
 Each score file records the model **that actually produced it** (`model`,
 `model_provider`) rather than the configured primary — after a fallback those

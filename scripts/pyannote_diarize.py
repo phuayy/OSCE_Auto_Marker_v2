@@ -122,7 +122,7 @@ def run(args: argparse.Namespace) -> int:
     if pipeline is None:
         print(
             f"Could not load '{args.model}'. The model is gated on HuggingFace: accept its "
-            "conditions and provide a token via HF_TOKEN.",
+            "conditions and set WHISPERX_HF_TOKEN (HF_TOKEN when running this script by hand).",
             file=sys.stderr,
         )
         return 4
