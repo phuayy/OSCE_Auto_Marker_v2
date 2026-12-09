@@ -14,7 +14,7 @@ mark scored against it:
 * every criterion label must be *grounded*: found in the document as a
   contiguous, near-verbatim passage (not merely made of words that occur
   somewhere in it), and a ``critical`` flag must be backed by a critical
-  marker beside that passage in the document;
+  marker on that item in the document that it does not negate;
 * a scanned / empty document is never sent;
 * the answer is repaired (at most ``MAX_REPAIR_PASSES`` times) rather than
   trusted, and the call fails loudly when it cannot be made valid.
@@ -41,14 +41,16 @@ from llm_bootstrap import (
     safe_extract_payload,
     validator_from,
 )
-from rubric_section import has_extractable_text, locate_phrase
+from rubric_section import affirmed_flags, has_extractable_text, locate_phrase
 
 # Identifies the prompt *and* the validation that decides what is accepted from
 # the model's answer: bump it when either changes what an extraction can return.
 # A cached LLM extraction from another version is never reused
 # (``case_study_rubric._llm_entry_is_current``). v2: grounding became a
 # contiguous near-verbatim match and a critical flag needs a document marker.
-RUBRIC_EXTRACTION_PROMPT_VERSION = "rubric-extraction-v2"
+# v3: a negated marker ("non-critical", "Not essential") or one on another item
+# of the same line no longer backs a critical flag.
+RUBRIC_EXTRACTION_PROMPT_VERSION = "rubric-extraction-v3"
 
 # Environment switch, forwarded to every subprocess by Settings.subprocess_env.
 FALLBACK_ENV_VAR = "RUBRIC_LLM_FALLBACK"
@@ -88,8 +90,10 @@ _WORD_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 # prompt names. A superset of the deterministic parser's ``[CRITICAL CRITERIA]``,
 # because the fallback exists for layouts that parser does not recognise.
 _CRITICAL_MARKER_RE = re.compile(r"\b(?:critical|essential|mandatory|must[\s-]?pass)\b", re.IGNORECASE)
-# Where the next checklist item starts, so one item's marker is not read off its neighbour.
-_NEXT_ITEM_RE = re.compile(r"\s(?:\d{1,3}[.)]|[•‣●▪*-])\s")
+# Where a checklist item starts mid-line (its number or a bullet glyph), so one
+# item's marker is not read off its neighbour. Not "-" or "*": mid-line, those
+# set a marker off from its own label ("CRITICAL - Washes hands").
+_ITEM_START_RE = re.compile(r"\s(?:\d{1,3}[.)]|[•‣●▪])\s")
 _MARKER_LOOKBEHIND_CHARS = 40
 _MARKER_LOOKAHEAD_CHARS = 160
 _NUMBERING_RE = re.compile(r"^\s*(?:[-*•‣●▪]\s+|\(?\d{1,3}[.)]\s+|\(?[A-Za-z][.)]\s+)")
@@ -345,21 +349,26 @@ class _DocumentIndex:
         return self._spans[first_word][0], self._spans[max(first_word, last_word)][1]
 
     def has_critical_marker_near(self, span: tuple[int, int]) -> bool:
-        """A critical marker on the same item as the passage at ``span``: on its
-        line, before the next item starts. The passage itself is excluded, so an
-        item that is merely *about* something critical does not vouch for itself."""
+        """An affirmed critical marker on the same item as the passage at
+        ``span``. The item runs from its own number (or its line's start) to the
+        next item or the end of its line, so a neighbour's marker on a shared
+        line does not count. The passage itself is excluded, so an item that is
+        merely *about* something critical does not vouch for itself."""
         start, end = span
-        line_start = self.text.rfind("\n", 0, start) + 1
-        before = self.text[max(line_start, start - _MARKER_LOOKBEHIND_CHARS) : start]
-        tail = self.text[end : end + _MARKER_LOOKAHEAD_CHARS]
-        cut = len(tail)
-        newline = tail.find("\n")
+        item_start = max(self.text.rfind("\n", 0, start) + 1, start - _MARKER_LOOKBEHIND_CHARS)
+        for boundary in _ITEM_START_RE.finditer(self.text, item_start, start):
+            item_start = boundary.end()
+        item_end = min(len(self.text), end + _MARKER_LOOKAHEAD_CHARS)
+        newline = self.text.find("\n", end, item_end)
         if newline >= 0:
-            cut = newline
-        following = _NEXT_ITEM_RE.search(tail)
+            item_end = newline
+        following = _ITEM_START_RE.search(self.text, end, item_end)
         if following is not None:
-            cut = min(cut, following.start())
-        return _CRITICAL_MARKER_RE.search(f"{before} {tail[:cut]}") is not None
+            item_end = following.start()
+        return any(
+            marker.end() <= start or marker.start() >= end
+            for marker in affirmed_flags(self.text, _CRITICAL_MARKER_RE, item_start, item_end)
+        )
 
 
 def _clean_label(value: Any) -> str:

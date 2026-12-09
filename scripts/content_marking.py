@@ -18,6 +18,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from rubric_section import affirmed_flags
 from llm_bootstrap import (
     match_criteria_answers,
     normalize_timestamp,
@@ -162,6 +163,11 @@ def clean_rubric_label(text: str) -> str:
     return cleaned
 
 
+# How the case-study PDFs tag a must-pass item. Read through ``affirmed_flags``,
+# so "[NON-CRITICAL CRITERIA]" is not read as the tag it negates.
+_CRITICAL_CRITERIA_TAG_RE = re.compile(r"\[\s*critical\s+criteria\s*\]|\bcritical\s+criteria\b", flags=re.IGNORECASE)
+
+
 def extract_rubric_criteria_from_case_study_rubric(rubric_section: str) -> list[dict[str, Any]]:
     compact = " ".join(str(rubric_section or "").split())
     if not compact:
@@ -184,9 +190,7 @@ def extract_rubric_criteria_from_case_study_rubric(rubric_section: str) -> list[
         if not raw_label:
             continue
 
-        is_critical = bool(
-            re.search(r"\[\s*critical\s+criteria\s*\]|\bcritical\s+criteria\b", raw_label, flags=re.IGNORECASE)
-        )
+        is_critical = bool(affirmed_flags(raw_label, _CRITICAL_CRITERIA_TAG_RE))
         label = clean_rubric_label(raw_label)
         if not label:
             continue
