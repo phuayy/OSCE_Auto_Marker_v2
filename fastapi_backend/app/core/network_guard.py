@@ -20,10 +20,16 @@ This module holds the one implementation of "resolve and classify an address";
 each caller supplies its own :class:`AddressPolicy` and writes its own error
 type and message. A save-time check judges a URL once; :class:`GuardedTransport`
 applies the same policy to every connection an httpx client actually opens.
+
+A DNS lookup blocks its thread for as long as the resolver takes. Validators
+run in coroutines, so the public resolver is a coroutine that does the lookup on
+a worker thread; only :class:`GuardedTransport`, a synchronous transport that
+already runs off the event loop, calls the blocking lookup directly.
 """
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 import urllib.request
@@ -64,14 +70,25 @@ class AddressPolicy:
         )
 
 
-def resolve_hostname(host: str) -> list[str]:
+async def resolve_hostname(host: str) -> list[str]:
     """Every address ``host`` resolves to, or ``[]`` when resolution fails.
 
     All of them are checked by callers, not just the first: a hostname that
     resolves to one public and one blocked address must still be refused.
     In the resolver's own order, so a connection made from this list tries
     addresses in the order the system prefers.
+
+    A coroutine because ``getaddrinfo`` blocks for as long as the system
+    resolver takes, seconds when a DNS server is slow or unreachable. The lookup
+    runs on a worker thread, so the event loop keeps serving HTTP, the change
+    feed and job heartbeats meanwhile.
     """
+    return await asyncio.to_thread(_resolve_blocking, host)
+
+
+def _resolve_blocking(host: str) -> list[str]:
+    """:func:`resolve_hostname` on the calling thread. Only for code that is
+    already synchronous and off the event loop."""
     try:
         return list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None)))
     except OSError:
@@ -107,6 +124,10 @@ class GuardedTransport(httpx.BaseTransport):
     which leaves the same two-lookup gap the webhook guard documents.
     Passing a transport to ``httpx.Client`` turns off httpx's own proxy
     handling, which is why it is repeated here.
+
+    The lookup blocks, like the rest of a synchronous transport. It is driven
+    only by a synchronous ``httpx.Client``, which runs in a scoring subprocess
+    or on a worker thread (``asyncio.to_thread``), never on the event loop.
     """
 
     def __init__(self, policy: AddressPolicy) -> None:
@@ -116,7 +137,7 @@ class GuardedTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
-        addresses = resolve_hostname(host)
+        addresses = _resolve_blocking(host)
         if not addresses:
             raise httpx.ConnectError(f"Could not resolve '{host}'.", request=request)
         for address in addresses:

@@ -14,6 +14,8 @@ about definitions and catalogues, not about DNS.
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from app.llm.custom import CustomProviderError, CustomProviderSpec, validate_provider_endpoint
@@ -43,7 +45,7 @@ def test_loopback_and_link_local_endpoints_are_refused(base_url: str) -> None:
     """These have no legitimate inference-endpoint use — refused without an
     opt-in, unlike a webhook's private-space refusal, which is not optional."""
     with pytest.raises(CustomProviderError):
-        validate_provider_endpoint(_spec(base_url))
+        asyncio.run(validate_provider_endpoint(_spec(base_url)))
 
 
 @pytest.mark.parametrize(
@@ -54,16 +56,16 @@ def test_private_network_endpoints_are_allowed(base_url: str) -> None:
     """The documented, intended case: a self-hosted vLLM box or departmental
     gateway on this deployment's own network. Unlike webhooks, this must not
     require an opt-in — it is the normal shape of a custom provider."""
-    validate_provider_endpoint(_spec(base_url))
+    asyncio.run(validate_provider_endpoint(_spec(base_url)))
 
 
 def test_a_real_resolving_public_host_is_allowed() -> None:
-    validate_provider_endpoint(_spec("https://example.com/v1"))
+    asyncio.run(validate_provider_endpoint(_spec("https://example.com/v1")))
 
 
 def test_an_unresolvable_host_is_refused() -> None:
     with pytest.raises(CustomProviderError, match="could not be resolved"):
-        validate_provider_endpoint(_spec("https://this-host-does-not-exist.invalid/v1"))
+        asyncio.run(validate_provider_endpoint(_spec("https://this-host-does-not-exist.invalid/v1")))
 
 
 def test_the_check_runs_against_the_resolved_url_not_the_template() -> None:
@@ -74,10 +76,10 @@ def test_the_check_runs_against_the_resolved_url_not_the_template() -> None:
     the stored template."""
     spec = _spec("https://{region}/v1", region="example.com")
     assert spec.base_url != spec.resolved_base_url()
-    validate_provider_endpoint(spec)
+    asyncio.run(validate_provider_endpoint(spec))
 
 
 def test_a_template_that_resolves_to_a_blocked_host_is_still_refused() -> None:
     spec = _spec("http://{region}/v1", region="127.0.0.1")
     with pytest.raises(CustomProviderError):
-        validate_provider_endpoint(spec)
+        asyncio.run(validate_provider_endpoint(spec))

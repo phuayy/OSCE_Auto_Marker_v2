@@ -598,7 +598,7 @@ def _validate_endpoint(resolved_url: str) -> None:
 ENDPOINT_ADDRESS_POLICY = AddressPolicy(block_private=False)
 
 
-def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
+async def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
     """Refuse a definition whose *resolved* endpoint reaches an address this
     server should not call on an admin's behalf.
 
@@ -628,7 +628,7 @@ def validate_provider_endpoint(spec: "CustomProviderSpec") -> None:
             "this deployment's own private network is fine; the API's own host, or a "
             "link-local / cloud-metadata address, is not."
         )
-    addresses = resolve_hostname(host)
+    addresses = await resolve_hostname(host)
     if not addresses:
         raise CustomProviderError(f"The endpoint host '{host}' could not be resolved.")
     if any(ENDPOINT_ADDRESS_POLICY.is_blocked(address) for address in addresses):

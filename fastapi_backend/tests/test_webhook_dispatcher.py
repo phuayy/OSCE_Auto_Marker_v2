@@ -249,13 +249,13 @@ def test_unsafe_url_is_refused_before_a_retry_too(tmp_path, monkeypatch) -> None
             "app.core.webhook_url", fromlist=["validate_webhook_url"]
         ).validate_webhook_url
 
-        def _flip_unsafe_on_second_call(url: str, **kwargs):
+        async def _flip_unsafe_on_second_call(url: str, **kwargs):
             calls["count"] += 1
             if calls["count"] >= 2:
                 from app.core.webhook_url import WebhookUrlError
 
                 raise WebhookUrlError("host now resolves to a private address")
-            return real_validate(url, **kwargs)
+            return await real_validate(url, **kwargs)
 
         monkeypatch.setattr(
             "app.services.webhook_dispatcher.validate_webhook_url", _flip_unsafe_on_second_call
