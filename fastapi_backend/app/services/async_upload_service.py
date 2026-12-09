@@ -297,8 +297,8 @@ class AsyncUploadService:
             raise AppError("Upload cannot be completed in its current state.", status_code=409)
 
         # Lightweight completeness check: verify the object is actually present
-        # before committing. What "present" means differs by backend — relayed
-        # parts summing to the declared size, locally; the bucket object itself,
+        # before committing. What "present" means differs by backend — every
+        # part of the layout initiate handed out, locally; the bucket object itself,
         # on GCS, which never has parts to relay — so this is delegated rather
         # than assumed here. The heavy SHA-256 + file-assembly work happens in
         # the background via complete_file.
@@ -559,7 +559,7 @@ class AsyncUploadService:
             and ``_assemble_and_dispatch`` is idempotent by construction (temp
             file + rename, then records). So the right recovery is to run it
             again, not to make the user re-send the file. It is only failed when
-            the parts no longer add up to the declared size.
+            its part ledger would not pass ``complete``'s own check.
 
         Pass 2 — session records still in ``"assembling"`` with no upload record
         in that state:
@@ -588,7 +588,7 @@ class AsyncUploadService:
             upload_id = str(upload.get("id", ""))
             session_id = str(upload.get("sessionId", ""))
 
-            if self._recovery_can_resume(upload):
+            if await self._recovery_can_resume(upload):
                 self._background_tasks.spawn(
                     self._assemble_and_dispatch(upload_id, bool(upload.get("autoProcess"))),
                     name=f"assemble-upload:{upload_id}",
@@ -660,33 +660,29 @@ class AsyncUploadService:
                 failed,
             )
 
-    def _recovery_can_resume(self, upload: dict[str, Any]) -> bool:
-        """Whether ``_assemble_and_dispatch`` should be resumed for this upload.
+    async def _recovery_can_resume(self, upload: dict[str, Any]) -> bool:
+        """Whether ``_assemble_and_dispatch`` should be resumed for this upload:
+        exactly when ``complete`` would have admitted it.
 
-        On a backend that relays parts, "complete" means the parts on disk sum
-        to the declared size — ``_parts_complete`` below. A backend that does
-        not (GCS: the browser PUT straight at the bucket, there is no `parts`
-        list to sum) has nothing local to check here at all; the resumed
+        On a backend that relays parts that is the backend's own
+        ``verify_received`` over the part ledger, which costs no I/O. A backend
+        that does not (GCS: the browser PUT straight at the bucket, there is no
+        ledger) has nothing local to check here at all; the resumed
         ``_assemble_and_dispatch`` -> ``complete_file`` re-reads the bucket
         object itself, so a killed-and-restarted process still gets an honest
         answer. Treating "no parts" as "incomplete" for such a backend would
         fail every direct upload a restart ever interrupted.
         """
-        if not self.storage.relays_parts:
-            return bool(upload.get("files"))
-        return self._parts_complete(upload)
-
-    @staticmethod
-    def _parts_complete(upload: dict[str, Any]) -> bool:
-        """Every declared file has parts summing to its declared size."""
         files = upload.get("files") or []
         if not files:
             return False
-        for file_record in files:
-            expected = int(file_record.get("sizeBytes") or 0)
-            received = sum(int(part.get("sizeBytes") or 0) for part in file_record.get("parts") or [])
-            if not file_record.get("parts") or received != expected:
-                return False
+        if not self.storage.relays_parts:
+            return True
+        try:
+            for file_record in files:
+                await self.storage.verify_received(upload, file_record)
+        except AppError:
+            return False
         return True
 
     @staticmethod
