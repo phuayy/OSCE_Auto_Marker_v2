@@ -1011,6 +1011,8 @@ directories.
 "Queue owns session status" also governs failure: for an owned task, exhausted
 retries mark the session terminally failed. `export_clips` opts out because a
 failed export must not bury a session whose clip list is still perfectly good.
+It also decides what keeps a session in flight across a restart (see the
+startup reconciliation below).
 
 **`GET /api/jobs` with no `sessionId` is keyset-paginated**, the same
 `limit`/`cursor` in, `nextCursor` back contract as `GET /api/sessions`
@@ -1043,9 +1045,15 @@ guarantees keep that true across restarts:
   used to read as "someone else has it", and the session stayed `processing`
   forever — un-openable, `/rerun` refused it as in-flight, only Delete worked.
 * `JobQueueService.reconcile_orphaned_sessions()` runs at startup, after
-  `recover_interrupted_jobs` (so requeued rows count as active) and before
-  dispatch: any session in `JOB_DRIVEN_STATUSES` (`queued`, `processing`) whose
-  id has no `ACTIVE` job row is failed with "interrupted by a server restart".
+  `recover_interrupted_jobs` (so requeued rows count) and before dispatch:
+  any session in `JOB_DRIVEN_STATUSES` (`queued`, `processing`) with no
+  queued or running job of a task type that owns session status
+  (`process_session`, `auto_crop`) is failed with "interrupted by a server
+  restart". A side task (`prepare_media`, `export_clips`) never moves
+  `status`, and a job still `waiting_for_upload` is never dispatched, so
+  neither keeps a session in flight. It reads the sessions before the jobs:
+  an upload assembly that boot recovery resumed runs beside it and queues its
+  job before it moves the session to `queued`, so that order cannot fail it.
   It runs only in the process that owns recovery (API, local backend) — a
   Hatchet worker booting beside a live API must not judge sessions whose jobs
   run elsewhere. The list projection carries `error` so the card shows the
