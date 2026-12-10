@@ -24,6 +24,10 @@ function voteClasses(vote) {
   return vote === 'Yes' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700';
 }
 
+function countDisputed(count) {
+  return `${count} disputed ${count === 1 ? 'criterion' : 'criteria'}`;
+}
+
 // `artifacts` is the session output's `panelArtifacts` — the API's record of
 // where each marker's own sheet and the adjudication record are served from.
 // Optional: a sheet adopted from disk on a later run carries none.
@@ -79,13 +83,20 @@ export function PanelMarkingSummary({ report, artifacts = null }) {
             {report.disputedCount
               ? ` on ${report.disputedCount} disputed ${report.disputedCount === 1 ? 'criterion' : 'criteria'}.`
               : '.'}
-            {report.adjudicator.ok === false ? ' It could not settle every dispute; see the tie-break rows below.' : ''}
+            {report.adjudicator.ok === false ? ' It could not settle every dispute; the rows below say how the rest were decided.' : ''}
           </>
         ) : report.disputedCount ? (
           <>
-            No adjudicator answered: {report.disputedCount} disputed{' '}
-            {report.disputedCount === 1 ? 'criterion' : 'criteria'} fell to the{' '}
-            <span className="font-mono">{report.tieBreak}</span> tie-break.
+            No adjudicator answered:{' '}
+            {report.majorityCount > 0 ? `${countDisputed(report.majorityCount)} went with the markers' majority` : null}
+            {report.majorityCount > 0 && report.disputedCount > report.majorityCount ? '; ' : null}
+            {report.disputedCount > report.majorityCount ? (
+              <>
+                {countDisputed(report.disputedCount - report.majorityCount)} fell to the{' '}
+                <span className="font-mono">{report.tieBreak}</span> tie-break
+              </>
+            ) : null}
+            .
           </>
         ) : (
           'The markers agreed on every criterion; no adjudication was needed.'

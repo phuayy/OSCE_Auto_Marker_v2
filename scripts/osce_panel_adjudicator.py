@@ -17,8 +17,9 @@ each wrote a full sheet. This script:
 
 The adjudicator never re-marks the sheet. When it cannot answer at all — no
 target, every attempt failed, or the run was started ``--without-adjudicator``
-— each disputed criterion falls to the tie-break policy and is labelled as
-such, so the final sheet always says how each mark was decided.
+— each disputed criterion goes to the markers' majority, or on a tie to the
+tie-break policy, and is labelled as such, so the final sheet always says how
+each mark was decided.
 
 Prompts and validators live in ``content_marking.py`` beside the markers' own,
 so the adjudicator is held to the same leniency standard by construction; the
@@ -125,7 +126,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--without-adjudicator",
         action="store_true",
-        help="Call no model: settle every disputed criterion by the tie-break policy.",
+        help="Call no model: settle every disputed criterion by the markers' majority or the tie-break policy.",
     )
     parser.add_argument(
         "--warning",
@@ -378,7 +379,7 @@ def adjudicate(
     checkpoint_state: dict[str, Any] | None = None,
 ) -> tuple[dict[int, reconciliation.Resolution], CallOutcome]:
     """Resolutions for every dispute, from the adjudicator where it answered
-    and from the tie-break where it did not."""
+    from the markers' majority or the tie-break where it did not."""
     by_index = {criterion.index: criterion for criterion in disputes}
     resolutions: dict[int, reconciliation.Resolution] = {}
     outcome = CallOutcome()
@@ -422,10 +423,10 @@ def adjudicate(
 
     # Whatever the adjudicator did not settle — nothing, if it was not called
     # or failed outright; a few criteria, if its reply was partly unusable —
-    # falls to the policy, labelled per criterion so the sheet says so.
+    # goes to the majority or the policy, labelled per criterion so the sheet says so.
     for index, criterion in by_index.items():
         if index not in resolutions:
-            resolutions[index] = reconciliation.tie_break_resolution_for(criterion, tie_break)
+            resolutions[index] = reconciliation.unadjudicated_resolution(criterion, tie_break)
     return resolutions, outcome
 
 
@@ -565,8 +566,8 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
     warnings = list(args.warning)
     if reconciled.disputes and not adjudication.ok:
         warnings.append(
-            "The adjudicator did not settle every disputed criterion; "
-            f"the remainder fell to the '{tie_break}' tie-break."
+            "The adjudicator did not settle every disputed criterion; the remainder went "
+            f"to the markers' majority, or on a tie to the '{tie_break}' tie-break."
             + (f" ({adjudication.error})" if adjudication.error else "")
         )
     if feedback_source != "merged":

@@ -2629,7 +2629,7 @@ passed:**
 |---|---|
 | One marker fails after its own retries | Final sheet = the survivor's, verbatim, with `panel.degraded = {reason, effective_mode: "single", marker}`; the step completes; the results view shows a "Single marker only" banner; the next run refreshes it, reusing the good sheet and re-marking only the failed marker |
 | Every marker fails | The step fails, as single mode would |
-| Adjudicator dead / bad JSON after 2 repairs | Each unsettled dispute falls to `tieBreak` (`lenient` = Yes, the rubric's own borderline rule; `strict`; `first_marker`), labelled `tie_break:<policy>` per criterion; feedback falls back to the marker whose verdicts sit closest to the final ones, and the sheet says whose |
+| Adjudicator dead / bad JSON after 2 repairs | Each unsettled dispute goes to a strict majority of the markers when there is one (`majority`; only a panel of three or more can have one), and only a tie falls to `tieBreak` (`lenient` = Yes, the rubric's own borderline rule; `strict`; `first_marker`), labelled `tie_break:<policy>` per criterion; feedback falls back to the marker whose verdicts sit closest to the final ones, and the sheet says whose |
 | A marker sheet from another rubric | `SheetAlignmentError`: the run fails rather than reconcile unrelated criteria item-by-item |
 | Restart mid-panel | Marker sheets on disk are adopted (`marker_sheet_needs_refresh`: well-formed **and** written by the model the marker names — the sheet records the *requested* model id, so the check is exact); a half-finished marker resumes from the assessor's own checkpoint; the adjudicator checkpoints each reply under `.<id>.json.checkpoint.json` and resumes without re-asking |
 | Mode / marker / adjudicator / tie-break changed | `final_sheet_needs_refresh` is mode-aware: a single sheet under panel (and vice versa), a swapped marker key or adjudicator, a degraded sheet, or a tie-break change that actually decided something all refresh; marker sheets are still reused |
@@ -2643,7 +2643,7 @@ model, own pass/fail), `adjudicator` (who, whether called, whether it settled
 everything, `feedback_source`), `agreement` (`total`, `agreed`, `disputed`,
 `percent`, `cohen_kappa` — `null` when undefined, two-rater only —
 `pass_fail_agreed`), `criteria[]` (every vote, every reason, `resolution` ∈
-`agreed | adjudicated | tie_break:<policy> | sole_marker`, `sided_with`,
+`agreed | adjudicated | majority | tie_break:<policy> | sole_marker`, `sided_with`,
 `confidence`), `tie_break`, `degraded`, `warnings`. The API adds
 `outputs.scores.panelArtifacts` (URLs of each marker's sheet and the
 adjudication record) so links stay a deployment concern, not the sheet's. The

@@ -11,6 +11,7 @@ export const RESOLUTION = Object.freeze({
   AGREED: 'agreed',
   ADJUDICATED: 'adjudicated',
   SOLE_MARKER: 'sole_marker',
+  MAJORITY: 'majority',
   TIE_BREAK_PREFIX: 'tie_break:',
 });
 
@@ -37,6 +38,7 @@ export function describeResolution(resolution) {
   if (value === RESOLUTION.AGREED) return { label: 'Markers agreed', tone: 'neutral' };
   if (value === RESOLUTION.ADJUDICATED) return { label: 'Adjudicated', tone: 'attention' };
   if (value === RESOLUTION.SOLE_MARKER) return { label: 'Single marker', tone: 'warning' };
+  if (value === RESOLUTION.MAJORITY) return { label: 'Majority of markers', tone: 'warning' };
   if (value.startsWith(RESOLUTION.TIE_BREAK_PREFIX)) {
     const policy = value.slice(RESOLUTION.TIE_BREAK_PREFIX.length).replace(/_/g, ' ');
     return { label: `Tie-break (${policy})`, tone: 'warning' };
@@ -111,6 +113,7 @@ export function panelReport(scoreReport) {
     warnings: Array.isArray(panel.warnings) ? panel.warnings.map((warning) => String(warning)) : [],
     criteria,
     disputedCount: Array.from(criteria.values()).filter((item) => item.disputed).length,
+    majorityCount: Array.from(criteria.values()).filter((item) => item.resolution === RESOLUTION.MAJORITY).length,
   };
 }
 

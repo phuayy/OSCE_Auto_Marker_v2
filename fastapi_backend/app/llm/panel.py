@@ -42,11 +42,13 @@ class MarkingMode(StrEnum):
 
 
 class TieBreak(StrEnum):
-    """What settles a disputed criterion when the adjudicator cannot answer.
+    """What settles a tied criterion when the adjudicator cannot answer.
 
     ``lenient`` awards the criterion, which is the rubric's own instruction
     for borderline evidence; ``strict`` withholds it; ``first_marker`` keeps
-    whatever the first configured marker said.
+    whatever the first configured marker said. A dispute with a strict
+    majority (three or more markers) goes to the majority whatever the policy;
+    a two-marker dispute is always a tie.
     """
 
     LENIENT = "lenient"
