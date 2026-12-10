@@ -1855,7 +1855,12 @@ exactly that.
   The gauge reads `steps` rather than the scalar `currentStep`/`stepProgress`
   because `PARALLEL_SCORING` runs two branches at once: the bar is the sum of
   completed steps plus each running step's own fraction, so it is monotonic and
-  one branch finishing can never drop it back to a bare "Processing". The
+  one branch finishing can never drop it back to a bare "Processing". A
+  running step with no reading yet counts as zero, not as done: its first
+  reading starts at 0, and crediting it in advance is what used to pull the
+  bar back when that reading arrived. Every state sits on one bar:
+  `assembling` 0.05, `queued` 0.1, and a processing run (either workflow) on a
+  span that starts at 0.15. The
   scalars remain — they are now a *projection* of `steps`, derived in one place
   (`sync_current_step` in [domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py)),
   which is what stops the card ever pairing one step's name with another step's
