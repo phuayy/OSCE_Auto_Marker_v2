@@ -1,4 +1,5 @@
 import { PipelineStep, SessionStatus, StepStatus, Workflow } from './enums.js';
+import { lookupTable } from './lookupTable.js';
 // Stage gauge for in-flight sessions.
 //
 // Lives outside the main component because it is pure: it maps one row of the
@@ -45,7 +46,7 @@ const PIPELINE_SPAN = [PROCESSING_FLOOR, 1];
 // Steps renamed in the backend, old key -> current key. Sessions recorded
 // before the transcription engine became selectable still carry 'whisperx' in
 // their payload, and their cards must keep gauging correctly.
-const LEGACY_STEP_ALIASES = { whisperx: PipelineStep.TRANSCRIPTION };
+const LEGACY_STEP_ALIASES = lookupTable({ whisperx: PipelineStep.TRANSCRIPTION });
 
 // The long workflow's own steps. It never runs the pipeline sequence above —
 // its single job is to split the recording — so it is gauged separately.

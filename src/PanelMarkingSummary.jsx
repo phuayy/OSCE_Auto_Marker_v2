@@ -13,8 +13,9 @@ import React, { useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronUp, FileJson, Users } from 'lucide-react';
 
 import { resolveMediaUrl } from '@/auth';
+import { lookupTable } from '@/lib/lookupTable';
 
-const TONE_CLASSES = Object.freeze({
+const TONE_CLASSES = lookupTable({
   neutral: 'bg-slate-200 text-slate-700',
   attention: 'bg-violet-100 text-violet-800',
   warning: 'bg-amber-100 text-amber-800',

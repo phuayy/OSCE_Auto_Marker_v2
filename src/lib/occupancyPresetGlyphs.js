@@ -1,3 +1,5 @@
+import { lookupTable } from './lookupTable.js';
+
 // Figure layout for the small per-preset diagram in the occupancy-rule
 // picker (see components/OccupancyPresetGlyph.jsx). Kept as data, not JSX, so
 // the scenario each preset draws is a plain, testable fact rather than
@@ -9,7 +11,7 @@
 // frame edge — present for every preset whose `minBoxHeightRatio` is above
 // zero (pair_strict, solo; see fastapi_backend/app/pipeline/person_presets.py),
 // absent for `pair`, which has no gate at all.
-const OCCUPANCY_PRESET_SCENARIOS = {
+const OCCUPANCY_PRESET_SCENARIOS = lookupTable({
   pair: [
     { left: 32, size: 16 },
     { left: 68, size: 16 },
@@ -23,7 +25,7 @@ const OCCUPANCY_PRESET_SCENARIOS = {
     { left: 42, size: 20 },
     { left: 97, size: 16, ghost: true },
   ],
-};
+});
 
 /**
  * The figures to draw for a preset id, or `undefined` for one with no fixed

@@ -22,6 +22,7 @@ import { PageHeader } from '@/components/PageHeader.jsx';
 import { InviteFormSkeleton, LoadingRegion, UserRowsSkeleton } from '@/components/skeletons.jsx';
 import { apiJson } from '@/lib/apiFetch';
 import { UserRole } from '@/lib/enums';
+import { lookupTable } from '@/lib/lookupTable';
 import { roleLabel } from '@/lib/authz';
 import { countActiveAdmins, describeDelivery, describeUserStatus, relativeTime, rowActions } from '@/lib/userAdmin';
 
@@ -38,13 +39,15 @@ import { countActiveAdmins, describeDelivery, describeUserStatus, relativeTime, 
 const FIELD =
   'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 shadow-sm placeholder:text-slate-400 focus:border-cyan-500 focus:outline-none focus:ring-2 focus:ring-cyan-500/30 disabled:opacity-60';
 
+const BANNER_TONES = lookupTable({
+  success: 'border-emerald-200 bg-emerald-50 text-emerald-800',
+  warning: 'border-amber-300 bg-amber-50 text-amber-900',
+  danger: 'border-rose-200 bg-rose-50 text-rose-800',
+  neutral: 'border-slate-200 bg-slate-50 text-slate-700',
+});
+
 function ToneBanner({ tone = 'neutral', title, detail, children }) {
-  const classes = {
-    success: 'border-emerald-200 bg-emerald-50 text-emerald-800',
-    warning: 'border-amber-300 bg-amber-50 text-amber-900',
-    danger: 'border-rose-200 bg-rose-50 text-rose-800',
-    neutral: 'border-slate-200 bg-slate-50 text-slate-700',
-  }[tone];
+  const classes = BANNER_TONES[tone];
   const Icon = tone === 'success' ? CheckCircle2 : AlertCircle;
   return (
     <div role="status" className={`rounded-xl border px-4 py-3 text-sm ${classes}`}>

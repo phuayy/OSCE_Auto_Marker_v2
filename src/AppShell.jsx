@@ -19,6 +19,7 @@ import { SkipToContent } from '@/components/PageHeader.jsx';
 import LoginScreen from '@/LoginScreen.jsx';
 import OSCEAiMarkerMockup from '@/OSCEAiMarkerMockup.jsx';
 import { NotificationToast, useNotifications } from '@/notifications.jsx';
+import { lookupTable } from '@/lib/lookupTable';
 
 // The dashboard is what a logged-in user lands on, so it stays in the entry
 // chunk. The other routes are whole pages reached by a deliberate click —
@@ -39,13 +40,13 @@ const AcceptInviteScreen = lazyComponent(() => import('@/AcceptInviteScreen.jsx'
 const ForgotPasswordScreen = lazyComponent(() => import('@/ForgotPasswordScreen.jsx'));
 const ResetPasswordScreen = lazyComponent(() => import('@/ResetPasswordScreen.jsx'));
 
-const ROUTE_CHUNKS = {
+const ROUTE_CHUNKS = lookupTable({
   rubric: CommunicationRubricPanel,
   analytics: AnalyticsPage,
   settings: SettingsPage,
   users: UsersAdminPage,
   account: AccountPage,
-};
+});
 
 installFetchAuthShim();
 

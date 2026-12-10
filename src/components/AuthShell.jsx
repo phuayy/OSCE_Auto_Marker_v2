@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { Brain, Loader2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
+import { lookupTable } from '@/lib/lookupTable';
 
 // The one deliberately loud surface in the app: the dark, purple→cyan hero
 // that every pre-login screen sits on. It used to be the login screen's own
@@ -76,7 +77,7 @@ export function AuthShell({ title, subtitle, children, footer }) {
   );
 }
 
-const ACCENTS = {
+const ACCENTS = lookupTable({
   cyan: {
     icon: 'group-focus-within:text-cyan-300',
     input: 'focus:border-cyan-400 focus:ring-cyan-400/30',
@@ -85,7 +86,7 @@ const ACCENTS = {
     icon: 'group-focus-within:text-purple-300',
     input: 'focus:border-purple-400 focus:ring-purple-400/30',
   },
-};
+});
 
 /**
  * A labelled input on the dark ground, with a leading icon and an optional
@@ -140,11 +141,11 @@ export function AuthTrailingButton({ className, ...props }) {
   );
 }
 
-const ALERT_TONES = {
+const ALERT_TONES = lookupTable({
   error: 'border-rose-400/40 bg-rose-500/15 text-rose-200',
   success: 'border-emerald-400/40 bg-emerald-500/15 text-emerald-100',
   info: 'border-cyan-400/40 bg-cyan-500/15 text-cyan-100',
-};
+});
 
 /** A message inside the card. `error` is announced as an alert; the rest as status. */
 export function AuthAlert({ tone = 'info', children }) {

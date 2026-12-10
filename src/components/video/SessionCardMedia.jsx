@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge';
 import { formatRuntime } from '@/lib/format';
 import { describeMediaState } from '@/lib/videoMedia';
 import { refreshMediaTicket, useMediaTicket } from '@/lib/useMediaTicket';
+import { lookupTable } from '@/lib/lookupTable';
 
 // The picture, length and conversion state of a session's video, on its card,
 // with a Watch button as soon as a playable source exists — in-flight sessions
@@ -14,7 +15,7 @@ import { refreshMediaTicket, useMediaTicket } from '@/lib/useMediaTicket';
 // them. Nothing is drawn while the file is still being sent from this tab
 // (`uploading`): there is no video on the server to show.
 
-const CHIP_TONE = { checking: 'neutral', converting: 'info', queued: 'neutral', failed: 'danger' };
+const CHIP_TONE = lookupTable({ checking: 'neutral', converting: 'info', queued: 'neutral', failed: 'danger' });
 
 export function SessionCardMedia({ entry, uploading = false, onWatch, onWatchIntent }) {
   const media = describeMediaState(entry);

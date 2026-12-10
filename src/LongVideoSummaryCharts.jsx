@@ -14,13 +14,14 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { groupCriteriaByRubricRevision } from '@/lib/cohortCriteria';
 import { formatScore, isRawScoreDisplay } from '@/lib/scoreDisplay';
 import { useScoreDisplay } from '@/lib/useScoreDisplay';
+import { lookupTable } from '@/lib/lookupTable';
 
-const SCORE_LABEL_COLORS = {
+const SCORE_LABEL_COLORS = lookupTable({
   All: '#16a34a',
   Most: '#22c55e',
   Some: '#f59e0b',
   None: '#ef4444',
-};
+});
 
 function safeNumber(value, fallback = 0) {
   const numeric = Number(value);

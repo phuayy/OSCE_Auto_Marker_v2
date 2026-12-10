@@ -7,6 +7,7 @@
 import { feedbackLines } from './scoreSheet.js';
 import { formatRuntime, parseEvidenceTimestamp } from './format.js';
 import { defaultPassThreshold } from './rubricEditor.js';
+import { lookupTable } from './lookupTable.js';
 
 // A number the sheet stores, or null when it stores none. 0 is a number; null,
 // '' and booleans are not, though Number() would read them as 0 or 1 and `||`
@@ -139,7 +140,7 @@ export function buildCommunicationSummary(communicationPayload, communicationCri
   };
 }
 
-const COMMUNICATION_LABEL_MEANINGS = Object.freeze({
+const COMMUNICATION_LABEL_MEANINGS = lookupTable({
   All: 'Student consistently demonstrated EVERY observable indicator',
   Most: 'Student consistently demonstrated MOST observable indicators',
   Some: 'Student demonstrated ONLY SOME observable indicators',

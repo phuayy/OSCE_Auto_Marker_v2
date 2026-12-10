@@ -20,6 +20,8 @@
 //   #/forgot-password        ask for a reset link by username or email
 //   #/reset-password/<token> choose a new password from an emailed link
 
+import { lookupTable } from './lookupTable.js';
+
 // Views a visitor may open without a session. AppShell renders these instead
 // of the login screen; everything else falls back to it.
 export const PUBLIC_VIEWS = new Set(['acceptInvite', 'forgotPassword', 'resetPassword']);
@@ -28,21 +30,21 @@ export const PUBLIC_VIEWS = new Set(['acceptInvite', 'forgotPassword', 'resetPas
 // dashboard; the API refuses regardless.
 export const ADMIN_VIEWS = new Set(['users']);
 
-const SIMPLE_VIEWS = {
+const SIMPLE_VIEWS = lookupTable({
   rubric: 'rubric',
   analytics: 'analytics',
   settings: 'settings',
   users: 'users',
   account: 'account',
   'forgot-password': 'forgotPassword',
-};
+});
 
-const TOKEN_VIEWS = {
+const TOKEN_VIEWS = lookupTable({
   'accept-invite': 'acceptInvite',
   'reset-password': 'resetPassword',
-};
+});
 
-const TOKEN_SEGMENTS = Object.fromEntries(Object.entries(TOKEN_VIEWS).map(([segment, view]) => [view, segment]));
+const TOKEN_SEGMENTS = lookupTable(Object.fromEntries(Object.entries(TOKEN_VIEWS).map(([segment, view]) => [view, segment])));
 
 export function parseRoute(hash = window.location.hash) {
   const segments = String(hash || '')

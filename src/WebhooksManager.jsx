@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { LoadingRegion, WebhookRowsSkeleton } from '@/components/skeletons.jsx';
 import { apiJson } from '@/lib/apiFetch';
+import { lookupTable } from '@/lib/lookupTable';
 
 // Outbound webhook subscriptions: register an external HTTPS endpoint and the
 // backend POSTs a signed JSON payload to it whenever a notification is raised.
@@ -13,14 +14,14 @@ import { apiJson } from '@/lib/apiFetch';
 // no webhook; these exist to reach systems outside the app — a Slack relay, a
 // departmental dashboard, a marking-records service.
 
-const EVENT_LABELS = {
+const EVENT_LABELS = lookupTable({
   'scoring.completed': 'Scoring complete',
   'split.ready': 'Split ready for review',
   'clips.ready': 'Clips ready',
   'session.failed': 'Processing failed',
   'media.ready': 'Video ready to watch',
   'media.failed': 'Video could not be converted',
-};
+});
 
 function eventLabel(type) {
   return EVENT_LABELS[type] || type;

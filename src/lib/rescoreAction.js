@@ -11,6 +11,7 @@
 
 import { PipelineStep, RescoreCode, ScoringBranch, SessionStatus, StepStatus } from './enums.js';
 import { isLongEntry } from './rerunAction.js';
+import { lookupTable } from './lookupTable.js';
 
 const RESCORABLE_STATUSES = new Set([SessionStatus.COMPLETED, SessionStatus.FAILED, SessionStatus.CANCELLED]);
 
@@ -95,7 +96,7 @@ export function rescorePayload(choice) {
 
 // Words for why a clip was skipped, by the server's stable `code`. A code this
 // build does not know is still counted, just not explained.
-const SKIP_REASONS = Object.freeze({
+const SKIP_REASONS = lookupTable({
   [RescoreCode.NO_TRANSCRIPT]: 'no transcript',
   [RescoreCode.NOT_ASSESSED]: 'not assessed yet',
   [RescoreCode.IN_FLIGHT]: 'still processing',

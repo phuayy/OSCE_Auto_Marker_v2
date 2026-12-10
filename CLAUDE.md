@@ -76,6 +76,7 @@ OSCE-AI-FYP/
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
 │   │   ├── clipAssessments.js  # Clip -> its newest child session, run status, stale-cut flag (pure)
 │   │   ├── coalesce.js         # Single-flight wrapper: a burst of refresh triggers = one run + one catch-up (pure)
+│   │   ├── lookupTable.js      # lookupTable({...}): the null-prototype frozen table every key -> value table is built with (pure)
 │   │   ├── clipExportOutcome.js # What the editor does when an export/recrop job lands (pure)
 │   │   ├── processingStage.js  # Session card's stage gauge, from the projection's `steps` (pure)
 │   │   ├── navigation.js       # parseRoute / buildRoute (hash-based deep links); PUBLIC_VIEWS / ADMIN_VIEWS
@@ -2071,6 +2072,8 @@ directly with its own `body.error ||` fallback — so those screens had no retry
 never reported reachability, and showed a generic message for every FastAPI
 refusal, which answers with `detail`. `test/apiClientCoverage.test.mjs` is a
 structural test that fails if a bare `fetch(` comes back.
+
+**A table answers only for its own keys.** Every key -> value table the browser reads with an outside string (a hash segment, a server status or code, a file's MIME type, a prop) is built by `lookupTable({...})` ([lib/lookupTable.js](src/lib/lookupTable.js)): frozen, no prototype. A plain object literal also answers for `Object.prototype`, so `#/constructor` used to open the `Object` function as a view and a re-score skipped with code `toString` was explained as native code. `test/lookupTables.test.mjs` fails if a module-scope object table is read with a computed key, or an object literal is indexed in place, without it. Function-scope records keyed by server-minted ids are not tables and are not covered.
 
 Credentials are attached in exactly one place: `installFetchAuthShim` patches
 `window.fetch` for `/api/*` and clears the session on a 401, so `apiFetch` and

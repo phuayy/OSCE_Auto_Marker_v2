@@ -15,6 +15,7 @@
 // Framework-free apart from the hook at the bottom, so the phase model can be
 // unit-tested with plain `node --test` (see test/uploadTracking.test.mjs).
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { lookupTable } from './lookupTable.js';
 
 export const UPLOAD_PHASE = {
   // Session reserved, plan received, first byte not yet sent.
@@ -36,11 +37,11 @@ export const ACTIVE_UPLOAD_PHASES = new Set([
   UPLOAD_PHASE.FINALIZING,
 ]);
 
-const PHASE_LABELS = {
+const PHASE_LABELS = lookupTable({
   [UPLOAD_PHASE.PREPARING]: 'Preparing upload',
   [UPLOAD_PHASE.FINALIZING]: 'Finalizing upload',
   [UPLOAD_PHASE.FAILED]: 'Upload failed',
-};
+});
 
 // Fractions for the phases that have no byte count of their own. Both sit
 // inside the transfer's own 0-1 range, not the pipeline's: an upload bar
