@@ -10,7 +10,7 @@ Final-year project (FYP) that automatically marks OSCE (Objective Structured Cli
 
 | Layer | Technology |
 |---|---|
-| Frontend | React 18 + Vite 8 (Rolldown), Tailwind CSS, shadcn/ui, plain JS (no TypeScript) |
+| Frontend | React + Vite 8 (Rolldown), Tailwind CSS, shadcn/ui, plain JS (no TypeScript) |
 | Backend | FastAPI (Python 3.11+), uvicorn, SQLAlchemy async |
 | Databases | One SQLAlchemy async engine (`OrmDatabase`) for everything — sessions, assessments, rubric assets, videos **and** the job queue. `app/database/models.py` is the only schema description; Alembic migrates it. SQLite or PostgreSQL |
 | AI scoring | Pluggable LLM providers behind a router (NVIDIA, OpenAI, Anthropic, DeepSeek, Gemini, OpenRouter) for content + communication; librosa for audio professionalism — all run as **subprocesses** via `scripts/`. Primary and fallback model chosen in Settings, stored in `app_settings`, read live per run |
@@ -1759,7 +1759,8 @@ bare `React.lazy`, because a deployed app needs all three:
 Vendor code is split from application code in
 [vite.config.js](vite.config.js) (Rolldown's `codeSplitting.groups`; Vite 8): React, framer-motion and the
 icon set are their own chunks, so shipping a UI fix does not invalidate the
-~280 kB of dependencies a returning browser already holds.
+dependencies a returning browser already holds. `npm run build` lists every
+chunk with its size.
 
 **The session workspace is the fourth lazy route, and it is the one that pays.**
 The same criterion applies to it as to the other three, only more strongly: a
@@ -1767,45 +1768,51 @@ session *in flight is not enterable at all*, so reaching the workspace is always
 a deliberate second click on a terminal session. Everything only it can show —
 the player, the crop timeline, the four result tabs, the clip-assessment list,
 `LongVideoSummaryCharts`, `PanelMarkingSummary` — now lives under
-[src/workspace/](src/workspace/) and loads with it. Entry chunk: 186 kB
--> 105 kB (53.6 -> 32.1 kB gzipped); the dashboard file, 5,872 -> 3,160 lines.
+[src/workspace/](src/workspace/) and loads with it, out of the entry chunk.
 **That split is a load-time win, not a maintainability one** — line count and
-cyclomatic complexity are different axes, and only one moved: the component
-function itself still measures cyclomatic complexity 101
-(`OSCEAiMarkerMockup.jsx`), `SessionWorkspace.jsx` 94. Splitting either
+cyclomatic complexity are different axes, and only one moved:
+`OSCEAiMarkerMockup` and `SessionWorkspace` are still the two most complex
+functions in `src/` by a wide margin, as
+`npx eslint --rule '{"complexity": ["warn", 50]}' src` shows. Splitting either
 further is a real, separately-scoped refactor (extracting hooks and
 sub-components without changing the upload/session-state behaviour they
 share), not something to fold into an unrelated change — flagged here so it
 is a deliberate choice, not a forgotten one.
 
+Sizes, line counts and complexities are not written down in this file: each is
+owned by the code, and every one once recorded here went stale.
+`npm run build`, `wc -l` and the eslint `complexity` rule measure them on
+demand; `test/docMetrics.test.mjs` refuses a measured number in CLAUDE.md or
+`docs/`.
+
 **The extraction plan, scoped but not yet started** (2026-09-19 architecture
-audit). `OSCEAiMarkerMockup.jsx` is 3,428 lines / 62 `useState` / 20
-`useEffect` today. The state already sorts into six mostly-independent
+audit). Most of `OSCEAiMarkerMockup.jsx`'s state — its `useState` and
+`useRef` cells and the effects over them — sorts into six mostly-independent
 clusters by what they're read/written for — a custom-hooks pass (state +
 effects move to `src/hooks/*.js`, JSX and render structure untouched) can
 pull each out without the render-structure risk a full component split would
 carry:
 
-| Hook | Owns | State it takes with it |
-|---|---|---|
-| `useUploadForm` | The new-session form before a file is sent | `videoFile`, `caseStudyFile`, `uploadFlow`, `segmentationMethod`, `segmentationPresets`, `segmentationPreset`, `customOccupancy`, `regionFocus`, `sessionNameInput`, `showConfirmStart`, `corpora`, `selectedCorpusId`, `showCorpusManager`, `videoInputRef`, `caseStudyInputRef` |
-| `useSessionIndex` | The dashboard list: fetch, page, coalesced refresh | `sessionIndex`, `sessionIndexLoading`, `hasMoreSessions`, `sessionPageCountRef`, `hasLoadedSessionIndex`, `sessionIndexError`, `sessionNameDrafts`, `renamingSessionId`, `deletingSessionId`, `rerunningSessionId`, `startingSessionId`, `sessionIndexRequestSeqRef`, `refreshSessionIndexRef`, `hasInFlightSessions` |
-| `useUploadTransfer` | An in-flight upload's own phase/overlay, independent of `uploadTracker` itself | `isUploading`, `uploadOverlayDismissed`, `activeUploadSessionIdRef`, `runtimeSeconds` |
-| `useOpenSession` | Loading/closing the workspace payload for one session | `session`, `transcript`, `scoreReport`, `communicationScores`, `audioProfessionalism`, `audioProfLoadError`, `isLoadingWorkspace`, `workspaceLoad`, `workspaceLoadRef`, `showWorkspace`, `parentSessionSnapshot`, `error`, `notice` |
-| `useManualTimelineEditor` | The crop timeline's own draft/drag state (stays owned by the dashboard per the rule below, just moved) | `localVideoUrl`, `activeSegmentId`, `selectedClipId`, `videoDurationSeconds`, `isRecropping`, `cropDraft`, `manualSegmentCount`, `manualBoundaries`, `manualLabels`, `manualSegmentKinds`, `timelineMenu`, `draggingBoundaryIndex`, `isSavingManualSegments`, `currentVideoTime`, `renamingClipId`, plus the six timeline/video refs |
-| `useClipAssessments` | Clip list derivations + per-clip run/export state | `clipAssessmentRuns`, `selectedClipAssessmentIds`, `isQueueingSelectedClips`, `clipSummaries`, `isLoadingClipSummaries`, `awaitingClipExportFor`, `clipExportJustFinished`, `clipExportWasWatchedRef`, plus the `videoClips`/`clipAssessmentIndex`/`selectedClip`/etc. `useMemo`s |
+| Hook | Owns |
+|---|---|
+| `useUploadForm` | The new-session form before a file is sent: the chosen files, the workflow and segmentation options (preset, custom occupancy, region focus), the corpus, the session name, single vs. batch mode, the confirm-start dialog and why Start is blocked |
+| `useSessionIndex` | The dashboard list: fetch, paging, filter, coalesced refresh, row selection, and each row's own action in flight (rename, delete, re-run, re-score, start, watch) |
+| `useUploadTransfer` | An in-flight upload's own phase/overlay, independent of `uploadTracker` itself: whether one is running, the overlay's dismissal, its session id, elapsed time |
+| `useOpenSession` | Loading/closing the workspace payload for one session: the document, its transcript and score sheets, the workspace placeholder, a clip child's parent snapshot, error and notice |
+| `useManualTimelineEditor` | The crop timeline's own draft/drag state (stays owned by the dashboard per the rule below, just moved): separators, labels, kinds, the drag, the context menu, the player's position and duration, recrop and playable-copy requests, and the timeline/video refs |
+| `useClipAssessments` | Clip list derivations + per-clip run/export state: run rows, the selection, cohort summaries, the export watch, and the `videoClips` / `clipAssessmentIndex` / `selectedClip` memos |
 
 Two rules carry over unchanged from the workspace split, because the same
 reasons apply: **the dashboard still owns session state** — nothing above
-moves ownership to a child component, only out of the 3,428-line function and
+moves ownership to a child component, only out of the component function and
 into a hook the component calls, so the write-then-refetch contract in
 "Session write contract" is untouched — and each hook is a plain function of
 its inputs/outputs (return a bundle, the way `manualTimeline` and
 `clipSplitterSharedProps` already travel as bundles today), so
 `test/bundleSplit.test.mjs`-style structural tests can pin what each hook is
-and is not allowed to import. Expect the six to land at cyclomatic complexity
-101 minus roughly what each table row's effects/handlers account for, not
-zero — the JSX itself, and the handlers only JSX calls, stay in the
+and is not allowed to import. Expect the component's complexity to fall by
+roughly what each table row's effects/handlers account for, not to zero — the
+JSX itself, and the handlers only JSX calls, stay in the
 component. Do this as its own branch with its own manual browser pass (the
 form, the dashboard list, opening/closing a session, the timeline editor, a
 clip run) before merging, the same bar "For UI or frontend changes" already
