@@ -582,7 +582,10 @@ class JobRecord(Base):
     job document the API hands to the browser and writes onto ``session.job``,
     they are compared and ordered as strings, and the rows already on disk hold
     text. Modelling them as text keeps this a pure refactor with no data
-    migration; ``app/core/utils.utc_now_iso`` is the single producer.
+    migration. String order is time order only because every value has one
+    width: ``YYYY-MM-DDTHH:MM:SS.ffffffZ`` (``app.core.utils.fixed_utc_iso``,
+    which ``utc_now_iso`` uses; ``JobRepository`` normalises whatever a caller
+    hands it, and revision 0019 rewrote the rows written before).
     """
 
     __tablename__ = "jobs"

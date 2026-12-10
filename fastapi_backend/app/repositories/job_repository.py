@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError
 from app.core.json_utils import read_json_file
-from app.core.utils import utc_now_iso
+from app.core.utils import fixed_utc_iso, normalize_utc_iso, utc_now_iso
 from app.database.models import JobAttemptRecord, JobEventRecord, JobRecord, SessionRecord
 from app.database.orm import OrmDatabase
 from app.domain.sessions import ensure_source_video_kept
@@ -94,8 +94,11 @@ class JobRepository:
       second worker's matches nothing. That is what makes the claim atomic on
       SQLite and PostgreSQL alike without either a lock table or
       ``SELECT FOR UPDATE``.
-    * **Timestamps are ISO-8601 UTC text.** They are compared and ordered as
-      strings and travel to the browser as-is; see ``JobRecord``.
+    * **Timestamps are fixed-width ISO-8601 UTC text**
+      (``YYYY-MM-DDTHH:MM:SS.ffffffZ``, ``app.core.utils.fixed_utc_iso``).
+      They are compared and ordered as strings and travel to the browser
+      as-is, which is sound only because every value has the one width;
+      see ``JobRecord``.
 
     Every method here that reads a row and then writes it back inside the same
     ``transaction()`` calls :meth:`OrmDatabase.ensure_write_locked` as its
@@ -879,11 +882,10 @@ def _unclaimed(row: JobRecord) -> JobClaim:
 
 
 def _iso_seconds_ago(seconds: int) -> str:
-    """A UTC timestamp ``seconds`` in the past, formatted exactly like
-    :func:`utc_now_iso` — this table's timestamps are ISO-8601 UTC text,
-    compared and ordered as strings (see the module docstring), so a cutoff
-    for that comparison must share its precision and format."""
-    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+    """A UTC timestamp ``seconds`` in the past, in the one fixed-width form
+    every stored job timestamp has (see the module docstring), so comparing it
+    with ``locked_at`` as strings compares instants."""
+    return fixed_utc_iso(datetime.now(timezone.utc) - timedelta(seconds=seconds))
 
 
 def _queued_in_order():
@@ -918,9 +920,14 @@ def _to_job_dict(row: JobRecord) -> dict[str, Any]:
 
 
 def _columns_from_job_dict(job: dict[str, Any]) -> dict[str, Any]:
-    """Column values for one job, defaulting the fields a caller may omit."""
-    updated_at = str(job.get("updatedAt") or "") or utc_now_iso()
-    created_at = str(job.get("createdAt") or "") or updated_at
+    """Column values for one job, defaulting the fields a caller may omit.
+
+    Every timestamp is rewritten in the fixed-width form (``normalize_utc_iso``)
+    whatever width or offset the caller's document spelled it in, a legacy job
+    file included; a value that is not a timestamp counts as absent.
+    """
+    updated_at = normalize_utc_iso(job.get("updatedAt")) or utc_now_iso()
+    created_at = normalize_utc_iso(job.get("createdAt")) or updated_at
     payload = job.get("payload")
     return {
         "id": str(job["id"]),
@@ -932,12 +939,12 @@ def _columns_from_job_dict(job: dict[str, Any]) -> dict[str, Any]:
         "payload_json": _dump_json(payload if isinstance(payload, dict) else {}),
         "error": str(job["error"]) if job.get("error") else None,
         "created_at": created_at,
-        "queued_at": str(job["queuedAt"]) if job.get("queuedAt") else None,
-        "started_at": str(job["startedAt"]) if job.get("startedAt") else None,
-        "ended_at": str(job["endedAt"]) if job.get("endedAt") else None,
-        "requeued_at": str(job["requeuedAt"]) if job.get("requeuedAt") else None,
+        "queued_at": normalize_utc_iso(job.get("queuedAt")),
+        "started_at": normalize_utc_iso(job.get("startedAt")),
+        "ended_at": normalize_utc_iso(job.get("endedAt")),
+        "requeued_at": normalize_utc_iso(job.get("requeuedAt")),
         "locked_by": str(job["lockedBy"]) if job.get("lockedBy") else None,
-        "locked_at": str(job["lockedAt"]) if job.get("lockedAt") else None,
+        "locked_at": normalize_utc_iso(job.get("lockedAt")),
         "updated_at": updated_at,
     }
 

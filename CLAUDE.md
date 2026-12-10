@@ -112,7 +112,8 @@ OSCE-AI-FYP/
 │   │       ├── 0012_upload_records.py           # UploadRecord table (see Session storage lifecycle contracts)
 │   │       ├── 0013_upload_admission_index.py   # index behind require_expensive_operation's admission query
 │   │       ├── 0017_communication_rubric_versions.py # the communication rubric's version history (one active row)
-│   │       └── 0018_sessions_name_key.py        # sessions.name_key + unique index; dedupes legacy names (oldest keeps)
+│   │       ├── 0018_sessions_name_key.py        # sessions.name_key + unique index; dedupes legacy names (oldest keeps)
+│   │       └── 0019_fixed_width_job_timestamps.py # job timestamps rewritten as fixed-width text (data only)
 │   └── app/
 │       ├── main.py             # FastAPI app, middleware, startup/shutdown
 │       ├── core/
@@ -869,9 +870,15 @@ depends on it:
   `UPDATE … WHERE status = 'queued'` matches the row owns the job; a second
   worker's matches nothing. That is what makes `claim_queued` atomic on both
   backends without a lock table or `SELECT … FOR UPDATE`.
-* **Job timestamps are ISO-8601 UTC text**, not `DateTime` like every other
-  model. They are the job document the browser reads and `session.job` stores,
-  they sort as strings, and the rows on disk already hold text.
+* **Job timestamps are fixed-width ISO-8601 UTC text**
+  (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), not `DateTime` like every other model.
+  They are the job document the browser reads and `session.job` stores, they
+  sort as strings, and the rows on disk already hold text. String order is
+  time order only at one width: `isoformat()` drops the fraction on a whole
+  second, and `…05Z` sorts after `…05.750000Z`. So `utc_now_iso` and the
+  reaper's cutoff both format through `core.utils.fixed_utc_iso`,
+  `JobRepository` normalises any timestamp a caller hands it (a legacy job
+  file included), and revision `0019` rewrote the rows written before.
 
 **Every read-then-write transaction takes SQLite's write lock before it reads.**
 `claim_queued`, `_finish` (`mark_succeeded` / `mark_failed` / `mark_cancelled`),
