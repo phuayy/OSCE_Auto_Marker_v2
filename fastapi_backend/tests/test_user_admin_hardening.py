@@ -4,6 +4,7 @@ and a bootstrap password held to the password policy."""
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from dataclasses import replace
 from pathlib import Path
@@ -115,6 +116,97 @@ def test_reset_request_never_waits_on_mail_for_a_known_or_unknown_identifier(tmp
     asyncio.run(scenario())
     assert [m.to for m in mailer.sent] == [MARKER_EMAIL]
     assert mailer.last_link().startswith("http://localhost:5173/#/reset-password/")
+
+
+async def _post_until_answered(app, path: str, body: dict) -> tuple[int, bytes, asyncio.Task]:
+    """Drive one ASGI request and return once its last body byte is sent, with
+    the app call still running: what the client sees, not when the app is done."""
+    raw = json.dumps(body).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"testserver"),
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(raw)).encode()),
+        ],
+        "client": ("203.0.113.9", 5000),
+        "server": ("testserver", 80),
+    }
+    request_read = False
+    never = asyncio.Event()
+    answered = asyncio.Event()
+    status: list[int] = []
+    chunks: list[bytes] = []
+
+    async def receive():
+        nonlocal request_read
+        if not request_read:
+            request_read = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+        await never.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            status.append(message["status"])
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+            if not message.get("more_body", False):
+                answered.set()
+
+    call = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(answered.wait(), timeout=5)
+    return status[0], b"".join(chunks), call
+
+
+def test_the_reset_answer_leaves_before_anything_about_the_identifier_is_done(tmp_path) -> None:
+    """L1: nothing that depends on the identifier (the lookup, the token, the
+    mail) may run before the answer is sent, or its cost is a timing oracle for
+    which addresses have accounts. With the account store and the relay both
+    held shut, the answer still goes out, the same for a known and an unknown address."""
+    client = build_test_client(tmp_path)
+    _activate_marker(client, _token(client))
+    mailer = GatedEmailSender()
+    _swap_mailer(client, mailer)
+    service = client.app.state.container.user_admin
+    store_open = asyncio.Event()
+    looked_up: list[str] = []
+    find_by_login = service.repository.find_by_login
+
+    async def held_lookup(identifier):
+        await store_open.wait()
+        looked_up.append(identifier)
+        return await find_by_login(identifier)
+
+    service.repository.find_by_login = held_lookup
+
+    async def scenario():
+        answers, calls = [], []
+        for identifier in (MARKER_EMAIL, "nobody@example.edu"):
+            status, body, call = await _post_until_answered(
+                client.app, "/api/auth/password-reset/request", {"identifier": identifier}
+            )
+            answers.append((status, json.loads(body)))
+            calls.append(call)
+        looked_up_before_answering = list(looked_up)
+        store_open.set()
+        mailer.gate.set()
+        await asyncio.gather(*calls)
+        await service.drain()
+        return answers, looked_up_before_answering
+
+    (known, unknown), looked_up_before_answering = asyncio.run(scenario())
+    assert known[0] == unknown[0] == 200 and known[1] == unknown[1]
+    assert looked_up_before_answering == [], "the answer waited on the account lookup"
+    assert [m.to for m in mailer.sent] == [MARKER_EMAIL]
 
 
 def test_a_reset_mail_failure_is_logged_not_raised(tmp_path, caplog) -> None:
