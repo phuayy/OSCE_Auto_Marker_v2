@@ -287,6 +287,40 @@ def test_without_adjudicator_calls_no_model_and_records_the_configured_warnings(
     assert "Adjudicator deepseek has no API key here." in final["panel"]["warnings"]
 
 
+def test_without_an_adjudicator_a_majority_of_markers_decides_not_the_tie_break(tmp_path: Path, adjudicator) -> None:
+    # Two of three markers found no evidence for the critical criterion. That is
+    # not borderline evidence, so the lenient policy must not award it over them.
+    paths = write_inputs(tmp_path, {
+        "a__m": marker_sheet(["Yes", "Yes", "No"], provider="a", model="m"),
+        "b__m": marker_sheet(["No", "Yes", "Yes"], provider="b", model="m"),
+        "c__m": marker_sheet(["No", "Yes", "Yes"], provider="c", model="m"),
+    })
+
+    adjudicator["run_panel"](args_for(adjudicator, paths, "a__m", "b__m", "c__m"), None)
+
+    final, _record = final_and_record(paths)
+    assert [item["value"] for item in final["criteria"]] == ["No", "Yes", "Yes"]
+    assert final["scoring_summary"]["pass_fail"] == "Fail"
+    assert final["panel"]["criteria"][0]["resolution"] == "majority"
+    assert final["panel"]["criteria"][2]["resolution"] == "majority"
+    assert final["panel"]["criteria"][0]["sided_with"] in {1, 2}
+
+
+def test_a_strict_tie_break_does_not_withhold_what_a_majority_awarded(tmp_path: Path, adjudicator) -> None:
+    paths = write_inputs(tmp_path, {
+        "a__m": marker_sheet(["No", "Yes", "Yes"], provider="a", model="m"),
+        "b__m": marker_sheet(["Yes", "Yes", "Yes"], provider="b", model="m"),
+        "c__m": marker_sheet(["Yes", "Yes", "Yes"], provider="c", model="m"),
+    })
+
+    adjudicator["run_panel"](args_for(adjudicator, paths, "a__m", "b__m", "c__m", tie_break="strict"), None)
+
+    final, _record = final_and_record(paths)
+    assert final["criteria"][0]["value"] == "Yes"
+    assert final["scoring_summary"]["pass_fail"] == "Pass"
+    assert final["panel"]["criteria"][0]["resolution"] == "majority"
+
+
 def test_a_sheet_from_another_rubric_fails_the_run_instead_of_being_reconciled(tmp_path: Path, adjudicator) -> None:
     wrong = marker_sheet(["Yes", "Yes", "Yes"], provider="b", model="m")
     wrong["criteria"][1]["label"] = "Asks about smoking"

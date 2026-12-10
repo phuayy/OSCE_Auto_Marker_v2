@@ -33,34 +33,29 @@ export function formatRuntime(secondsInput) {
   return `${minutes}:${String(seconds).padStart(2, '0')}`;
 }
 
+// [H:]MM:SS[.fraction]: a leading field of one to three digits, later fields
+// 00-59, and no match that starts or ends against a digit or a colon. The same
+// expression is EVIDENCE_TIMESTAMP_PATTERN in fastapi_backend/app/core/scorer_utils.py;
+// both are pinned to test/fixtures/evidence_timestamps.json.
+const EVIDENCE_TIMESTAMP_PATTERN =
+  /(?:^|[^\d:])(?:(\d{1,3}):([0-5]\d):([0-5]\d)|(\d{1,3}):([0-5]\d))(?:[.,](\d+))?(?![\d:])/;
+
 export function parseEvidenceTimestamp(value) {
   if (typeof value === 'number' && Number.isFinite(value)) {
     return value;
   }
 
-  const text = String(value || '').trim();
-  if (!text) {
+  const match = String(value || '').match(EVIDENCE_TIMESTAMP_PATTERN);
+  if (!match) {
     return null;
   }
 
-  const hmsMatch = text.match(/(\d{1,2}):(\d{2}):(\d{2})(?:[.,](\d{1,3}))?/);
-  if (hmsMatch) {
-    const hours = Number(hmsMatch[1]);
-    const minutes = Number(hmsMatch[2]);
-    const seconds = Number(hmsMatch[3]);
-    const millis = Number(hmsMatch[4] || 0);
-    return hours * 3600 + minutes * 60 + seconds + millis / 1000;
-  }
-
-  const msMatch = text.match(/(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?/);
-  if (msMatch) {
-    const minutes = Number(msMatch[1]);
-    const seconds = Number(msMatch[2]);
-    const millis = Number(msMatch[3] || 0);
-    return minutes * 60 + seconds + millis / 1000;
-  }
-
-  return null;
+  const [, hours, minutes, seconds, shortMinutes, shortSeconds, fraction] = match;
+  const whole =
+    hours === undefined
+      ? Number(shortMinutes) * 60 + Number(shortSeconds)
+      : Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds);
+  return whole + Number(`0.${fraction ?? '0'}`);
 }
 
 export function formatMetricValue(value, digits = 2) {

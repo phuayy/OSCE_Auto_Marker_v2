@@ -706,13 +706,14 @@ def test_video_retention_sweep_purges_only_sessions_past_the_window(tmp_path) ->
             }
         )
         # An old *child* session must never be picked up directly — its parent
-        # (not present here) would own that decision.
+        # (not present here) would own that decision. (A child of "sweep-old"
+        # would be purged with it: its video is the recording's clip.)
         await container.sessions.write(
             {
                 "id": "sweep-old-child",
                 "name": "Old child",
                 "status": "completed",
-                "parentSessionId": "sweep-old",
+                "parentSessionId": "sweep-absent-parent",
                 "createdAt": "2020-01-01T00:00:00Z",
                 "files": {"video": {"fileName": "child.mp4", "absolutePath": str(child_video)}},
                 "outputs": {},

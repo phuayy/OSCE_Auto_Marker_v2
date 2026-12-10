@@ -523,12 +523,12 @@ class Settings:
     # A session's stored video is the one artifact that both fills a disk
     # (see storage/output/ growth) and carries a student's face and voice —
     # everything else a run produces (transcript, scores, feedback) is text.
-    # This deletes only that file, past this many days since the session was
+    # This deletes only that footage (the upload, its playable copy and poster, and a long recording's exported clips), past this many days since the session was
     # created; the assessment record it produced is kept indefinitely, so a
     # deployment never loses the marks over a recording it was never asked to
-    # keep forever. Applies to top-level sessions only — a clip-assessment
-    # child's own "video" is its parent's exported clip, not a file it owns
-    # (see SessionMaintenanceService._delete_artifacts). 0 disables retention
+    # keep forever. Applies to top-level sessions; a clip-assessment
+    # child's video is its parent's exported clip, so it is retired with its
+    # parent's purge. 0 disables retention
     # outright, matching job_reaper_interval_seconds's convention.
     session_video_retention_days: int = read_int_env("SESSION_VIDEO_RETENTION_DAYS", 365)
     # How often the retention sweep runs. Deletion is not time-critical, so

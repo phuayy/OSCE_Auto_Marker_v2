@@ -1220,6 +1220,9 @@ class ClipService:
         # clip gets the 400 that names it, not a 500 about the queue.
         if self.jobs is None:
             raise RuntimeError("Durable job queue is not configured for clip assessment.")
+        # A clip is footage of the recording: once retention has claimed the
+        # recording's video, its clips went with it.
+        ensure_source_video_kept(parent_session)
         clip_path = existing_file(clip)
         if clip_path is None:
             raise AppError(
@@ -1285,6 +1288,19 @@ class ClipService:
         # Born ``queued`` so the child is gated from its first moment.
         clip_session["status"] = SessionStatus.QUEUED
         await self.sessions.create_named(clip_session)
+        # Read the recording again now that the child exists. The retention
+        # purge claims the recording and only then looks for its children, so
+        # either it sees this (queued) child and backs off, or this read sees
+        # its claim and the child is never queued against a deleted clip.
+        try:
+            ensure_source_video_kept(await self.sessions.read(session_id))
+        except AppError as refusal:
+            message = str(refusal)
+            await self.sessions.update(
+                new_session_id,
+                lambda current: fail_session(current, message, expected_status=SessionStatus.QUEUED),
+            )
+            raise
         job = await self.jobs.enqueue(
             new_session_id,
             TaskType.PROCESS_SESSION,
@@ -1385,6 +1401,9 @@ class ClipService:
         }
 
         def adopt_current_cut(current: dict[str, Any]) -> Any:
+            # Atomic with the retention purge's claim on this child's video:
+            # repointing a claimed record would drop its ``purgedAt``.
+            ensure_source_video_kept(current)
             current.setdefault("files", {})["video"] = video_meta
             current["clipSource"] = clip_source
             return None

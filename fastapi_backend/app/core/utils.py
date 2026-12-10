@@ -9,7 +9,27 @@ from uuid import uuid4
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    """Now as fixed-width ISO-8601 UTC text; see :func:`fixed_utc_iso`."""
+    return fixed_utc_iso(datetime.now(timezone.utc))
+
+
+def fixed_utc_iso(value: datetime) -> str:
+    """``value`` as ``YYYY-MM-DDTHH:MM:SS.ffffffZ``: UTC, always 27 characters.
+
+    One width is what lets text of this form be ordered and compared as
+    strings (the ``jobs`` tables store and sort it that way). ``isoformat()``
+    alone drops the fraction on a whole second, and ``…05Z`` sorts after
+    ``…05.750000Z``. A naive value is read as UTC, as in :func:`utc_iso`.
+    """
+    aware = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return aware.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def normalize_utc_iso(value: object) -> str | None:
+    """ISO-8601 text in any width or offset, rewritten as :func:`fixed_utc_iso`;
+    ``None`` when ``value`` is empty or not a timestamp."""
+    parsed = parse_iso(value)
+    return fixed_utc_iso(parsed) if parsed is not None else None
 
 
 def utc_iso(value: datetime) -> str:

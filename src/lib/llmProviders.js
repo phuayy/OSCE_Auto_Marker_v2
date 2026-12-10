@@ -6,6 +6,7 @@
 // what to render or what to send lives here, separately from the components,
 // so it is unit-testable (see test/llmProviders.test.mjs).
 import { MarkingMode, TieBreak } from './enums.js';
+import { lookupTable } from './lookupTable.js';
 
 export { MarkingMode, TieBreak };
 
@@ -285,7 +286,7 @@ export const NO_ADJUDICATOR = '';
 
 export const MIN_PANEL_MARKERS = 2;
 
-export const TIE_BREAK_LABELS = Object.freeze({
+export const TIE_BREAK_LABELS = lookupTable({
   [TieBreak.LENIENT]: 'Lenient — award the criterion (the rubric’s own rule for borderline evidence)',
   [TieBreak.STRICT]: 'Strict — withhold the criterion',
   [TieBreak.FIRST_MARKER]: 'First marker — keep what marker 1 said',

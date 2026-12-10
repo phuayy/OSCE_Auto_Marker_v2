@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.core.scorer_utils import format_timestamp_seconds, normalize_timestamp
+from app.core.scorer_utils import evidence_timestamp_seconds, format_timestamp_seconds
 from app.llm.panel import TieBreak
 
 YES = "Yes"
@@ -41,6 +41,9 @@ MARKING_MODE_PANEL = "panel"
 RESOLUTION_AGREED = "agreed"
 RESOLUTION_ADJUDICATED = "adjudicated"
 RESOLUTION_TIE_BREAK_PREFIX = "tie_break:"
+# No adjudicator answered and a strict majority of the markers decided, which
+# only a panel of three or more can have.
+RESOLUTION_MAJORITY = "majority"
 # The one marker still standing decided everything — a degraded panel.
 RESOLUTION_SOLE_MARKER = "sole_marker"
 
@@ -332,9 +335,17 @@ def agreement_summary(
     }
 
 
-def apply_tie_break(criterion: AlignedCriterion, policy: TieBreak | str) -> str:
-    """The value a disputed criterion takes when no adjudicator can decide it."""
-    policy = TieBreak(str(policy))
+def _majority_value(criterion: AlignedCriterion) -> str | None:
+    """The value a strict majority of the markers gave, or ``None`` on a tie."""
+    yes = sum(1 for value in criterion.values if value == YES)
+    no = len(criterion.values) - yes
+    if yes == no:
+        return None
+    return YES if yes > no else NO
+
+
+def _tie_break_value(criterion: AlignedCriterion, policy: TieBreak) -> str:
+    """The value the policy gives a tied criterion no adjudicator decided."""
     if policy is TieBreak.LENIENT:
         return YES
     if policy is TieBreak.STRICT:
@@ -356,14 +367,6 @@ def shuffled_order(seed: str, count: int) -> tuple[int, ...]:
     return tuple(order)
 
 
-def timestamp_to_seconds(value: Any) -> float | None:
-    normalised = normalize_timestamp(value)
-    if normalised is None:
-        return None
-    hours, minutes, seconds = (int(part) for part in normalised.split(":"))
-    return float(hours * 3600 + minutes * 60 + seconds)
-
-
 def transcript_window(
     transcript: Mapping[str, Any],
     timestamp: Any,
@@ -377,7 +380,7 @@ def transcript_window(
     Empty when the timestamp is missing or nothing was said in the window: the
     adjudicator is told so rather than shown an unrelated stretch of dialogue.
     """
-    centre = timestamp_to_seconds(timestamp)
+    centre = evidence_timestamp_seconds(timestamp)
     if centre is None:
         return ""
     low, high = max(0.0, centre - seconds), centre + seconds
@@ -435,22 +438,41 @@ class Resolution:
     confidence: float | None = None
 
 
-def tie_break_resolution_for(criterion: AlignedCriterion, policy: TieBreak | str) -> Resolution:
-    value = apply_tie_break(criterion, policy)
+def unadjudicated_resolution(criterion: AlignedCriterion, policy: TieBreak | str) -> Resolution:
+    """How a dispute no adjudicator decided is settled, in code.
+
+    A strict majority of the markers decides, and the policy breaks only a tie.
+    Every marker already applied the rubric's leniency, so a dispute most of
+    them marked one way is not borderline, and a policy that ignored the count
+    would let one marker overrule the rest.
+    """
+    majority = _majority_value(criterion)
+    if majority is not None:
+        value = majority
+        resolution = RESOLUTION_MAJORITY
+        agreeing = sum(1 for item in criterion.values if item == value)
+        reason = (
+            f"Markers disagreed and no adjudication was available; settled by the "
+            f"majority ({agreeing} of {len(criterion.values)} markers)."
+        )
+    else:
+        policy_name = TieBreak(str(policy))
+        value = _tie_break_value(criterion, policy_name)
+        resolution = tie_break_resolution(policy_name)
+        reason = (
+            f"Markers disagreed and no adjudication was available; settled by the "
+            f"'{policy_name}' tie-break policy."
+        )
     # Reuse the evidence of a marker that voted this way, if one did — the
     # final sheet then still points at a moment in the recording.
     supporting = [vote for vote in criterion.votes if vote.value == value]
     cited = next((vote for vote in supporting if vote.cites_evidence), supporting[0] if supporting else None)
-    policy_name = TieBreak(str(policy))
     return Resolution(
         index=criterion.index,
         value=value,
-        resolution=tie_break_resolution(policy_name),
+        resolution=resolution,
         timestamp=cited.timestamp if cited else UNKNOWN_TIMESTAMP,
-        reason=(
-            f"Markers disagreed and no adjudication was available; settled by the "
-            f"'{policy_name}' tie-break policy."
-        ),
+        reason=reason,
         sided_with=next(
             (position for position, vote in enumerate(criterion.votes) if vote is cited), None
         ),
@@ -595,6 +617,7 @@ __all__ = [
     "PANEL_BLOCK_SCHEMA",
     "RESOLUTION_ADJUDICATED",
     "RESOLUTION_AGREED",
+    "RESOLUTION_MAJORITY",
     "RESOLUTION_SOLE_MARKER",
     "RESOLUTION_TIE_BREAK_PREFIX",
     "UNKNOWN_TIMESTAMP",
@@ -607,7 +630,6 @@ __all__ = [
     "SheetAlignmentError",
     "agreement_summary",
     "align_sheets",
-    "apply_tie_break",
     "build_final_criteria",
     "build_panel_block",
     "build_panel_criteria",
@@ -620,7 +642,6 @@ __all__ = [
     "reconcile",
     "shuffled_order",
     "tie_break_resolution",
-    "tie_break_resolution_for",
-    "timestamp_to_seconds",
     "transcript_window",
+    "unadjudicated_resolution",
 ]

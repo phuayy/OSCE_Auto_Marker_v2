@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { cn } from '@/lib/utils';
+import { lookupTable } from '@/lib/lookupTable';
 
 // A modal surface: backdrop, centred panel, the dialog semantics, Escape,
 // focus moved in on open and handed back on close, and Tab kept inside.
@@ -15,6 +16,8 @@ import { cn } from '@/lib/utils';
 // one, the panel itself takes focus so the announcement still happens.
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+const WIDTHS = lookupTable({ sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-xl' });
 
 export function Modal({
   open = true,
@@ -70,7 +73,7 @@ export function Modal({
 
   if (!open) return null;
 
-  const width = { sm: 'max-w-sm', md: 'max-w-md', lg: 'max-w-lg', xl: 'max-w-xl' }[size] || 'max-w-md';
+  const width = WIDTHS[size] || WIDTHS.md;
 
   return (
     <motion.div

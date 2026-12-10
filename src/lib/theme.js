@@ -16,6 +16,8 @@
 // should do: a user on `system` who sees dark and clicks wants light, now,
 // not "whatever the OS says next".
 
+import { lookupTable } from './lookupTable.js';
+
 export const THEME_STORAGE_KEY = 'osce-ai-marker:theme';
 export const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
 /** The class on <html> that selects the dark ramp; tailwind.palette.js declares it. */
@@ -50,7 +52,7 @@ export function oppositeTheme(theme) {
   return theme === Theme.DARK ? Theme.LIGHT : Theme.DARK;
 }
 
-const DESCRIPTIONS = Object.freeze({
+const DESCRIPTIONS = lookupTable({
   [ThemePreference.SYSTEM]: Object.freeze({
     label: 'System',
     description: 'Follows the light or dark setting of this device, and changes with it.',

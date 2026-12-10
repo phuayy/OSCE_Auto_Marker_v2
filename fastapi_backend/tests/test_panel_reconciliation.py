@@ -126,8 +126,7 @@ def test_tie_break_policies(policy: TieBreak, expected: str) -> None:
     aligned = r.align_sheets([sheet("a", ["No", "Yes", "Yes"]), sheet("b", ["Yes", "Yes", "Yes"])], RUBRIC)
     dispute = aligned[0]
 
-    assert r.apply_tie_break(dispute, policy) == expected
-    resolution = r.tie_break_resolution_for(dispute, policy)
+    resolution = r.unadjudicated_resolution(dispute, policy)
     assert resolution.value == expected
     assert resolution.resolution == f"tie_break:{policy}"
     assert r.is_tie_break_resolution(resolution.resolution)
@@ -135,6 +134,41 @@ def test_tie_break_policies(policy: TieBreak, expected: str) -> None:
     voter = 1 if expected == "Yes" else 0
     assert resolution.sided_with == voter
     assert resolution.timestamp == "00:00:10"
+
+
+@pytest.mark.parametrize("policy", list(TieBreak))
+@pytest.mark.parametrize(
+    ("votes", "expected"),
+    [(["Yes", "No", "No"], "No"), (["No", "Yes", "Yes"], "Yes"), (["No", "No", "No", "Yes", "No"], "No")],
+)
+def test_without_an_adjudicator_a_majority_decides_whatever_the_policy(
+    policy: TieBreak, votes: list[str], expected: str
+) -> None:
+    sheets = [sheet(f"m{position}", [vote, "Yes", "Yes"]) for position, vote in enumerate(votes)]
+    dispute = r.align_sheets(sheets, RUBRIC)[0]
+    assert dispute.is_critical and not dispute.unanimous
+
+    resolution = r.unadjudicated_resolution(dispute, policy)
+
+    assert resolution.value == expected
+    assert resolution.resolution == "majority"
+    assert not r.is_tie_break_resolution(resolution.resolution)
+    assert votes[resolution.sided_with] == expected
+    assert resolution.timestamp == "00:00:10"
+
+
+@pytest.mark.parametrize(
+    ("policy", "expected"),
+    [(TieBreak.LENIENT, "Yes"), (TieBreak.STRICT, "No"), (TieBreak.FIRST_MARKER, "No")],
+)
+def test_the_policy_breaks_a_tie_among_four_markers(policy: TieBreak, expected: str) -> None:
+    sheets = [sheet(f"m{position}", [vote, "Yes", "Yes"]) for position, vote in enumerate(["No", "Yes", "No", "Yes"])]
+    dispute = r.align_sheets(sheets, RUBRIC)[0]
+
+    resolution = r.unadjudicated_resolution(dispute, policy)
+
+    assert resolution.value == expected
+    assert resolution.resolution == f"tie_break:{policy}"
 
 
 def test_shuffled_order_is_a_reproducible_permutation() -> None:
