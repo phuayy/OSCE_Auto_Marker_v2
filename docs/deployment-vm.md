@@ -185,7 +185,7 @@ versa. Snapshot both at the same time, on the same schedule.
 
 **The video-retention sweep is a scheduled deletion, not a backup or a
 substitute for one.** `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0`
-disables it) deletes a session's stored video — the one artifact that is both
+disables it) deletes a session's stored video (and, for a long recording, every clip cut from it; the clip assessments keep their marks) — the one artifact that is both
 the biggest thing on disk and the one carrying a student's face and voice —
 that many days after the session was created, on a timer
 (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default every 6 hours; see
