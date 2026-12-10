@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from app.core.scorer_utils import format_timestamp_seconds, normalize_timestamp
+from app.core.scorer_utils import evidence_timestamp_seconds, format_timestamp_seconds
 from app.llm.panel import TieBreak
 
 YES = "Yes"
@@ -367,14 +367,6 @@ def shuffled_order(seed: str, count: int) -> tuple[int, ...]:
     return tuple(order)
 
 
-def timestamp_to_seconds(value: Any) -> float | None:
-    normalised = normalize_timestamp(value)
-    if normalised is None:
-        return None
-    hours, minutes, seconds = (int(part) for part in normalised.split(":"))
-    return float(hours * 3600 + minutes * 60 + seconds)
-
-
 def transcript_window(
     transcript: Mapping[str, Any],
     timestamp: Any,
@@ -388,7 +380,7 @@ def transcript_window(
     Empty when the timestamp is missing or nothing was said in the window: the
     adjudicator is told so rather than shown an unrelated stretch of dialogue.
     """
-    centre = timestamp_to_seconds(timestamp)
+    centre = evidence_timestamp_seconds(timestamp)
     if centre is None:
         return ""
     low, high = max(0.0, centre - seconds), centre + seconds
@@ -650,7 +642,6 @@ __all__ = [
     "reconcile",
     "shuffled_order",
     "tie_break_resolution",
-    "timestamp_to_seconds",
     "transcript_window",
     "unadjudicated_resolution",
 ]
