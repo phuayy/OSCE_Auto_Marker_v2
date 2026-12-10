@@ -31,6 +31,7 @@ from app.domain.jobs import (
 # the work itself.
 ATTEMPT_INTERRUPTED = "interrupted"
 ATTEMPT_RUNNING = "running"
+INTERRUPTED_BY_RESTART = "Interrupted by a server restart."
 
 # Where a job's payload records the engine run it was handed to (Hatchet's run
 # id, when it was dispatched, which task). ``LEGACY_DISPATCH_RUN_ID_KEY`` is the
@@ -116,8 +117,7 @@ class JobRepository:
     a schema with no ORM ``relationship()`` wiring between these tables to let
     SQLAlchemy infer that insert order on its own. A method that only ever
     executes a single conditional ``UPDATE`` with no prior read
-    (``touch_heartbeat``), or that writes before it reads
-    (``recover_interrupted_jobs``), has nothing to protect and takes no lock.
+    (``touch_heartbeat``) has nothing to protect and takes no lock.
     """
 
     def __init__(self, database: OrmDatabase | Path, legacy_jobs_dir: Path | None = None) -> None:
@@ -317,9 +317,24 @@ class JobRepository:
 
     async def recover_interrupted_jobs(self) -> list[dict[str, Any]]:
         """Requeue everything a stopped process left ``running``, then return the
-        whole queue in dispatch order."""
+        whole queue in dispatch order.
+
+        The attempts those runs held are closed as ``interrupted`` in the same
+        transaction, so the ledger never shows a killed run beside the next
+        claim's. Every open attempt is closed, not only those of the jobs
+        requeued here: recovery runs only where no run can be alive (API role,
+        local backend, before dispatch), so an open attempt is always a dead
+        run's, including one an earlier build's restart left behind.
+        """
         now = utc_now_iso()
         async with self.database.transaction() as db:
+            await self.database.ensure_write_locked(db)
+            await db.execute(
+                update(JobAttemptRecord)
+                .where(JobAttemptRecord.ended_at.is_(None))
+                .values(status=ATTEMPT_INTERRUPTED, ended_at=now, error=INTERRUPTED_BY_RESTART)
+                .execution_options(synchronize_session=False)
+            )
             await db.execute(
                 update(JobRecord)
                 .where(JobRecord.status == JobStatus.RUNNING)

@@ -875,7 +875,7 @@ depends on it:
 
 **Every read-then-write transaction takes SQLite's write lock before it reads.**
 `claim_queued`, `_finish` (`mark_succeeded` / `mark_failed` / `mark_cancelled`),
-`requeue_interrupted_job`, `requeue_failed_run`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
+`recover_interrupted_jobs`, `requeue_interrupted_job`, `requeue_failed_run`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
 `clear_dispatch_if_queued`, `write` and `delete_for_session` all call
 `OrmDatabase.ensure_write_locked` — `BEGIN
 IMMEDIATE` on SQLite, idempotent, a no-op on PostgreSQL — as their first
@@ -1186,6 +1186,15 @@ and the job; `SessionMaintenanceService.start_processing` / `start_auto_crop`
 job record through `update`). A handler that awaited the pipeline held the
 connection for as long as transcription took, and a restart mid-way left the
 session `processing` with no job row for recovery to find.
+
+**A run that ends closes its attempt row, a restart included.** `job_attempts`
+holds one row per claim, closed by whatever ends that run: a finish, a retried
+failure, a fenced requeue, Hatchet's retry preparation and the startup requeue
+(`recover_interrupted_jobs`). Recovery runs only where no run can be alive (API
+role, `local` backend, before dispatch), so it closes *every* open attempt as
+`interrupted` in the transaction that requeues the jobs — including any an
+older build's restart left open. It used to requeue the job and leave the
+killed run's attempt `running` for ever, beside the next claim's.
 
 **Re-score is the cheap redo; Re-run is the expensive one.** A rubric edit or a
 different scoring model changes what the scorers say about a transcript that is
