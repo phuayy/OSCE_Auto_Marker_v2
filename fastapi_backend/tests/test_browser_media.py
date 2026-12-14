@@ -102,3 +102,9 @@ def test_mime_type_distinguishes_aac_profiles_and_unknown_h264_profiles() -> Non
 def test_the_browser_container_list_is_shared_with_the_ui_fixture() -> None:
     fixture = json.loads((REPO_ROOT / "test/fixtures/browser_containers.json").read_text(encoding="utf-8"))
     assert BROWSER_CONTAINERS == frozenset(fixture["direct"])
+
+
+def test_mime_type_is_none_when_the_audio_cannot_be_named() -> None:
+    # A browser asked about the video alone would say "probably" for a MOV
+    # whose G.711 audio it cannot play, and the viewer would get silence.
+    assert mime_type(probe("mov", "h264", "pcm_mulaw", profile="High", level=40)) is None

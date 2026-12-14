@@ -156,14 +156,16 @@ def _audio_codec_string(probe: Mapping[str, Any]) -> str | None:
 
 def mime_type(probe: Mapping[str, Any]) -> str | None:
     """An RFC 6381 type to ask a browser about (``canPlayType``): only for a
-    container browsers open and a video codec that can be named. MOV answers
-    ``video/mp4``, because browsers answer '' for ``video/quicktime`` while
-    playing its H.264."""
+    container browsers open and streams that can all be named. A type without
+    the audio would let a browser answer "probably" for a file whose sound it
+    cannot play. MOV answers ``video/mp4``, because browsers answer '' for
+    ``video/quicktime`` while playing its H.264."""
     container = str(probe.get("container") or "")
     if container not in BROWSER_CONTAINERS:
         return None
     video = _video_codec_string(probe)
-    if video is None:
+    audio = _audio_codec_string(probe)
+    if video is None or (probe.get("audioCodec") and audio is None):
         return None
-    codecs = ", ".join(part for part in (video, _audio_codec_string(probe)) if part)
+    codecs = ", ".join(part for part in (video, audio) if part)
     return f'video/{"webm" if container == "webm" else "mp4"}; codecs="{codecs}"'

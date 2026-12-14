@@ -1179,7 +1179,7 @@ restart."), and a job whose claim comes back `exhausted`, or one cancelled
 through `JobQueueService.cancel` before it ever ran, ends its record the same
 way — all through `JobTaskSpec.abandon` (`abandon_media`), which only acts while the
 record is still pending. The session-list projection carries
-`media {status, stage, progress, durationSeconds, browserPlayable}`,
+`media {status, stage, progress, durationSeconds, browserPlayable, plan, mimeType}`,
 `posterUrl` and `hasPlayback`, all null/false for a purged video.
 
 `export_clips` carries a **scope**: a whole split (`plan`, queued by "Export
