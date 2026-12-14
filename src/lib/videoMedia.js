@@ -12,6 +12,7 @@
 // Pure: no React, no DOM, no fetch (see test/videoMedia.test.mjs).
 
 import { MediaPreparationStage, MediaPreparationStatus, PlaybackStep } from './enums.js';
+import { lookupTable } from './lookupTable.js';
 import { browserCanPlayType, playsNatively } from './nativePlayback.js';
 
 // The floor under the open workspace's media watch. The change feed announces
@@ -76,7 +77,7 @@ export function describeVideoMedia(session, { canPlayType = browserCanPlayType }
 }
 
 // What a rewrap or an audio fix is called, against the full conversion.
-const PLAN_WORDING = {
+const PLAN_WORDING = lookupTable({
   [PlaybackStep.REMUX]: {
     running: 'Rewrapping for playback',
     queued: 'Waiting to rewrap',
@@ -89,7 +90,7 @@ const PLAN_WORDING = {
     detail: 'Usually takes a few seconds.',
     sentence: "Converting this video's audio for playback.",
   },
-};
+});
 
 const TRANSCODE_WORDING = {
   running: 'Converting for playback',
