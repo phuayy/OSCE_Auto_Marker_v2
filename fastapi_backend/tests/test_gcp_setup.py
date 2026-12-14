@@ -26,11 +26,21 @@ pytestmark = pytest.mark.skipif(BASH is None, reason="bash is required")
 # environment; the install guest attribute from a file the test writes.
 FAKE_GCLOUD = r"""#!/bin/bash
 args="$*"
+# Like the real gcloud, a describe command refuses --filter outright.
+if [[ "$args" == *" describe "* && "$args" == *"--filter"* ]]; then
+  echo "ERROR: unrecognized arguments: --filter" >&2; exit 2
+fi
 case "$args" in
-  *"regions describe"*"quotas.metric=NVIDIA_L4_GPUS"*)  printf '%s\t%s\n' "$L4_LIMIT" "$L4_USAGE" ;;
-  *"regions describe"*"quotas.metric=NVIDIA_T4_GPUS"*)  printf '%s\t%s\n' "$T4_LIMIT" "$T4_USAGE" ;;
+  *"regions describe"*"quotas"*)
+    printf 'CPUS\t24\t8\n'
+    [[ -n "${L4_LIMIT:-}" ]] && printf 'NVIDIA_L4_GPUS\t%s\t%s\n' "$L4_LIMIT" "$L4_USAGE"
+    [[ -n "${T4_LIMIT:-}" ]] && printf 'NVIDIA_T4_GPUS\t%s\t%s\n' "$T4_LIMIT" "$T4_USAGE"
+    exit 0 ;;
   *"regions describe"*) exit 0 ;;
-  *"project-info describe"*) printf '%s\t%s\n' "$ALL_LIMIT" "$ALL_USAGE" ;;
+  *"project-info describe"*)
+    printf 'SNAPSHOTS\t5000\t0\n'
+    [[ -n "${ALL_LIMIT:-}" ]] && printf 'GPUS_ALL_REGIONS\t%s\t%s\n' "$ALL_LIMIT" "$ALL_USAGE"
+    exit 0 ;;
   *"accelerator-types list"*"nvidia-l4"*) echo "$ZONE" ;;
   *"accelerator-types list"*"nvidia-tesla-t4"*) echo "$ZONE" ;;
   *"instances describe"*"guestAccelerators"*) [[ -n "${VM_ACCEL:-}" ]] && printf '%s\t1\n' "$VM_ACCEL"; exit 0 ;;
@@ -178,3 +188,14 @@ def test_gpu_zone_filter_matches_the_zone_url_not_its_start() -> None:
     body = body[: body.index("\n}\n")]
     assert 'zone~/zones/$REGION-' in body
     assert "zone~^" not in body
+
+
+def test_a_quota_metric_the_region_lacks_reads_as_none(sandbox) -> None:
+    # The quota calls list every metric and pick one out (`describe` refuses
+    # --filter, which used to stop setup with "an unexpected error").
+    result = sandbox(
+        "echo \"t4=[$(gpu_quota NVIDIA_T4_GPUS nvidia-tesla-t4)] all=$(global_gpu_quota)\"",
+        T4_LIMIT="", ALL_LIMIT="",
+    )
+    assert result.returncode == 0, result.stderr
+    assert "t4=[] all=1" in result.stdout

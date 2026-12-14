@@ -151,9 +151,11 @@ own_gpus_held() {
 
 gpu_quota() {  # gpu_quota METRIC ACCEL → limit minus usage plus our own VM's share, region-level
   local free
+  # `describe` takes no --filter (gcloud refuses the whole call), so the
+  # metric is picked out here.
   free="$(gc compute regions describe "$REGION" --flatten=quotas \
-    --filter="quotas.metric=$1" --format='value(quotas.limit,quotas.usage)' 2>/dev/null |
-    awk '{printf "%d\n", $1 - $2}' | head -n1)"
+    --format='value(quotas.metric,quotas.limit,quotas.usage)' 2>/dev/null |
+    awk -v m="$1" '$1 == m {printf "%d\n", $2 - $3; exit}' || true)"
   [[ -n "$free" ]] || return 0   # metric absent: the caller reads that as none
   printf '%d\n' $(( free + $(own_gpus_held "$2") ))
 }
@@ -161,8 +163,8 @@ gpu_quota() {  # gpu_quota METRIC ACCEL → limit minus usage plus our own VM's 
 global_gpu_quota() {
   local v
   v="$(gc compute project-info describe --flatten=quotas \
-    --filter='quotas.metric=GPUS_ALL_REGIONS' --format='value(quotas.limit,quotas.usage)' 2>/dev/null |
-    awk '{printf "%d\n", $1 - $2}' | head -n1)"
+    --format='value(quotas.metric,quotas.limit,quotas.usage)' 2>/dev/null |
+    awk '$1 == "GPUS_ALL_REGIONS" {printf "%d\n", $2 - $3; exit}' || true)"
   if [[ -z "$v" ]]; then printf '1'; return; fi   # metric absent: no all-regions cap on this project
   printf '%d' $(( v + $(own_gpus_held) ))
 }
