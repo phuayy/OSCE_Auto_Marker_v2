@@ -168,7 +168,9 @@ global_gpu_quota() {
 }
 
 zones_with() {  # zones_with ACCEL → zones in $REGION offering it
-  gc compute accelerator-types list --filter="name=$1 AND zone~^$REGION-" \
+  # The filter sees `zone` as its full URL (https://…/zones/<zone>), so the
+  # pattern is anchored on "/zones/", not on the start of the value.
+  gc compute accelerator-types list --filter="name=$1 AND zone~/zones/$REGION-" \
     --format='value(zone.basename())' 2>/dev/null | sort -u
 }
 

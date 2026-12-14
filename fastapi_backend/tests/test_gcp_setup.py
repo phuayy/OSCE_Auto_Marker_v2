@@ -167,3 +167,14 @@ def test_the_trigger_time_is_taken_before_each_way_of_starting_the_vm() -> None:
     assert body.count(mark) == 2
     assert body.index(mark) < body.index("instances stop")
     assert body.rindex(mark) < body.index("    create_vm")
+
+
+def test_gpu_zone_filter_matches_the_zone_url_not_its_start() -> None:
+    # gcloud filters `zone` as its full URL (https://…/zones/<zone>): a pattern
+    # anchored with ^ on the zone name matches nothing, and setup then claimed
+    # a region with L4s and T4s had none.
+    script = SCRIPT.read_text()
+    body = script[script.index("zones_with() {"):]
+    body = body[: body.index("\n}\n")]
+    assert 'zone~/zones/$REGION-' in body
+    assert "zone~^" not in body
