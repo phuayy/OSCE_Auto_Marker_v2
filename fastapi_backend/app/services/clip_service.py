@@ -19,6 +19,7 @@ from app.domain.enums import (
     ClipExportStatus,
     ClipKind,
     PipelineStep,
+    PlaybackStep,
     SegmentationMethod,
     StepStatus,
     TaskType,
@@ -817,10 +818,11 @@ class ClipService:
     async def _resolve_export_source(self, session: dict[str, Any], original: Path) -> Path:
         """The file this export's clips are cut from.
 
-        A browser-playable original is cut as it is. One no browser can decode
-        (HEVC, 10-bit H.264, G.711 audio ...) is cut from the H.264 playback
-        copy instead, so the footage is transcoded once per recording rather
-        than once for the player and again, at full size, for every clip: the
+        A browser-playable original is cut as it is. One no browser can play
+        (HEVC, 10-bit H.264, G.711 audio, an AVI/MKV wrapper ...) is cut from
+        the MP4 playback copy instead, so the footage is converted once per
+        recording rather than once for the player and again, at full size, for
+        every clip: the
         copy is ensured here (waiting for ``prepare_media`` if it is mid-way
         through writing it, reusing the file when it is done) and the clips are
         then stream-copied from it. If the copy cannot be made the original is
@@ -830,7 +832,8 @@ class ClipService:
         if not self.media.settings.playback_copy_enabled:
             return original
         try:
-            if await self.media.video_is_browser_playable(original):
+            plan = await self.media.playback_plan(original)
+            if plan is None or plan.step is PlaybackStep.DIRECT:
                 return original
             playback = await self.media.ensure_playback_copy(session)
             path = Path(str((playback or {}).get("absolutePath") or ""))

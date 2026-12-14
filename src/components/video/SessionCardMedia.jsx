@@ -15,7 +15,7 @@ import { lookupTable } from '@/lib/lookupTable';
 // them. Nothing is drawn while the file is still being sent from this tab
 // (`uploading`): there is no video on the server to show.
 
-const CHIP_TONE = lookupTable({ checking: 'neutral', converting: 'info', queued: 'neutral', failed: 'danger' });
+const CHIP_TONE = lookupTable({ checking: 'neutral', converting: 'info', queued: 'neutral', failed: 'danger', 'plays-here': 'success' });
 
 export function SessionCardMedia({ entry, uploading = false, onWatch, onWatchIntent }) {
   const media = describeMediaState(entry);

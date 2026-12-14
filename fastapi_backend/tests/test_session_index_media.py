@@ -29,6 +29,7 @@ VIDEO = {
     "media": {
         "status": "running", "stage": "converting", "progress": 0.42, "attempts": 2,
         "durationSeconds": 120.5, "browserPlayable": False, "width": 1920,
+        "plan": "transcode", "mimeType": 'video/mp4; codecs="hvc1.1.6.L93.B0"',
     },
 }
 
@@ -38,6 +39,7 @@ def test_new_rows_carry_the_media_summary(tmp_path: Path) -> None:
     assert row["media"] == {
         "status": "running", "stage": "converting", "progress": 0.42, "attempts": 2,
         "durationSeconds": 120.5, "browserPlayable": False,
+        "plan": "transcode", "mimeType": 'video/mp4; codecs="hvc1.1.6.L93.B0"',
     }
     assert row["posterUrl"] == "/media/playback/s1/s1-poster.jpg"
     assert row["hasPlayback"] is True
@@ -65,5 +67,5 @@ def test_ready_media_without_progress(tmp_path: Path) -> None:
     row = project(tmp_path, {"video": {"absolutePath": "/x", "media": media}})
     assert row["media"] == {
         "status": "ready", "stage": None, "progress": None, "attempts": None,
-        "durationSeconds": 10.0, "browserPlayable": True,
+        "durationSeconds": 10.0, "browserPlayable": True, "plan": None, "mimeType": None,
     }

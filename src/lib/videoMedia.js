@@ -11,7 +11,9 @@
 //
 // Pure: no React, no DOM, no fetch (see test/videoMedia.test.mjs).
 
-import { MediaPreparationStage, MediaPreparationStatus } from './enums.js';
+import { MediaPreparationStage, MediaPreparationStatus, PlaybackStep } from './enums.js';
+import { lookupTable } from './lookupTable.js';
+import { browserCanPlayType, playsNatively } from './nativePlayback.js';
 
 // The floor under the open workspace's media watch. The change feed announces
 // every write the job makes and is the primary signal; this interval only
@@ -43,9 +45,10 @@ function progressPercent(progress, pending) {
  * `playerUrl` is the copy when there is one, else the original. `preparing`
  * means the job still has something to write; `canRequest` means a request to
  * (re)prepare would do something — there is a stored video and nothing is
- * already on its way.
+ * already on its way. `playsHere` means this browser decodes the original
+ * itself, whatever other browsers need.
  */
-export function describeVideoMedia(session) {
+export function describeVideoMedia(session, { canPlayType = browserCanPlayType } = {}) {
   const video = session?.files?.video || null;
   const media = video?.media || null;
   const status = media?.status || null;
@@ -67,8 +70,37 @@ export function describeVideoMedia(session) {
     playerUrl: playbackUrl || sourceUrl,
     // False only when the server has looked and knows; null means unknown.
     browserPlayable: typeof media?.browserPlayable === 'boolean' ? media.browserPlayable : null,
+    playsHere: playsNatively(media?.mimeType, canPlayType),
+    plan: media?.plan || null,
     canRequest: Boolean(sourceUrl) && !purged && !preparing,
   };
+}
+
+// What a rewrap or an audio fix is called, against the full conversion.
+const PLAN_WORDING = lookupTable({
+  [PlaybackStep.REMUX]: {
+    running: 'Rewrapping for playback',
+    queued: 'Waiting to rewrap',
+    detail: 'Usually takes a few seconds.',
+    sentence: 'Rewrapping this video for playback.',
+  },
+  [PlaybackStep.AUDIO]: {
+    running: 'Converting the audio for playback',
+    queued: 'Waiting to convert the audio',
+    detail: 'Usually takes a few seconds.',
+    sentence: "Converting this video's audio for playback.",
+  },
+});
+
+const TRANSCODE_WORDING = {
+  running: 'Converting for playback',
+  queued: 'Waiting to convert',
+  detail: 'This video needs a playable copy before it can be watched.',
+  sentence: 'Preparing a playable copy of this video.',
+};
+
+function planWording(plan) {
+  return PLAN_WORDING[plan] || TRANSCODE_WORDING;
 }
 
 /**
@@ -86,11 +118,11 @@ export function effectiveVideoDuration(playerSeconds, session) {
  * or null to keep the browser's own error. Says what the server is doing
  * about it, so "can't play this" is never the whole story.
  */
-export function describePreparation(session) {
-  const media = describeVideoMedia(session);
+export function describePreparation(session, options) {
+  const media = describeVideoMedia(session, options);
   if (media.playbackUrl && !media.preparing) return null;
   if (media.preparing) {
-    const lead = media.percent === null ? 'Preparing a playable copy of this video.' : `Converting for playback: ${media.percent}%.`;
+    const lead = media.percent === null ? planWording(media.plan).sentence : `Converting for playback: ${media.percent}%.`;
     return media.durationSeconds
       ? `${lead} The timeline and Export clips already work; the player will switch over by itself.`
       : `${lead} The player will switch over by itself.`;
@@ -107,15 +139,15 @@ export function describePreparation(session) {
  * Whether the workspace shows the preparation note under the player, and
  * whether it carries the button that asks the server to (re)prepare. The note
  * shows when the browser could not play the video, or the server already knows
- * it cannot. The button is only for a failed preparation or a session with no
+ * it cannot and this browser cannot decode it either. The button is only for a failed preparation or a session with no
  * media record, never while one is on its way or once a copy exists.
  */
-export function describePreparationPanel(session, { playerFailed = false } = {}) {
-  const media = describeVideoMedia(session);
-  const show = playerFailed || media.browserPlayable === false || media.failed;
+export function describePreparationPanel(session, { playerFailed = false, canPlayType } = {}) {
+  const media = describeVideoMedia(session, { canPlayType });
+  const show = playerFailed || (media.browserPlayable === false && !media.playsHere) || media.failed;
   return {
     show,
-    note: describePreparation(session),
+    note: describePreparation(session, { canPlayType }),
     offer: show && media.canRequest && !media.playbackUrl,
     failed: media.failed,
     preparing: media.preparing,
@@ -127,13 +159,13 @@ export function describePreparationPanel(session, { playerFailed = false } = {})
  * for a full session (`files.video.media`) or a session-list row (`media`,
  * `posterUrl`, `hasPlayback`) — they give the same result for the same video.
  *
- * state: plays (the original decodes in a browser) | converted (a playable
- * copy exists) | checking (the job is still probing or grabbing a poster, so
+ * state: plays (the original decodes in a browser) | plays-here (it does not
+ * in every browser, but does in this one) | converted (a playable copy exists) | checking (the job is still probing or grabbing a poster, so
  * nothing is being converted yet) | converting | queued | failed | unknown
  * (legacy, or purged).
  * `canWatch` means a playable source exists now, in-flight session or not.
  */
-export function describeMediaState(entry) {
+export function describeMediaState(entry, { canPlayType = browserCanPlayType } = {}) {
   const video = entry?.files?.video;
   const isSession = Boolean(entry?.files);
   const media = (isSession ? video?.media : entry?.media) || null;
@@ -150,6 +182,15 @@ export function describeMediaState(entry) {
   if (purged) return { ...base, state: 'unknown', label: 'Video removed', detail: 'The stored video was deleted by the retention policy.', canWatch: false };
   if (hasPlayback) return { ...base, state: 'converted', label: 'Playable copy ready', detail: '', canWatch: true };
   if (browserPlayable === true) return { ...base, state: 'plays', label: 'Ready to watch', detail: '', canWatch: true };
+  if (browserPlayable === false && status !== MediaPreparationStatus.FAILED && playsNatively(media?.mimeType, canPlayType)) {
+    return {
+      ...base,
+      state: 'plays-here',
+      label: 'Ready to watch in this browser',
+      detail: 'Other browsers will use a converted copy.',
+      canWatch: true,
+    };
+  }
   if (status === MediaPreparationStatus.FAILED) {
     const retried = positive(media?.attempts) >= 2;
     return {
@@ -164,18 +205,19 @@ export function describeMediaState(entry) {
   if (status === MediaPreparationStatus.RUNNING && earlyStage) {
     return { ...base, state: 'checking', label: 'Checking the video', detail: '', canWatch: false };
   }
+  const wording = planWording(media?.plan);
   if (status === MediaPreparationStatus.RUNNING) {
     return {
       ...base,
       state: 'converting',
       percent,
-      label: percent === null ? 'Converting for playback' : `Converting for playback: ${percent}%`,
-      detail: 'This video needs a playable copy before it can be watched.',
+      label: percent === null ? wording.running : `${wording.running}: ${percent}%`,
+      detail: wording.detail,
       canWatch: false,
     };
   }
   if (status === MediaPreparationStatus.QUEUED) {
-    return { ...base, state: 'queued', label: 'Waiting to convert', detail: 'This video needs a playable copy before it can be watched.', canWatch: false };
+    return { ...base, state: 'queued', label: wording.queued, detail: wording.detail, canWatch: false };
   }
   return { ...base, state: 'unknown', label: '', detail: '', canWatch: false };
 }

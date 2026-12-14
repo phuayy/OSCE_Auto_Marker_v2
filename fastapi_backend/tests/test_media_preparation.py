@@ -18,7 +18,7 @@ import pytest
 from app.core.config import Settings
 from app.core.resources import ResourceLease
 from app.pipeline.media import MediaPipeline
-from app.domain.enums import MediaPreparationStatus, TaskType
+from app.domain.enums import MediaPreparationStatus, PlaybackStep, TaskType
 from app.services.job_tasks import get_task_spec, queue_mirrors_session_job, queue_owns_session_status
 from app.services.media_preparation import mark_media_queued, prepare_session_media
 
@@ -36,14 +36,14 @@ class FakeRunner:
         if "ffprobe" in label:
             return SimpleNamespace(stdout=json.dumps({
                 "streams": [{"codec_type": "video", **self.stream}],
-                "format": {"duration": "4512.25"},
+                "format": {"duration": "4512.25", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
             }))
         Path(args[-1]).write_bytes(b"mp4")  # the staging path is always last
         return SimpleNamespace(stdout="")
 
 
 def make_media(tmp_path: Path, stream: dict[str, str]) -> tuple[MediaPipeline, FakeRunner]:
-    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0)
+    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0, playback_encoder="libx264")
     runner = FakeRunner(stream)
     media = MediaPipeline(settings, runner, events=None, auth=None, gpu=ResourceLease.unbounded())  # type: ignore[arg-type]
     return media, runner
@@ -53,23 +53,6 @@ def session_with_video(tmp_path: Path) -> dict[str, Any]:
     video = tmp_path / "source.mp4"
     video.write_bytes(b"source")
     return {"id": "s1", "files": {"video": {"absolutePath": str(video), "url": "/media/source/x/source.mp4"}}}
-
-
-@pytest.mark.parametrize(
-    ("stream", "playable"),
-    [
-        ({"codec": "h264", "pixelFormat": "yuv420p"}, True),
-        ({"codec": "h264", "pixelFormat": "yuv420p10le"}, False),
-        ({"codec": "hevc", "pixelFormat": "yuv420p"}, False),
-        ({"codec": "prores", "pixelFormat": "yuv422p10le"}, False),
-        ({"codec": "vp9", "pixelFormat": "yuv420p10le"}, True),
-        ({"codec": "av1", "pixelFormat": "yuv420p"}, True),
-        ({"codec": "h264", "pixelFormat": "yuv420p", "audioCodec": "aac"}, True),
-        ({"codec": "h264", "pixelFormat": "yuv420p", "audioCodec": "pcm_mulaw"}, False),
-    ],
-)
-def test_browser_playability_rules(stream: dict[str, str], playable: bool) -> None:
-    assert MediaPipeline.is_browser_playable(stream) is playable
 
 
 def test_hevc_source_gets_one_h264_copy(tmp_path: Path) -> None:
@@ -96,7 +79,7 @@ def test_the_reported_camera_file_needs_a_copy(tmp_path: Path) -> None:
         {"codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuvj420p"},
         {"codec_type": "audio", "codec_name": "pcm_mulaw"},
     ]})
-    assert asyncio.run(media.video_is_browser_playable(Path(session_with_video(tmp_path)["files"]["video"]["absolutePath"]))) is False
+    assert asyncio.run(media.playback_plan(Path(session_with_video(tmp_path)["files"]["video"]["absolutePath"]))).step is PlaybackStep.TRANSCODE
 
 
 def test_h264_source_needs_no_copy(tmp_path: Path) -> None:
@@ -141,13 +124,19 @@ def test_probe_reports_duration_and_frame_size(tmp_path: Path) -> None:
             {"codec_type": "video", "codec_name": "hevc", "pix_fmt": "yuvj420p", "width": 2560, "height": 1440},
             {"codec_type": "audio", "codec_name": "pcm_mulaw"},
         ],
-        "format": {"duration": "3605.5"},
+        "format": {"duration": "3605.5", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
     })
     probe = asyncio.run(media.probe_video_stream(tmp_path / "any.mp4"))
     assert probe == {
         "codec": "hevc",
+        "container": "mp4",
+        "profile": "",
+        "level": 0,
         "pixelFormat": "yuvj420p",
+        "colorTransfer": "",
+        "colorPrimaries": "",
         "audioCodec": "pcm_mulaw",
+        "audioProfile": "",
         "audioStreams": 1,
         "rotation": 0,
         "width": 2560,

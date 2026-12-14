@@ -40,8 +40,12 @@ const MIME_BY_FAMILY = lookupTable({
   mp4: 'video/mp4', mov: 'video/quicktime', mkv: 'video/x-matroska', webm: 'video/webm', avi: 'video/x-msvideo',
 });
 
+// Containers outside the browser set: the server rewraps them to MP4 whatever
+// the browser says (test/fixtures/browser_containers.json pins the table).
+export const REWRAP_FAMILIES = new Set(['mkv', 'avi']);
+
 // What the server's own browser-playability rule accepts
-// (fastapi_backend/app/pipeline/media.py): anything else gets a converted copy.
+// (fastapi_backend/app/domain/browser_media.py): anything else gets a converted copy.
 const SAFE_VIDEO_CODECS = new Set(['avc1', 'avc3', 'vp08', 'vp09', 'av01']);
 const SAFE_AUDIO_CODECS = new Set(['mp4a', 'Opus', 'opus', 'fLaC', '.mp3', 'mp3 ']);
 
@@ -280,12 +284,15 @@ export function assessVideoFile({ file, limits = null, container = null, browser
     }
   }
 
-  const verdict = rejected ? Verdict.REJECTED : decideVerdict({ container, facts, browser, isoFamily });
+  const rewrap = REWRAP_FAMILIES.has(info.family);
+  const verdict = rejected ? Verdict.REJECTED : rewrap ? Verdict.WILL_CONVERT : decideVerdict({ container, facts, browser, isoFamily });
   if (verdict === Verdict.WILL_CONVERT) {
     warnings.unshift(warning(
       'will_convert',
       Severity.INFO,
-      'This recording will be converted automatically after upload so it can be played in the browser. Marking does not wait for it.',
+      rewrap
+        ? 'This recording will be rewrapped as MP4 after upload so every browser can play it. This usually takes seconds and marking does not wait for it.'
+        : 'This recording will be converted automatically after upload so it can be played in the browser. Marking does not wait for it.',
     ));
   }
   return { verdict, facts, warnings };

@@ -101,6 +101,17 @@ class UploadProbeWarning(StrEnum):
     ROTATED = "rotated"
 
 
+class PlaybackStep(StrEnum):
+    """The cheapest step that makes a file play in a browser: as it is
+    (``direct``), the same streams in an MP4 (``remux``), the video kept and
+    only the audio re-encoded (``audio``), or a full re-encode (``transcode``)."""
+
+    DIRECT = "direct"
+    REMUX = "remux"
+    AUDIO = "audio"
+    TRANSCODE = "transcode"
+
+
 class MediaPreparationStage(StrEnum):
     """What a running ``prepare_media`` job is doing, as ``media.stage`` says it
     (null when the job is not running)."""
@@ -205,3 +216,12 @@ class OutputKey(StrEnum):
     COMMUNICATION_SCORES = "communicationScores"
     VIDEO_CLIPS = "videoClips"
     SCORES = "scores"
+
+
+class PlaybackEncoder(StrEnum):
+    """Which encoder writes a browser copy. ``auto`` is a setting, not an
+    encoder: the selector resolves it to one of the other two. Server-side only."""
+
+    AUTO = "auto"
+    LIBX264 = "libx264"
+    H264_NVENC = "h264_nvenc"

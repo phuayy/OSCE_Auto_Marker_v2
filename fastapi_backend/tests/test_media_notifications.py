@@ -36,7 +36,7 @@ class _Runner:
         if "ffprobe" in label:
             return SimpleNamespace(stdout=json.dumps({
                 "streams": [{"codec_type": "video", "codec_name": self.codec, "pix_fmt": "yuv420p"}],
-                "format": {"duration": "100"},
+                "format": {"duration": "100", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
             }))
         if "playback" in label and self.fail_encode:
             raise RuntimeError("ffmpeg died")

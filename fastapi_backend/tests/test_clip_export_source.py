@@ -37,7 +37,8 @@ class PathAwareRunner:
         if "ffprobe" in label:
             copy = "playback" in args[-1]
             stream = {"codec_type": "video", "codec_name": "h264" if copy else "hevc", "pix_fmt": "yuv420p"}
-            return SimpleNamespace(stdout=json.dumps({"streams": [stream]}))
+            fmt = {"format_name": "mov,mp4,m4a,3gp,3g2,mj2"}
+            return SimpleNamespace(stdout=json.dumps({"streams": [stream], "format": fmt}))
         Path(args[-1]).write_bytes(b"mp4")
         return SimpleNamespace(stdout="")
 
@@ -51,7 +52,7 @@ class RecordingNotifications:
 
 
 def _build(tmp_path: Path):
-    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0)
+    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0, playback_encoder="libx264")
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"video")
     session = {

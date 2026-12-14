@@ -1,30 +1,38 @@
 """Prepare a session's source video for the browser — the ``prepare_media`` job.
 
-ffmpeg reads HEVC/H.265, 10-bit H.264, ProRes and G.711 audio without
-complaint, so such an upload transcribes, splits and scores normally, and then
-plays as a black box in the workspace. Hosted video services solve this the
-same way: whatever arrives, the server makes one copy every browser can play,
-plus a still frame to show straight away. This module is that step, run as its
+ffmpeg reads HEVC/H.265, 10-bit H.264, ProRes, G.711 audio and AVI/MKV
+containers without complaint, so such an upload transcribes, splits and scores
+normally, and then plays as a black box in the workspace. Hosted video services
+solve this the same way: whatever arrives, the server makes one copy every
+browser can play, by the cheapest step that does it (a rewrap, an audio-only
+conversion or a full transcode; see ``app.domain.browser_media``), plus a still
+frame to show straight away. This module is that step, run as its
 own job beside ``auto_crop`` / ``process_session`` so neither waits for a
 transcode (see app.services.job_tasks).
 
 It records three things under ``files.video``:
 
 * ``media`` — what ffprobe says (duration, frame size, codecs, whether a
-  browser can play the original) and the job's own ``status``. The duration
-  lets the timeline work before, or without, a playable video.
+  browser can play the original, the ladder step ``plan`` the copy is being
+  made by) and the job's own ``status``. The duration lets the timeline work
+  before, or without, a playable video.
 * ``poster`` — one JPEG frame, shown by the player in place of a black box.
-* ``playback`` — the H.264/AAC copy, only when the original needs one.
+* ``playback`` — the MP4 copy, only when the original needs one.
 
 While the job runs, ``media.stage`` (``MediaPreparationStage``) says what it is
 doing and ``media.progress`` (a fraction 0..1) how far the transcode is; both
-are cleared when it ends. ``media.attempts`` counts the transcode attempts: the
-second uses a conservative profile (see ``MediaPipeline._transcode_for_browser``).
+are cleared when it ends. ``media.attempts`` counts the copy attempts and
+``media.plan`` is the step the current one runs: a failed rewrap falls through
+to a transcode, then to a conservative one (see
+``MediaPipeline._write_browser_copy``).
 
 Every write is a small mutator through the session's ``commit``, so a rename
 or a clip export landing meanwhile is kept. Nothing here fails the job: a
 failed poster or copy costs the player, never processing, and is reported on
-``media.status`` / ``media.error`` for the workspace to show.
+``media.status`` / ``media.error`` for the workspace to show. A file ffprobe
+cannot read at all (a recording cut off before its index was written) ends the
+run at once as ``failed`` with the reason in plain words, with no poster or
+copy to attempt.
 """
 
 from __future__ import annotations
@@ -39,7 +47,8 @@ from typing import Any
 
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
-from app.domain.enums import MediaPreparationStage, MediaPreparationStatus
+from app.domain.browser_media import PlaybackPlan, describe_unreadable, mime_type, plan_playback
+from app.domain.enums import MediaPreparationStage, MediaPreparationStatus, PlaybackStep
 from app.domain.sessions import PENDING_MEDIA_STATUSES, ensure_source_video_kept, source_video
 from app.pipeline.media import MediaPipeline
 from app.services.session_service import SessionMutator
@@ -75,7 +84,8 @@ class TranscodeProgressReporter:
     Every write is a session write and wakes the change feed in every open tab,
     so a reading is written only when ``interval_seconds`` have passed since the
     last write *and* it moved by at least ``MIN_STEP``. A new attempt is always
-    written at once (its stage, ``attempts`` and a progress back at zero). Called
+    written at once (its stage, ``attempts``, the step it runs and a progress back
+    at zero). Called
     from ``CommandRunner``'s callback on the event loop, so state needs no lock;
     a reading that arrives while a write is in flight is dropped, not queued.
     """
@@ -99,13 +109,15 @@ class TranscodeProgressReporter:
         self._written_at = 0.0
         self._writing = False
 
-    async def __call__(self, attempt: int, fraction: float | None) -> None:
+    async def __call__(self, attempt: int, step: PlaybackStep, fraction: float | None) -> None:
         progress = None if fraction is None else round(min(max(fraction, 0.0), 0.99), 2)
         if attempt != self.attempts:
             self.attempts = attempt
             await self._write(
                 progress,
-                update_media(stage=MediaPreparationStage.CONVERTING, attempts=attempt, progress=progress),
+                update_media(
+                    stage=MediaPreparationStage.CONVERTING, attempts=attempt, plan=step, progress=progress
+                ),
             )
             return
         if progress is None or self._writing:
@@ -204,7 +216,7 @@ def set_video_artifact(key: str, metadata: dict[str, Any]) -> SessionMutator:
     return mutate
 
 
-def _probe_facts(probe: dict[str, Any], *, browser_playable: bool | None) -> dict[str, Any]:
+def _probe_facts(probe: dict[str, Any], *, plan: PlaybackPlan | None) -> dict[str, Any]:
     return {
         "durationSeconds": float(probe.get("durationSeconds") or 0) or None,
         "width": int(probe.get("width") or 0) or None,
@@ -212,7 +224,10 @@ def _probe_facts(probe: dict[str, Any], *, browser_playable: bool | None) -> dic
         "videoCodec": probe.get("codec") or None,
         "pixelFormat": probe.get("pixelFormat") or None,
         "audioCodec": probe.get("audioCodec") or None,
-        "browserPlayable": browser_playable,
+        "container": probe.get("container") or None,
+        "mimeType": mime_type(probe),
+        "browserPlayable": None if plan is None else plan.step is PlaybackStep.DIRECT,
+        "plan": None if plan is None else plan.step,
     }
 
 
@@ -265,13 +280,18 @@ async def _prepare_session_media(
         ),
     )
 
-    probe: dict[str, Any] = {}
     try:
         probe = await media.probe_video_stream(source_path)
-    except Exception:
+    except Exception as exc:
         logger.warning("Could not probe the source video of session %s.", session_id, exc_info=True, extra=context)
-    playable = media.is_browser_playable(probe) if probe.get("codec") else None
-    await commit(session, update_media(**_probe_facts(probe, browser_playable=playable)))
+        await commit(
+            session,
+            update_media(
+                status=MediaPreparationStatus.FAILED, error=describe_unreadable(str(exc)), stage=None, progress=None
+            ),
+        )
+        return MediaPreparationOutcome.FAILED
+    await commit(session, update_media(**_probe_facts(probe, plan=plan_playback(probe))))
 
     await commit(session, update_media(stage=MediaPreparationStage.POSTER))
     try:

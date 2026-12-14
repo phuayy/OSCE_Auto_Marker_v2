@@ -29,7 +29,8 @@ from pathlib import Path
 from typing import Any
 
 from app.core.locks import KeyedLocks
-from app.domain.enums import UploadProbeStatus, UploadProbeWarning
+from app.domain.browser_media import mime_type, plan_playback
+from app.domain.enums import PlaybackStep, UploadProbeStatus, UploadProbeWarning
 from app.pipeline.media import MediaPipeline
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,8 @@ def facts_from_probe(probe: dict[str, Any], *, browser_playable: bool | None) ->
         "audioCodec": probe.get("audioCodec") or None,
         "audioStreams": int(probe.get("audioStreams") or 0),
         "rotation": int(probe.get("rotation") or 0),
+        "container": probe.get("container") or None,
+        "mimeType": mime_type(probe),
         "browserPlayable": browser_playable,
     }
 
@@ -94,6 +97,8 @@ def facts_from_media(media: Any) -> dict[str, Any] | None:
         "height": media.get("height"),
         "videoCodec": media.get("videoCodec"),
         "audioCodec": media.get("audioCodec"),
+        "container": media.get("container"),
+        "mimeType": media.get("mimeType"),
         "audioStreams": None,
         "rotation": None,
         "browserPlayable": media.get("browserPlayable"),
@@ -138,6 +143,7 @@ class UploadHeadProber:
             return INCONCLUSIVE
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
-        playable = self.media.is_browser_playable(probe) if probe.get("codec") else None
+        plan = plan_playback(probe)
+        playable = None if plan is None else plan.step is PlaybackStep.DIRECT
         facts = facts_from_probe(probe, browser_playable=playable)
         return ProbeVerdict(UploadProbeStatus.READY, facts, warnings_for(facts))
