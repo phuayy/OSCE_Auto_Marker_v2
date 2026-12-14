@@ -15,8 +15,11 @@ set a mole", "nasal blog"), so protecting them would switch the corrector off.
 cannot list the look-alikes of: a correct "hypoglycaemia" is 0.89 similar to a
 corpus "hyperglycaemia" and would otherwise be rewritten into the opposite
 finding. Only real, easily confused terms (both members of each pair, UK and US
-spelling) belong there, never a misspelling. ``PROTECTED_WORDS`` is what the
-corrector reads.
+spelling) belong there, never a misspelling. The shipped corpora's own
+look-alikes are among them: a student's "palpitations" is not the seeded
+"palpation", nor "antipyretics" its "antibiotics", so a term added to
+``SEED_CORPORA`` brings the clinical words it could swallow with it.
+``PROTECTED_WORDS`` is what the corrector reads.
 """
 from __future__ import annotations
 
@@ -136,18 +139,21 @@ MEDICINE_NAMES: frozenset[str] = frozenset(
 
 CLINICAL_TERMS: frozenset[str] = frozenset(
     """
-    anaemia anemia aphagia aphasia aphonia appendicitis apraxia bradycardia
+    anaemia anemia antibiotic antibiotics antipyretic antipyretics antiseptic antiseptics
+    aphagia aphasia aphonia appendicitis apraxia auscultation bradycardia
     bradypnea bradypnoea bronchiolitis bronchitis carcinoma catalepsy cataract
     colitis cystitis diarrhea diarrhoea diplegia diplopia dysentery dyspepsia
     dysphagia dysphasia dysphonia dysplasia dyspnea dyspnoea dyspraxia dysuria
-    enteritis epilepsy gastritis gastroenteritis glaucoma hemiplegia hypercalcaemia
+    earache earaches enteritis epilepsy fasciculation fasciculations gastritis
+    gastroenteritis glaucoma headache headaches hemiplegia hypercalcaemia
     hypercalcemia hyperglycaemia hyperglycemia hyperkalaemia hyperkalemia
     hypernatraemia hypernatremia hyperoxia hypertension hyperthermia hyperthyroidism
     hypertonia hyperventilation hypocalcaemia hypocalcemia hypoglycaemia
     hypoglycemia hypokalaemia hypokalemia hyponatraemia hyponatremia hypotension
     hypothermia hypothyroidism hypotonia hypoventilation hypoxaemia hypoxemia
     hypoxia ileum ilium ischaemia ischemia laryngitis lymphoma melanoma narcolepsy
-    nephritis osteoarthritis osteomyelitis osteopenia osteoporosis pancreatitis
+    nephritis osteoarthritis osteomyelitis osteopenia osteoporosis palpation
+    palpitation palpitations pancreatitis
     paraplegia pericardial pericarditis peritoneal peritonitis pharyngitis pleural
     pleuritis pyelonephritis quadriplegia sarcoma septicaemia septicemia tachycardia
     tachypnea tachypnoea tonsillitis ureter urethra urethritis

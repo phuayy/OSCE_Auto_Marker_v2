@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 
 from app.api.dependencies import client_ip, extract_bearer_token, get_auth_payload, get_container
 from app.domain.users import ActionTokenPurpose
@@ -171,12 +171,17 @@ async def accept_invitation(
 async def request_password_reset(
     payload: PasswordResetRequest,
     request: Request,
+    background: BackgroundTasks,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     """Always the same answer, whatever the identifier names. If it names an
-    account with an address, that mailbox gets a link."""
+    account with an address, that mailbox gets a link.
+
+    The identifier is looked up only after the answer is sent: any work that
+    depends on it (the lookup, a token, the email) would otherwise show in the
+    response time and tell a caller which addresses have accounts."""
     _throttle(request, container)
-    await container.user_admin.request_password_reset(payload.identifier)
+    background.add_task(container.user_admin.request_password_reset, payload.identifier)
     return {"ok": True, "message": "If that account exists, an email with a reset link is on its way."}
 
 

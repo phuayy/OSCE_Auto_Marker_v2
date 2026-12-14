@@ -4,8 +4,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { IndicatorList } from '@/workspace/primitives.jsx';
 import { formatScore, isRawScoreDisplay } from '@/lib/scoreDisplay';
 import { useScoreDisplay } from '@/lib/useScoreDisplay';
+import { lookupTable } from '@/lib/lookupTable';
 
-const COMMUNICATION_LABEL_META = {
+const COMMUNICATION_LABEL_META = lookupTable({
   All: {
     color: 'bg-emerald-100 text-emerald-700',
     barColor: 'bg-emerald-500',
@@ -22,7 +23,7 @@ const COMMUNICATION_LABEL_META = {
     color: 'bg-rose-100 text-rose-700',
     barColor: 'bg-rose-500',
   },
-};
+});
 
 const DEFAULT_SCALE = { All: 3, Most: 2, Some: 1, None: 0 };
 

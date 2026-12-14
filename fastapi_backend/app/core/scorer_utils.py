@@ -5,8 +5,13 @@ import math
 import re
 from pathlib import Path
 
-TIMESTAMP_HMS_PATTERN = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})(?:[\.,](\d{1,3}))?")
-TIMESTAMP_MS_PATTERN = re.compile(r"(\d{1,2}):(\d{2})(?:[\.,](\d{1,3}))?")
+# [H:]MM:SS[.fraction]: a leading field of one to three digits, later fields
+# 00-59, and no match that starts or ends against a digit or a colon. The same
+# expression is parseEvidenceTimestamp's in src/lib/format.js; both are pinned
+# to test/fixtures/evidence_timestamps.json.
+EVIDENCE_TIMESTAMP_PATTERN = re.compile(
+    r"(?:^|[^\d:])(?:(\d{1,3}):([0-5]\d):([0-5]\d)|(\d{1,3}):([0-5]\d))(?:[.,](\d+))?(?![\d:])"
+)
 
 
 def read_generic_text(path: Path) -> str:
@@ -140,19 +145,25 @@ def safe_extract_payload(raw_text: str) -> tuple[dict, str | None]:
         return {}, f"Model JSON parse error: {error}"
 
 
-def normalize_timestamp(value: object) -> str | None:
+def evidence_timestamp_seconds(value: object) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return format_timestamp_seconds(float(value), include_ms=False) if math.isfinite(value) else None
-    text = str(value or "").strip()
-    for pattern, has_hours in [(TIMESTAMP_HMS_PATTERN, True), (TIMESTAMP_MS_PATTERN, False)]:
-        match = pattern.search(text)
-        if match:
-            parts = match.groups()
-            hours = int(parts[0]) if has_hours else 0
-            minutes, seconds, fraction = parts[1:] if has_hours else parts
-            total = hours * 3600 + int(minutes) * 60 + int(seconds) + float(f"0.{fraction or '0'}")
-            return format_timestamp_seconds(total, include_ms=False)
-    return None
+        return float(value) if math.isfinite(value) else None
+    match = EVIDENCE_TIMESTAMP_PATTERN.search(str(value or ""))
+    if match is None:
+        return None
+    hours, minutes, seconds, short_minutes, short_seconds, fraction = match.groups()
+    if hours is None:
+        whole = int(short_minutes) * 60 + int(short_seconds)
+    else:
+        whole = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+    return whole + float(f"0.{fraction or '0'}")
+
+
+def normalize_timestamp(value: object) -> str | None:
+    seconds = evidence_timestamp_seconds(value)
+    if seconds is None:
+        return None
+    return format_timestamp_seconds(math.floor(seconds), include_ms=False)
 
 
 def fold_criterion_label(label: object) -> str:

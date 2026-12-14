@@ -5,8 +5,9 @@ flag an item the rubric calls non-critical. Both used to read a marker word as
 a flag whatever surrounded it: the LLM fallback's check accepted a model's
 critical claim on "(non-critical)" and "Not essential", the deterministic
 parser flagged "[NON-CRITICAL CRITERIA]", and the fallback's look-behind read
-the previous item's marker when two items shared a line. Cached extractions
-made by those rules must not outlive them.
+the previous item's marker when two items shared a line, while a dash between
+a marker and its own label was read as the start of another item. Cached
+extractions made by those rules must not outlive them.
 """
 from __future__ import annotations
 
@@ -133,6 +134,33 @@ def test_a_marker_before_the_label_on_its_own_item_still_backs_the_claim() -> No
     result = extract(document, claims_all_critical(WASH, IDENTITY, CREAM))
 
     assert [c["is_critical"] for c in result.payload["criteria"]] == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    "washing_item",
+    [
+        f"1. CRITICAL - {WASH}",
+        f"1. [CRITICAL CRITERIA] - {WASH}",
+        f"1. {WASH} - critical",
+        f"1. {WASH} - essential for this station",
+    ],
+)
+def test_a_marker_set_off_from_its_label_by_a_dash_backs_the_claim(washing_item: str) -> None:
+    """A dash inside one item separates its marker from its label; it does not
+    start another item."""
+    document = llm_document(washing_item, f"2. {IDENTITY}", f"3. {CREAM}")
+
+    result = extract(document, claims_all_critical(WASH, IDENTITY, CREAM))
+
+    assert [c["is_critical"] for c in result.payload["criteria"]] == [True, False, False]
+
+
+def test_a_bullet_glyph_on_a_shared_line_still_ends_the_item_before_it() -> None:
+    document = llm_document(f"\u2022 {WASH} (critical) \u2022 {IDENTITY} \u2022 {CREAM}")
+
+    result = extract(document, claims_all_critical(WASH, IDENTITY, CREAM))
+
+    assert [c["is_critical"] for c in result.payload["criteria"]] == [True, False, False]
 
 
 # --- the deterministic parser ---------------------------------------------------
@@ -267,3 +295,30 @@ def test_an_llm_entry_validated_before_negation_was_read_is_re_extracted(tmp_pat
 
     assert rubric.method == "llm"
     assert [c["is_critical"] for c in rubric.criteria] == [False, True, False]
+
+
+def test_an_llm_entry_that_read_a_dash_as_a_new_item_is_re_extracted(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "case.txt"
+    path.write_text(llm_document(f"1. CRITICAL - {WASH}", f"2. {IDENTITY}", f"3. {CREAM}"), encoding="utf-8")
+    cache = tmp_path / "cache"
+    digest = case_study_rubric.file_digest(path)
+    entry = case_study_rubric.entry_path(cache, digest)
+    entry.parent.mkdir(parents=True)
+    # What the validator before this fix ("rubric-extraction-v3") kept: the
+    # flag downgraded, because the dash cut the marker off from its label.
+    stale = [
+        {"label": WASH, "is_critical": False},
+        {"label": IDENTITY, "is_critical": False},
+        {"label": CREAM, "is_critical": False},
+    ]
+    extraction = {"method": "llm", "model": "m", "provider": "p", "prompt_version": "rubric-extraction-v3", "warnings": []}
+    entry.write_text(
+        json.dumps(_cache_entry(digest, case_study_rubric.EXTRACTOR_VERSION, stale, extraction)),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(fb, "build_router_from_env", lambda: FakeRouter(claims_all_critical(WASH, IDENTITY, CREAM)))
+
+    rubric = case_study_rubric.load_case_study_rubric(path, cache_dir=cache)
+
+    assert rubric.method == "llm"
+    assert [c["is_critical"] for c in rubric.criteria] == [True, False, False]

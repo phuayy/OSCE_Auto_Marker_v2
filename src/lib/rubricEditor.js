@@ -7,8 +7,10 @@
 // form can say what is wrong before the save round trip. The server still
 // validates: this is a convenience, never the gate.
 
+import { lookupTable } from './lookupTable.js';
+
 export const SCORE_LABELS = ['All', 'Most', 'Some', 'None'];
-export const DEFAULT_SCORING_SCALE = Object.freeze({ All: 3, Most: 2, Some: 1, None: 0 });
+export const DEFAULT_SCORING_SCALE = lookupTable({ All: 3, Most: 2, Some: 1, None: 0 });
 export const MAX_LEVEL_POINTS = 100;
 export const MIN_CRITERIA = 2;
 export const MAX_CRITERIA = 60;

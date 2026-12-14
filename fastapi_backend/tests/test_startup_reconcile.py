@@ -163,3 +163,74 @@ def test_a_start_that_died_before_its_job_was_queued_is_handed_back_after_a_rest
         await container.shutdown()
 
     asyncio.run(_run())
+
+
+def _commit_assembly(container, session_id: str):
+    """What ``AsyncUploadService._commit_assembled`` writes, in one transaction:
+    the run's job (which waited for the upload until now) and ``prepare_media``
+    queued, then the session ``queued`` with its media record ``queued``."""
+
+    async def commit() -> None:
+        async with container.orm_database.unit_of_work():
+            await container.jobs.enqueue(session_id, "process_session", {"uploadId": "u-1"}, auto_start=False)
+            await container.jobs.enqueue(session_id, "prepare_media", {"uploadId": "u-1"}, auto_start=False)
+
+            def to_queued(session: dict[str, Any]) -> None:
+                session["status"] = "queued"
+                session["files"]["video"]["media"] = {"status": "queued", "error": None}
+
+            await container.sessions.update(session_id, to_queued)
+
+    return commit
+
+
+# The boot sweeps' reads: each sweep reads the session list once and the job
+# rows once (sessions, then media), so the commit can precede any of four.
+SWEEP_READS = 4
+
+
+@pytest.mark.parametrize("commit_before_read", range(1, SWEEP_READS + 1))
+def test_an_upload_assembly_that_commits_during_the_boot_sweep_is_kept(tmp_path, commit_before_read) -> None:
+    """Upload recovery resumes an interrupted assembly as a background task
+    that keeps running while the queue's boot sweeps do, so its commit can land
+    before any read they make. The commit queues the run's job and
+    ``prepare_media`` and moves the session from ``assembling`` to ``queued``
+    with its media ``queued``. A sweep that read the jobs before the sessions
+    would see a session (or its media) claiming a job the jobs it read lack,
+    and fail a run, or a conversion, that is about to start."""
+
+    async def _run() -> None:
+        container = await _boot(tmp_path)
+        video = tmp_path / "video.mp4"
+        video.write_bytes(b"x")
+        await container.sessions.write(_session("assembling", "assembling", video))
+        await container.jobs.create_waiting_job("assembling", "process_session", {"uploadId": "u-1"})
+        await container.shutdown()
+
+        rebooted = await _boot(tmp_path)
+        commit = _commit_assembly(rebooted, "assembling")
+        reads = 0
+
+        def _assembly_commits_before(read):
+            async def _read(*args, **kwargs):
+                nonlocal reads
+                reads += 1
+                if reads == commit_before_read:
+                    await commit()
+                return await read(*args, **kwargs)
+
+            return _read
+
+        rebooted.sessions.list_sessions = _assembly_commits_before(rebooted.sessions.list_sessions)  # type: ignore[method-assign]
+        repository = rebooted.jobs.repository
+        repository.in_progress_session_ids = _assembly_commits_before(repository.in_progress_session_ids)  # type: ignore[method-assign]
+        await rebooted.jobs.startup(dispatch_queued=False, recover_interrupted=True)
+
+        assert reads == SWEEP_READS
+        session = await rebooted.sessions.read("assembling")
+        assert session["status"] == "queued"
+        assert not session.get("error")
+        assert session["files"]["video"]["media"]["status"] == "queued"
+        await rebooted.shutdown()
+
+    asyncio.run(_run())

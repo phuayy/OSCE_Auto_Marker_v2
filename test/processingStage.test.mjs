@@ -15,6 +15,17 @@ import {
 const SLICES = PIPELINE_STAGE_SEQUENCE.length + 1;
 const TRANSCRIPTION_INDEX = PIPELINE_STAGE_SEQUENCE.findIndex(([step]) => step === 'transcription');
 
+// A processing run starts where `queued` leaves off (0.15, just above it) and
+// places its step credits on the rest of the bar.
+const PROCESSING_FLOOR = 0.15;
+function pipelineFraction(credits) {
+  return PROCESSING_FLOOR + (1 - PROCESSING_FLOOR) * (credits / SLICES);
+}
+
+function assertClose(actual, expected, message) {
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${message || ''} expected ${expected}, got ${actual}`);
+}
+
 function processing(fields = {}) {
   return { status: 'processing', workflow: 'standard', ...fields };
 }
@@ -44,12 +55,12 @@ test('every in-flight status yields a stage', () => {
   }
 });
 
-test('a step without a reading is credited in full, as before', () => {
+test('a step without a reading sits at its own start until it reports', () => {
   const stage = describeProcessingStage(processing({ currentStep: 'transcription' }));
 
   assert.equal(stage.label, 'Transcribing speech');
   assert.equal(stage.stepPercent, null);
-  assert.equal(stage.fraction, (TRANSCRIPTION_INDEX + 1) / SLICES);
+  assertClose(stage.fraction, pipelineFraction(TRANSCRIPTION_INDEX));
 });
 
 test('a streamed reading moves the bar inside the step slice', () => {
@@ -57,9 +68,9 @@ test('a streamed reading moves the bar inside the step slice', () => {
   const middle = describeProcessingStage(processing({ currentStep: 'transcription', stepProgress: 50 }));
   const end = describeProcessingStage(processing({ currentStep: 'transcription', stepProgress: 100 }));
 
-  assert.equal(start.fraction, TRANSCRIPTION_INDEX / SLICES);
-  assert.equal(middle.fraction, (TRANSCRIPTION_INDEX + 0.5) / SLICES);
-  assert.equal(end.fraction, (TRANSCRIPTION_INDEX + 1) / SLICES);
+  assertClose(start.fraction, pipelineFraction(TRANSCRIPTION_INDEX));
+  assertClose(middle.fraction, pipelineFraction(TRANSCRIPTION_INDEX + 0.5));
+  assertClose(end.fraction, pipelineFraction(TRANSCRIPTION_INDEX + 1));
   assert.ok(start.fraction < middle.fraction && middle.fraction < end.fraction);
 });
 
@@ -78,7 +89,7 @@ test('a non-numeric reading is ignored rather than rendered', () => {
   for (const stepProgress of [null, undefined, '', 'NaN', {}]) {
     const stage = describeProcessingStage(processing({ currentStep: 'transcription', stepProgress }));
     assert.equal(stage.stepPercent, null, `stepProgress=${JSON.stringify(stepProgress)}`);
-    assert.equal(stage.fraction, (TRANSCRIPTION_INDEX + 1) / SLICES);
+    assertClose(stage.fraction, pipelineFraction(TRANSCRIPTION_INDEX), `stepProgress=${JSON.stringify(stepProgress)}`);
   }
 });
 
@@ -94,7 +105,7 @@ test('a long-workflow session shows boundary detection, not a step gauge', () =>
   // A reading that belongs to some other step must not be borrowed: a bar fed
   // from a stale value would sit still for the whole run and look like a hang.
   assert.equal(stage.stepPercent, null);
-  assert.equal(stage.fraction, 0.5);
+  assert.equal(stage.fraction, PROCESSING_FLOOR);
 });
 
 test('a running detector moves the long-workflow bar', () => {
@@ -122,18 +133,18 @@ test('the long-workflow bar starts above empty and stops short of full', () => {
   assert.ok(end.fraction > 0.9 && end.fraction < 1, `unexpected ${end.fraction}`);
 });
 
-test('a detector that has not reported yet falls back to the fixed midpoint', () => {
+test('a detector that has not reported yet sits at the start of its span', () => {
   const stage = describeProcessingStage(processing({ workflow: 'long', currentStep: 'person_detection' }));
 
   assert.equal(stage.stepPercent, null);
-  assert.equal(stage.fraction, 0.5);
+  assert.equal(stage.fraction, PROCESSING_FLOOR);
 });
 
 test('the long-workflow gauge survives a session with no step recorded', () => {
   const stage = describeProcessingStage(processing({ workflow: 'long' }));
 
   assert.equal(stage.label, 'Detecting student boundaries');
-  assert.equal(stage.fraction, 0.5);
+  assert.equal(stage.fraction, PROCESSING_FLOOR);
 });
 
 test('an unrecognised step falls back to a generic stage', () => {
@@ -248,9 +259,9 @@ test('content finishing first hands the label to the still-running communication
 
   assert.equal(stage.label, 'Scoring communication');
   assert.equal(stage.stepPercent, null);
-  // One completed (1 credit) + one running with no reading (credited in full,
-  // 1 credit) = 2 of the 9 slices.
-  assert.equal(stage.fraction, 2 / SLICES);
+  // One completed (1 credit) + one running with no reading (no credit until it
+  // reports) = 1 of the 9 slices.
+  assertClose(stage.fraction, pipelineFraction(1));
 });
 
 test('both branches completed advances to the next sequence step', () => {
@@ -265,7 +276,7 @@ test('both branches completed advances to the next sequence step', () => {
 
   assert.equal(stage.label, 'Saving results');
   assert.equal(stage.stepPercent, null);
-  assert.equal(stage.fraction, 2 / SLICES);
+  assertClose(stage.fraction, pipelineFraction(2));
 });
 
 test('a legacy whisperx entry in `steps` still occupies the transcription slot', () => {
@@ -280,7 +291,7 @@ test('a legacy whisperx entry in `steps` still occupies the transcription slot',
 
   assert.equal(stage.label, 'Transcribing speech');
   assert.equal(stage.stepPercent, 50);
-  assert.equal(stage.fraction, (TRANSCRIPTION_INDEX + 0.5) / SLICES);
+  assertClose(stage.fraction, pipelineFraction(TRANSCRIPTION_INDEX + 0.5));
 });
 
 test('an unrecognised key in `steps` is ignored rather than crashing the gauge', () => {
@@ -304,9 +315,122 @@ test('steps credits stay below one full slice per step, keeping the total under 
   const stage = describeProcessingStage(processing({ steps: everythingRunningAtOneHundred }));
 
   assert.ok(stage.fraction < 1, `unexpected ${stage.fraction}`);
-  assert.equal(stage.fraction, PIPELINE_STAGE_SEQUENCE.length / SLICES);
+  assertClose(stage.fraction, pipelineFraction(PIPELINE_STAGE_SEQUENCE.length));
 });
 
 test('steps sanity indices used above are the ones this suite assumes', () => {
   assert.ok(COMMUNICATION_INDEX >= 0 && CONTENT_INDEX > COMMUNICATION_INDEX);
+});
+
+// ---------------------------------------------------------------------------
+// Monotonic: CLAUDE.md promises the bar never moves backwards during a run.
+// Each sequence below is the list projections a real run passes through, in
+// the order the backend writes them (`_set_pipeline_step_state` clears a
+// step's reading when it starts; `record_progress` then streams 0..100).
+// ---------------------------------------------------------------------------
+
+function assertNeverMovesBack(name, entries) {
+  let previous = null;
+  for (const [index, entry] of entries.entries()) {
+    const stage = describeProcessingStage(entry);
+    assert.notEqual(stage, null, `${name}: entry ${index} is in flight`);
+    if (previous !== null) {
+      assert.ok(
+        stage.fraction >= previous.fraction,
+        `${name}: entry ${index} (${stage.label}) dropped the bar ${previous.fraction} -> ${stage.fraction}`,
+      );
+    }
+    previous = stage;
+  }
+}
+
+const done = { status: 'completed' };
+const running = (progress) => (progress === undefined ? { status: 'running' } : { status: 'running', progress });
+
+test('the first reading of a step never lowers the bar (finding: 0.222 -> 0.117)', () => {
+  const silent = describeProcessingStage(
+    processing({ steps: { audio_extraction: done, transcription: running() } }),
+  );
+  const fivePercent = describeProcessingStage(
+    processing({ steps: { audio_extraction: done, transcription: running(5) } }),
+  );
+
+  assert.ok(fivePercent.fraction >= silent.fraction, `${silent.fraction} -> ${fivePercent.fraction}`);
+});
+
+test('starting the first step never lowers the bar below queued (finding: 0.1 -> 0.0)', () => {
+  const queued = describeProcessingStage({ status: 'queued' });
+  const firstStep = describeProcessingStage(processing({ steps: { audio_extraction: running(0) } }));
+
+  assert.ok(firstStep.fraction >= queued.fraction, `${queued.fraction} -> ${firstStep.fraction}`);
+});
+
+test('a standard run with parallel scoring never moves the bar back', () => {
+  const upToNormalization = { audio_extraction: done, transcription: done, transcript_normalization: done };
+  const upToScoring = { ...upToNormalization, llm_preprocess: { status: 'skipped' } };
+  assertNeverMovesBack('standard', [
+    { status: 'assembling' },
+    { status: 'queued' },
+    processing(),
+    processing({ steps: {} }),
+    processing({ steps: { audio_extraction: running() } }),
+    processing({ steps: { audio_extraction: done } }),
+    processing({ steps: { audio_extraction: done, transcription: running() } }),
+    processing({ steps: { audio_extraction: done, transcription: running(0) } }),
+    processing({ steps: { audio_extraction: done, transcription: running(5) } }),
+    processing({ steps: { audio_extraction: done, transcription: running(100) } }),
+    processing({ steps: { audio_extraction: done, transcription: done } }),
+    processing({ steps: { audio_extraction: done, transcription: done, transcript_normalization: running() } }),
+    processing({ steps: upToNormalization }),
+    processing({ steps: upToScoring }),
+    processing({ steps: { ...upToScoring, audio_professionalism: running(), content_scoring: running() } }),
+    processing({ steps: { ...upToScoring, audio_professionalism: running(), content_scoring: running(40) } }),
+    processing({ steps: { ...upToScoring, audio_professionalism: done, content_scoring: running(40) } }),
+    processing({
+      steps: { ...upToScoring, audio_professionalism: done, communication_scoring: running(), content_scoring: running(80) },
+    }),
+    processing({
+      steps: { ...upToScoring, audio_professionalism: done, communication_scoring: running(), content_scoring: done },
+    }),
+    processing({
+      steps: { ...upToScoring, audio_professionalism: done, communication_scoring: done, content_scoring: done },
+    }),
+    processing({
+      steps: {
+        ...upToScoring,
+        audio_professionalism: done,
+        communication_scoring: done,
+        content_scoring: done,
+        assessment_persistence: running(),
+      },
+    }),
+  ]);
+});
+
+test('a row with no `steps` (legacy scalar path) never moves the bar back', () => {
+  assertNeverMovesBack('legacy', [
+    { status: 'queued' },
+    processing(),
+    processing({ currentStep: 'audio_extraction' }),
+    processing({ currentStep: 'audio_extraction', stepProgress: 0 }),
+    processing({ currentStep: 'whisperx' }),
+    processing({ currentStep: 'whisperx', stepProgress: 5 }),
+    processing({ currentStep: 'whisperx', stepProgress: 100 }),
+    processing({ currentStep: 'transcript_normalization' }),
+    processing({ currentStep: 'content_scoring' }),
+    processing({ currentStep: 'assessment_persistence' }),
+  ]);
+});
+
+test('a long-workflow split never moves the bar back', () => {
+  const long = (fields) => processing({ workflow: 'long', ...fields });
+  assertNeverMovesBack('long', [
+    { status: 'queued' },
+    long(),
+    long({ currentStep: 'person_detection' }),
+    long({ currentStep: 'person_detection', stepProgress: 0 }),
+    long({ currentStep: 'person_detection', stepProgress: 5 }),
+    long({ currentStep: 'person_detection', stepProgress: 100 }),
+  ]);
+  assertNeverMovesBack('long, bell', [{ status: 'queued' }, long(), long({ currentStep: 'bell_detection' })]);
 });

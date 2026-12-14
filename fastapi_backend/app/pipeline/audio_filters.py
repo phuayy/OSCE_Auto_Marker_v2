@@ -45,8 +45,9 @@ MAX_CHAIN_LENGTH = 500
 # Characters a filter option may contain. Excluded on purpose: ``;`` (a second
 # chain), ``[`` / ``]`` (pad labels that wire filters together), quotes and
 # backslash (ffmpeg's escaping), whitespace, and ``,`` (the chain separator).
-_OPTION_PATTERN = re.compile(r"^[A-Za-z0-9_.+\-*/:=|]+$")
-_NAME_PATTERN = re.compile(r"^[a-z0-9_]+$")
+# Applied with ``fullmatch``: a ``$`` anchor also matches before a trailing newline.
+_OPTION_PATTERN = re.compile(r"[A-Za-z0-9_.+\-*/:=|]+")
+_NAME_PATTERN = re.compile(r"[a-z0-9_]+")
 
 
 def validate_filter_chain(chain: str) -> str:
@@ -59,12 +60,12 @@ def validate_filter_chain(chain: str) -> str:
         raise ValueError(f"The filter chain is longer than {MAX_CHAIN_LENGTH} characters.")
     for part in text.split(","):
         name, separator, options = part.partition("=")
-        if not _NAME_PATTERN.match(name):
+        if not _NAME_PATTERN.fullmatch(name):
             raise ValueError(f"'{part}' is not a plain 'filter' or 'filter=option=value' entry.")
         if name not in ALLOWED_FILTERS:
             allowed = ", ".join(sorted(ALLOWED_FILTERS))
             raise ValueError(f"The ffmpeg filter '{name}' is not allowed. Allowed filters: {allowed}.")
-        if separator and not _OPTION_PATTERN.match(options):
+        if separator and not _OPTION_PATTERN.fullmatch(options):
             raise ValueError(
                 f"The options of '{name}' may only use letters, digits and . _ + - * / : = | "
                 "(no quotes, brackets, semicolons or spaces)."

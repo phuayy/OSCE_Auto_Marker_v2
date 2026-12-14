@@ -62,6 +62,10 @@ def test_safe_chains_pass(chain: str) -> None:
         "highpass=",
         "highpass=f=80,,loudnorm",
         "highpass=f=80\nloudnorm",
+        # A newline that ends an entry: a ``$``-anchored ``match`` accepts it.
+        "volume=volume=2\n,lowpass=f=1",
+        "highpass=f=80\n,loudnorm",
+        "lowpass\n,volume",
         "a" * 600,
     ],
 )
@@ -84,6 +88,13 @@ def test_the_option_boundary_refuses_a_graph_and_accepts_unfiltered() -> None:
     assert validate_options(WHISPERX, {"audioFilters": "highpass=f=100"}) == {"audioFilters": "highpass=f=100"}
 
 
+def test_a_newline_ending_an_entry_is_named_as_a_bad_entry() -> None:
+    with pytest.raises(ValueError, match="may only use letters"):
+        validate_filter_chain("volume=volume=2\n,lowpass=f=1")
+    with pytest.raises(ValueError, match="is not a plain"):
+        validate_filter_chain("lowpass\n,volume")
+
+
 def test_a_blank_model_is_refused_rather_than_passed_to_the_cli() -> None:
     with pytest.raises(TranscriptionOptionError, match="must not be empty"):
         validate_options(WHISPERX, {"model": "  "})
@@ -102,6 +113,11 @@ def test_an_invalid_env_chain_is_flagged_at_startup() -> None:
     warnings = Settings(whisperx_audio_filters=GRAPH).collect_runtime_warnings()
     assert any("WHISPERX_AUDIO_FILTERS" in warning for warning in warnings)
     assert not any("AUDIO_FILTERS" in warning for warning in Settings().collect_runtime_warnings())
+
+
+def test_an_env_chain_with_an_embedded_newline_is_flagged_at_startup() -> None:
+    warnings = Settings(canary_audio_filters="highpass=f=80\n,loudnorm").collect_runtime_warnings()
+    assert any("CANARY_AUDIO_FILTERS" in warning for warning in warnings)
 
 
 # --- which parameters are deployment-scoped ----------------------------------
@@ -191,7 +207,7 @@ def test_an_admin_sets_the_deployment_chain_and_a_graph_is_refused_for_them_too(
     assert ok.status_code == 200, ok.text
     assert ok.json()["settings"]["transcriptionEngineOptions"]["whisperx"]["audioFilters"] == "highpass=f=100,loudnorm"
 
-    for bad in (GRAPH, "highpass=f=80;loudnorm", "[a]highpass[b]"):
+    for bad in (GRAPH, "highpass=f=80;loudnorm", "[a]highpass[b]", "volume=volume=2\n,lowpass=f=1"):
         refused = client.patch(
             "/api/admin/settings",
             json={"transcriptionEngineOptions": {"whisperx": {"audioFilters": bad}}},

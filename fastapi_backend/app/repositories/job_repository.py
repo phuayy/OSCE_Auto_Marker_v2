@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import AppError
 from app.core.json_utils import read_json_file
-from app.core.utils import utc_now_iso
+from app.core.utils import fixed_utc_iso, normalize_utc_iso, utc_now_iso
 from app.database.models import JobAttemptRecord, JobEventRecord, JobRecord, SessionRecord
 from app.database.orm import OrmDatabase
 from app.domain.sessions import ensure_source_video_kept
@@ -31,6 +31,7 @@ from app.domain.jobs import (
 # the work itself.
 ATTEMPT_INTERRUPTED = "interrupted"
 ATTEMPT_RUNNING = "running"
+INTERRUPTED_BY_RESTART = "Interrupted by a server restart."
 
 # Where a job's payload records the engine run it was handed to (Hatchet's run
 # id, when it was dispatched, which task). ``LEGACY_DISPATCH_RUN_ID_KEY`` is the
@@ -93,8 +94,11 @@ class JobRepository:
       second worker's matches nothing. That is what makes the claim atomic on
       SQLite and PostgreSQL alike without either a lock table or
       ``SELECT FOR UPDATE``.
-    * **Timestamps are ISO-8601 UTC text.** They are compared and ordered as
-      strings and travel to the browser as-is; see ``JobRecord``.
+    * **Timestamps are fixed-width ISO-8601 UTC text**
+      (``YYYY-MM-DDTHH:MM:SS.ffffffZ``, ``app.core.utils.fixed_utc_iso``).
+      They are compared and ordered as strings and travel to the browser
+      as-is, which is sound only because every value has the one width;
+      see ``JobRecord``.
 
     Every method here that reads a row and then writes it back inside the same
     ``transaction()`` calls :meth:`OrmDatabase.ensure_write_locked` as its
@@ -116,8 +120,7 @@ class JobRepository:
     a schema with no ORM ``relationship()`` wiring between these tables to let
     SQLAlchemy infer that insert order on its own. A method that only ever
     executes a single conditional ``UPDATE`` with no prior read
-    (``touch_heartbeat``), or that writes before it reads
-    (``recover_interrupted_jobs``), has nothing to protect and takes no lock.
+    (``touch_heartbeat``) has nothing to protect and takes no lock.
     """
 
     def __init__(self, database: OrmDatabase | Path, legacy_jobs_dir: Path | None = None) -> None:
@@ -317,9 +320,24 @@ class JobRepository:
 
     async def recover_interrupted_jobs(self) -> list[dict[str, Any]]:
         """Requeue everything a stopped process left ``running``, then return the
-        whole queue in dispatch order."""
+        whole queue in dispatch order.
+
+        The attempts those runs held are closed as ``interrupted`` in the same
+        transaction, so the ledger never shows a killed run beside the next
+        claim's. Every open attempt is closed, not only those of the jobs
+        requeued here: recovery runs only where no run can be alive (API role,
+        local backend, before dispatch), so an open attempt is always a dead
+        run's, including one an earlier build's restart left behind.
+        """
         now = utc_now_iso()
         async with self.database.transaction() as db:
+            await self.database.ensure_write_locked(db)
+            await db.execute(
+                update(JobAttemptRecord)
+                .where(JobAttemptRecord.ended_at.is_(None))
+                .values(status=ATTEMPT_INTERRUPTED, ended_at=now, error=INTERRUPTED_BY_RESTART)
+                .execution_options(synchronize_session=False)
+            )
             await db.execute(
                 update(JobRecord)
                 .where(JobRecord.status == JobStatus.RUNNING)
@@ -864,11 +882,10 @@ def _unclaimed(row: JobRecord) -> JobClaim:
 
 
 def _iso_seconds_ago(seconds: int) -> str:
-    """A UTC timestamp ``seconds`` in the past, formatted exactly like
-    :func:`utc_now_iso` — this table's timestamps are ISO-8601 UTC text,
-    compared and ordered as strings (see the module docstring), so a cutoff
-    for that comparison must share its precision and format."""
-    return (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+    """A UTC timestamp ``seconds`` in the past, in the one fixed-width form
+    every stored job timestamp has (see the module docstring), so comparing it
+    with ``locked_at`` as strings compares instants."""
+    return fixed_utc_iso(datetime.now(timezone.utc) - timedelta(seconds=seconds))
 
 
 def _queued_in_order():
@@ -903,9 +920,14 @@ def _to_job_dict(row: JobRecord) -> dict[str, Any]:
 
 
 def _columns_from_job_dict(job: dict[str, Any]) -> dict[str, Any]:
-    """Column values for one job, defaulting the fields a caller may omit."""
-    updated_at = str(job.get("updatedAt") or "") or utc_now_iso()
-    created_at = str(job.get("createdAt") or "") or updated_at
+    """Column values for one job, defaulting the fields a caller may omit.
+
+    Every timestamp is rewritten in the fixed-width form (``normalize_utc_iso``)
+    whatever width or offset the caller's document spelled it in, a legacy job
+    file included; a value that is not a timestamp counts as absent.
+    """
+    updated_at = normalize_utc_iso(job.get("updatedAt")) or utc_now_iso()
+    created_at = normalize_utc_iso(job.get("createdAt")) or updated_at
     payload = job.get("payload")
     return {
         "id": str(job["id"]),
@@ -917,12 +939,12 @@ def _columns_from_job_dict(job: dict[str, Any]) -> dict[str, Any]:
         "payload_json": _dump_json(payload if isinstance(payload, dict) else {}),
         "error": str(job["error"]) if job.get("error") else None,
         "created_at": created_at,
-        "queued_at": str(job["queuedAt"]) if job.get("queuedAt") else None,
-        "started_at": str(job["startedAt"]) if job.get("startedAt") else None,
-        "ended_at": str(job["endedAt"]) if job.get("endedAt") else None,
-        "requeued_at": str(job["requeuedAt"]) if job.get("requeuedAt") else None,
+        "queued_at": normalize_utc_iso(job.get("queuedAt")),
+        "started_at": normalize_utc_iso(job.get("startedAt")),
+        "ended_at": normalize_utc_iso(job.get("endedAt")),
+        "requeued_at": normalize_utc_iso(job.get("requeuedAt")),
         "locked_by": str(job["lockedBy"]) if job.get("lockedBy") else None,
-        "locked_at": str(job["lockedAt"]) if job.get("lockedAt") else None,
+        "locked_at": normalize_utc_iso(job.get("lockedAt")),
         "updated_at": updated_at,
     }
 

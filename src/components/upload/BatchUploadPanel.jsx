@@ -6,20 +6,21 @@ import { Progress } from '@/components/ui/progress';
 import { ITEM_STATUS } from '@/lib/batchUpload';
 import { formatFileSize } from '@/lib/uploadPreview';
 import UploadProbeNotice from '@/components/upload/UploadProbeNotice.jsx';
+import { lookupTable } from '@/lib/lookupTable';
 
-const STATUS_LABEL = {
+const STATUS_LABEL = lookupTable({
   [ITEM_STATUS.WAITING]: 'Waiting',
   [ITEM_STATUS.UPLOADING]: 'Uploading',
   [ITEM_STATUS.FINALIZING]: 'Finalizing',
   [ITEM_STATUS.DONE]: 'Sent — track it in Saved sessions',
   [ITEM_STATUS.FAILED]: 'Failed',
   [ITEM_STATUS.SKIPPED]: 'Cancelled',
-};
+});
 
-const STATUS_TONE = {
+const STATUS_TONE = lookupTable({
   [ITEM_STATUS.DONE]: 'text-emerald-700',
   [ITEM_STATUS.FAILED]: 'text-rose-700',
-};
+});
 
 function BatchRow({ item, caseStudySize, locked, onRename, onRemove }) {
   const editable = !locked && item.status === ITEM_STATUS.WAITING;

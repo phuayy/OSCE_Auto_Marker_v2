@@ -19,6 +19,8 @@
 // refresh, so the filter a chart is drawn from can never name something the
 // controls would not let the user pick.
 
+import { lookupTable } from './lookupTable.js';
+
 export const DATE_PRESETS = [
   { value: 'all', label: 'All time' },
   { value: '7d', label: 'Last 7 days' },
@@ -27,7 +29,7 @@ export const DATE_PRESETS = [
   { value: 'custom', label: 'Custom range' },
 ];
 
-const PRESET_DAYS = { '7d': 7, '30d': 30, '90d': 90 };
+const PRESET_DAYS = lookupTable({ '7d': 7, '30d': 30, '90d': 90 });
 
 export function emptyFilter() {
   return { preset: 'all', dateFrom: '', dateTo: '', sessionIds: [], studentId: '' };

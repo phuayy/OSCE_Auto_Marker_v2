@@ -29,23 +29,24 @@ import {
   startBlockingReason,
   shouldReadContainer,
 } from '@/lib/uploadPreview';
+import { lookupTable } from '@/lib/lookupTable';
 
 // A browser that neither loads nor refuses a file (some stall on formats they
 // do not know) must not leave the chip on "Checking" for ever.
 const CHECK_TIMEOUT_MS = 8000;
 
-const VERDICT_TONE = {
+const VERDICT_TONE = lookupTable({
   [Verdict.PLAYS]: 'success',
   [Verdict.WILL_CONVERT]: 'info',
   [Verdict.REJECTED]: 'danger',
   [Verdict.UNKNOWN]: 'neutral',
-};
+});
 
-const SEVERITY_CLASS = {
+const SEVERITY_CLASS = lookupTable({
   [Severity.ERROR]: 'text-rose-700',
   [Severity.WARNING]: 'text-amber-800',
   [Severity.INFO]: 'text-slate-600',
-};
+});
 
 function fileFacts(file) {
   return file ? { name: file.name, type: file.type, size: file.size } : null;

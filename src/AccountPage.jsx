@@ -10,6 +10,7 @@ import { identityLabel, roleLabel } from '@/lib/authz';
 import { THEME_PREFERENCES, ThemePreference, describeThemePreference } from '@/lib/theme';
 import { useTheme } from '@/lib/useTheme';
 import { PASSWORD_MIN_LENGTH, passwordProblems } from '@/lib/userAdmin';
+import { lookupTable } from '@/lib/lookupTable';
 
 // The signed-in user's own account (#/account): who the server says they
 // are, the one thing anyone may change about their own access — the
@@ -200,11 +201,11 @@ export default function AccountPage({ identity: initialIdentity = null, onBack, 
   );
 }
 
-const PREFERENCE_ICONS = {
+const PREFERENCE_ICONS = lookupTable({
   [ThemePreference.SYSTEM]: Monitor,
   [ThemePreference.LIGHT]: Sun,
   [ThemePreference.DARK]: Moon,
-};
+});
 
 // The three-way choice the header's one-click toggle stands in for. A
 // radio-card group like every other "choose one" in the app; it applies on

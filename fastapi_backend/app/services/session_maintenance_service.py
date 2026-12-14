@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,41 @@ _BRANCH_OUTPUT_KEYS = {
     ScoringBranch.CONTENT: OutputKey.SCORES,
     ScoringBranch.COMMUNICATION: OutputKey.COMMUNICATION_SCORES,
 }
+
+
+@dataclass(frozen=True)
+class _VideoClaim:
+    """One session's video, claimed by a retention purge."""
+
+    session_id: str
+    video: dict[str, Any]  # the record as claimed: what the purge deletes
+    clip_files: tuple[str, ...]  # the files its clip list names (a recording's only)
+    inherited: bool  # claimed by an earlier, interrupted purge: never released
+
+
+class _VideoInUse(Exception):
+    """Something may be reading a video the purge wanted: try again next sweep."""
+
+
+def _mark_video_purged(claimed_at: str, completed_at: str) -> SessionMutator:
+    """Record a finished purge: no file fields left on the video or on any clip
+    (the clip list itself, its labels and ranges, is kept)."""
+
+    def mark(current: dict[str, Any]) -> Any:
+        files = current.get("files")
+        video = files.get("video") if isinstance(files, dict) else None
+        if not isinstance(video, dict) or video.get("purgeCompletedAt"):
+            return False
+        video.update({"absolutePath": None, "url": None, "playback": None, "poster": None})
+        video["purgedAt"] = video.get("purgedAt") or claimed_at
+        video["purgeCompletedAt"] = completed_at
+        for clip in session_clips(current):
+            if isinstance(clip, dict):
+                clip["absolutePath"] = None
+                clip["url"] = None
+        return None
+
+    return mark
 
 
 class SessionInFlightError(AppError):
@@ -238,37 +274,125 @@ class SessionMaintenanceService:
         return purged
 
     async def purge_expired_video(self, session_id: str) -> bool:
-        """Delete one top-level session's stored video file, leaving its
+        """Delete one top-level session's stored footage, leaving its
         transcript, scores and every other artifact untouched.
 
+        A recording's footage is its upload (with the playable copy and poster
+        made from it) and, for a long recording, every clip cut from it: the
+        whole ``clips/<session>/`` directory, superseded plans and re-cuts
+        included. A clip child's video *is* one of those clips, so the purge
+        claims the child's video record too, the same way it claims the
+        upload. Nothing deletes a clip that a child record still names as a
+        live video, and every path that would queue work on a claimed video
+        refuses it (``ensure_source_video_kept``).
+
         Admitted the way a run is (``_admit``): one ``sessions.update``
-        mutator claims the video by writing ``purgedAt`` — only when
-        ``source_video_in_use`` is false, in the same write — before anything
-        is deleted. From that write on, every path that queues work on the
-        source refuses it (``ensure_source_video_kept``), so a run can never
-        be admitted between the decision and the delete. The job rows are
-        checked after the claim, because they are the authority on side tasks
-        the session record no longer shows (an export's retry waiting out its
-        backoff); a claim this call made and then cannot act on is released.
+        mutator per record claims its video by writing ``purgedAt`` — only
+        when ``source_video_in_use`` is false, in the same write — before
+        anything is deleted. The job rows are checked after the claims,
+        because they are the authority on side tasks the session records no
+        longer show (an export's retry waiting out its backoff). If the
+        recording or any of its clip children is busy, every claim this call
+        made is released and the next sweep tries again.
 
         Idempotent and safe to call speculatively: a session with no video on
         disk, one already purged, one in use, or a clip-assessment child
-        (whose ``files.video`` is its parent's exported clip, not its own) is
-        a no-op that returns ``False``. A claim left by an interrupted purge
-        (``purgedAt`` set, path still recorded) is finished, never undone.
+        (purged only through its recording) is a no-op that returns
+        ``False``. A claim left by an interrupted purge (``purgedAt`` set,
+        ``purgeCompletedAt`` not) is finished, never undone.
         """
         claimed_at = utc_now_iso()
+        try:
+            recording = await self._claim_video(session_id, claimed_at, parent_id=None)
+        except _VideoInUse:
+            return False
+        if recording is None:
+            return False
+        claims = [recording]
+        try:
+            for child_id in await self.sessions.list_child_ids(session_id):
+                child = await self._claim_video(child_id, claimed_at, parent_id=session_id)
+                if child is not None:
+                    claims.append(child)
+            for claim in claims:
+                if await self.jobs.has_job_in_progress(claim.session_id):
+                    raise _VideoInUse()
+            # The committed object in object storage under STORAGE_BACKEND=gcs
+            # (or any other backend ``ObjectStorage.delete_committed_object``
+            # is wired for) goes first and its exception propagates: a failure
+            # stops the purge before any local file goes, and the sweep
+            # retries on its next run.
+            storage_ref = recording.video.get("storageRef")
+            if self.storage is not None and isinstance(storage_ref, dict):
+                await self.storage.delete_committed_object(storage_ref)
+        except _VideoInUse:
+            await self._release_video_claims(claims, claimed_at)
+            return False
+        except Exception:
+            await self._release_video_claims(claims, claimed_at)
+            raise
+
+        for claim in claims:
+            self._unlink(claim.video.get("absolutePath"))
+            for clip_file in claim.clip_files:
+                self._unlink(clip_file)
+            # The browser playback copy and the poster frame are the same
+            # footage; retention covers them.
+            for derived_key in ("playback", "poster"):
+                derived = claim.video.get(derived_key)
+                if isinstance(derived, dict) and derived.get("absolutePath"):
+                    self._unlink(derived["absolutePath"])
+        # Every clip ever cut from the recording lives under its own clip
+        # directory (``MediaPipeline.materialize_clip``). Guarded on the id:
+        # an empty one resolves to the clips *root*.
+        if SessionArtifacts.valid_id(session_id):
+            self._rmtree(self.settings.paths.output_clips_dir / session_id)
+
+        completed_at = utc_now_iso()
+        # Children first, the recording last: until the recording is marked
+        # complete it is still a sweep candidate, so a crash in between is
+        # finished by the next sweep.
+        for claim in claims[1:]:
+            await self.sessions.update(claim.session_id, _mark_video_purged(claimed_at, completed_at))
+        await self.sessions.update(session_id, _mark_video_purged(claimed_at, completed_at))
+        logger.info(
+            "Purged the video of session %s (and %d clip assessment(s)) under the %d-day video-retention policy.",
+            session_id,
+            len(claims) - 1,
+            self.settings.session_video_retention_days,
+            extra=log_context(session_id, "session_video_retention"),
+        )
+        return True
+
+    async def _claim_video(
+        self, session_id: str, claimed_at: str, *, parent_id: str | None
+    ) -> _VideoClaim | None:
+        """Claim one session's video for a purge, in one write.
+
+        ``None`` when there is nothing to purge (no video, a purge already
+        complete, or not a session of this recording); ``_VideoInUse`` when
+        something may be reading it. A claim an interrupted purge left behind
+        is returned as ``inherited`` and never released.
+        """
         claim: dict[str, Any] = {}
 
         def claim_video(current: dict[str, Any]) -> Any:
             claim.clear()
             files = current.get("files")
             video = files.get("video") if isinstance(files, dict) else None
-            if current.get("parentSessionId") or not isinstance(video, dict) or not video.get("absolutePath"):
+            if (current.get("parentSessionId") or None) != parent_id or not isinstance(video, dict):
+                return False
+            unfinished = bool(video.get("purgedAt")) and not video.get("purgeCompletedAt")
+            if not video.get("absolutePath") and not unfinished:
                 return False
             if source_video_in_use(current):
-                return False
+                raise _VideoInUse()
             claim["video"] = dict(video)
+            claim["clip_files"] = tuple(
+                str(clip["absolutePath"])
+                for clip in session_clips(current)
+                if isinstance(clip, dict) and clip.get("absolutePath")
+            )
             if video.get("purgedAt"):
                 claim["inherited"] = True
                 return False
@@ -276,58 +400,14 @@ class SessionMaintenanceService:
             return None
 
         await self.sessions.update(session_id, claim_video)
-        video = claim.get("video")
-        if video is None:
-            return False
-        inherited = bool(claim.get("inherited"))
-
-        if await self.jobs.has_job_in_progress(session_id):
-            if not inherited:
-                await self._release_video_claim(session_id, claimed_at)
-            return False
-
-        # Same removal the delete/re-run paths already use for this same
-        # field (`_delete_artifacts` below), plus the committed object in
-        # object storage under STORAGE_BACKEND=gcs (or any other backend
-        # ``ObjectStorage.delete_committed_object`` is wired for). That call
-        # runs first and its exception propagates: a failure stops the
-        # purge before any local file goes, and the sweep retries on its next run.
-        storage_ref = video.get("storageRef")
-        if self.storage is not None and isinstance(storage_ref, dict):
-            try:
-                await self.storage.delete_committed_object(storage_ref)
-            except Exception:
-                if not inherited:
-                    await self._release_video_claim(session_id, claimed_at)
-                raise
-        self._unlink(video.get("absolutePath"))
-        # The browser playback copy and the poster frame are the same footage;
-        # retention covers them.
-        for derived_key in ("playback", "poster"):
-            derived = video.get(derived_key)
-            if isinstance(derived, dict) and derived.get("absolutePath"):
-                self._unlink(derived["absolutePath"])
-
-        def mark_purged(current: dict[str, Any]) -> Any:
-            files = current.get("files")
-            current_video = files.get("video") if isinstance(files, dict) else None
-            if not isinstance(current_video, dict) or not current_video.get("absolutePath"):
-                return False
-            current_video["absolutePath"] = None
-            current_video["url"] = None
-            current_video["playback"] = None
-            current_video["poster"] = None
-            current_video["purgedAt"] = current_video.get("purgedAt") or claimed_at
+        if "video" not in claim:
             return None
+        return _VideoClaim(session_id, claim["video"], claim["clip_files"], bool(claim.get("inherited")))
 
-        await self.sessions.update(session_id, mark_purged)
-        logger.info(
-            "Purged video for session %s under the %d-day video-retention policy.",
-            session_id,
-            self.settings.session_video_retention_days,
-            extra=log_context(session_id, "session_video_retention"),
-        )
-        return True
+    async def _release_video_claims(self, claims: list[_VideoClaim], claimed_at: str) -> None:
+        for claim in claims:
+            if not claim.inherited:
+                await self._release_video_claim(claim.session_id, claimed_at)
 
     async def _release_video_claim(self, session_id: str, claimed_at: str) -> None:
         """Undo a retention claim this call made and did not act on. Guarded on

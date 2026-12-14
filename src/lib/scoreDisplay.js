@@ -16,6 +16,7 @@
 // says so, whatever the preference (`sharedMaximum` is how it finds out).
 
 import { ScoreDisplay } from './enums.js';
+import { lookupTable } from './lookupTable.js';
 
 export { ScoreDisplay };
 
@@ -30,7 +31,7 @@ export function isRawScoreDisplay(mode) {
   return normalizeScoreDisplay(mode) === ScoreDisplay.RAW;
 }
 
-const DESCRIPTIONS = Object.freeze({
+const DESCRIPTIONS = lookupTable({
   [ScoreDisplay.PERCENT]: Object.freeze({
     label: 'Percentage',
     description: 'A score as a share of its maximum — 9 of 11 criteria reads 82%.',

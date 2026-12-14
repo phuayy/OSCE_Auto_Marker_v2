@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useId, useRef, useState } from 'react';
 import { cn } from '@/lib/utils';
+import { lookupTable } from '@/lib/lookupTable';
 
 // Tabs with the WAI-ARIA tabs pattern: a `tablist` of `tab` buttons, each
 // owning a `tabpanel`; Left/Right (and Home/End) move between tabs and
@@ -17,7 +18,7 @@ export function Tabs({ defaultValue, children, className }) {
   );
 }
 
-const KEY_TO_STEP = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 1, ArrowUp: -1 };
+const KEY_TO_STEP = lookupTable({ ArrowRight: 1, ArrowLeft: -1, ArrowDown: 1, ArrowUp: -1 });
 
 export function TabsList({ className, onKeyDown, ...props }) {
   const listRef = useRef(null);
