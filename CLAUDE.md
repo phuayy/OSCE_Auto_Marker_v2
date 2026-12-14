@@ -2842,7 +2842,9 @@ owns it for both rubric kinds.
   check stays fast and fails closed on adversarial text). A `critical` flag is
   accepted only when the document carries a critical marker (`critical`,
   `essential`, `mandatory`, `must-pass`) on the same item, from its own number
-  to the next item or the end of its line, and does not negate it ("non-critical",
+  to the next item (a number or a bullet glyph; a dash inside an item, as in
+  "CRITICAL - Washes hands", sets the marker off and does not end it) or the end
+  of its line, and does not negate it ("non-critical",
   "not essential": `rubric_section.affirmed_flags`, the rule the deterministic
   `[CRITICAL CRITERIA]` reader shares); otherwise it is
   downgraded to non-critical and a warning is recorded in the provenance
