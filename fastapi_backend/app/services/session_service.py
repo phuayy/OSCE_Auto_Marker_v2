@@ -505,6 +505,7 @@ PUBLIC_MEDIA_FACT_KEYS = (
     "container",
     "mimeType",
     "browserPlayable",
+    "plan",
     "stage",
     "progress",
     "attempts",

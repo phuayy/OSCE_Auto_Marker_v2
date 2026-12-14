@@ -14,9 +14,10 @@ import pytest
 from app.core.config import Settings
 from app.core.process import CommandRunner
 from app.core.resources import ResourceLease
-from app.domain.enums import MediaPreparationStage, MediaPreparationStatus
+from app.domain.browser_media import PlaybackPlan
+from app.domain.enums import MediaPreparationStage, MediaPreparationStatus, PlaybackStep
 from app.pipeline.ffmpeg_progress import FfmpegProgress, progress_output_handler
-from app.pipeline.media import MediaPipeline
+from app.pipeline.media import MediaPipeline, _CopyAttempt
 from app.services.media_preparation import TranscodeProgressReporter, prepare_session_media, update_media
 
 
@@ -99,10 +100,10 @@ def test_many_readings_become_few_writes() -> None:
     reporter = make_reporter(fresh_session(), clock, writes)
 
     async def go() -> None:
-        await reporter(1, 0.0)
+        await reporter(1, PlaybackStep.TRANSCODE, 0.0)
         for step in range(1, 1001):
             clock.now = step * 0.1  # 100 s of readings, 1000 of them
-            await reporter(1, step / 1000)
+            await reporter(1, PlaybackStep.TRANSCODE, step / 1000)
 
     asyncio.run(go())
     assert 1 < len(writes) <= 21  # the start plus at most one per 5 s
@@ -116,11 +117,11 @@ def test_small_moves_and_unknown_progress_are_not_written() -> None:
     reporter = make_reporter(fresh_session(), clock, writes)
 
     async def go() -> None:
-        await reporter(1, None)  # unknown duration: stage only
+        await reporter(1, PlaybackStep.TRANSCODE, None)  # unknown duration: stage only
         clock.now = 100
-        await reporter(1, 0.5)
+        await reporter(1, PlaybackStep.TRANSCODE, 0.5)
         clock.now = 200
-        await reporter(1, 0.504)  # under 0.01 further
+        await reporter(1, PlaybackStep.TRANSCODE, 0.504)  # under 0.01 further
 
     asyncio.run(go())
     assert writes[0]["progress"] is None
@@ -132,10 +133,10 @@ def test_a_new_attempt_is_written_at_once_and_restarts_progress() -> None:
     reporter = make_reporter(fresh_session(), clock, writes)
 
     async def go() -> None:
-        await reporter(1, 0.0)
+        await reporter(1, PlaybackStep.TRANSCODE, 0.0)
         clock.now = 10
-        await reporter(1, 0.6)
-        await reporter(2, 0.0)  # no waiting for the interval
+        await reporter(1, PlaybackStep.TRANSCODE, 0.6)
+        await reporter(2, PlaybackStep.TRANSCODE, 0.0)  # no waiting for the interval
 
     asyncio.run(go())
     assert (writes[-1]["attempts"], writes[-1]["progress"]) == (2, 0.0)
@@ -149,7 +150,7 @@ def test_a_failing_commit_is_not_swallowed_but_leaves_the_reporter_usable() -> N
 
     async def go() -> None:
         with pytest.raises(RuntimeError):
-            await reporter(1, 0.0)
+            await reporter(1, PlaybackStep.TRANSCODE, 0.0)
         assert reporter._writing is False
 
     asyncio.run(go())
@@ -316,7 +317,7 @@ def test_real_transcode_reports_progress_and_publishes(tmp_path: Path) -> None:
     session = {"id": "s1", "files": {"video": {"absolutePath": str(source), "media": {"status": "queued"}}}}
     readings: list[tuple[int, float | None]] = []
 
-    async def on_progress(attempt: int, fraction: float | None) -> None:
+    async def on_progress(attempt: int, step: PlaybackStep, fraction: float | None) -> None:
         readings.append((attempt, fraction))
 
     result = asyncio.run(media.ensure_playback_copy(session, duration_seconds=6.0, on_progress=on_progress))
@@ -329,8 +330,6 @@ def test_real_transcode_reports_progress_and_publishes(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
 def test_real_conservative_profile_is_valid_ffmpeg(tmp_path: Path) -> None:
-    from app.pipeline.media import _BrowserCopyProfile
-
     source = tmp_path / "in.mp4"
     subprocess.run(
         ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2",
@@ -341,7 +340,9 @@ def test_real_conservative_profile_is_valid_ffmpeg(tmp_path: Path) -> None:
     media = MediaPipeline(settings, CommandRunner(tmp_path), events=None, auth=None, gpu=ResourceLease.unbounded())  # type: ignore[arg-type]
     out = tmp_path / "out.mp4"
     asyncio.run(media._run_ffmpeg_atomic(
-        out, lambda o: media._browser_copy_args(source, o, _BrowserCopyProfile.CONSERVATIVE), "Browser playback copy (ffmpeg)"
+        out, lambda o: media._browser_copy_args(
+            source, o, _CopyAttempt(PlaybackStep.TRANSCODE, conservative=True), PlaybackPlan(PlaybackStep.TRANSCODE, False, False)
+        ), "Browser playback copy (ffmpeg)"
     ))
     assert out.stat().st_size > 0
 

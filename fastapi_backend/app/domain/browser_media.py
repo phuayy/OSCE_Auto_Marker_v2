@@ -2,7 +2,8 @@
 
 Pure: callers hand in the facts ``MediaPipeline.probe_video_stream`` reports.
 This is the only place that knows the container and codec rules, so the
-transcode decision, the clip cutter and the upload probe cannot disagree.
+transcode decision, the clip cutter and the upload probe cannot disagree. It
+also words why a file that cannot even be probed will not play.
 """
 
 from __future__ import annotations
@@ -29,6 +30,12 @@ H264_PIXEL_FORMATS = frozenset({"yuv420p", "yuvj420p"})
 MP4_AUDIO_CODECS = frozenset({"aac", "mp3", "opus", "flac"})
 WEBM_VIDEO_CODECS = frozenset({"vp8", "vp9", "av1"})
 WEBM_AUDIO_CODECS = frozenset({"opus", "vorbis"})
+
+INCOMPLETE_RECORDING_MESSAGE = (
+    "This recording is incomplete: the camera or phone stopped before it finished writing the file, "
+    "so it cannot be played or converted."
+)
+UNREADABLE_MESSAGE = "The server could not read this video file."
 
 HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
 
@@ -72,6 +79,15 @@ def container_family(format_name: str, suffix: str) -> str:
     if "matroska" in names and "webm" in names:
         return "webm" if suffix == ".webm" else "matroska"
     return names[0]
+
+
+def describe_unreadable(detail: str) -> str:
+    """Why ffprobe could not read a file, in words for the person at the player.
+    A phone that died mid-recording leaves an MP4 whose index (``moov``) was
+    never written, which ffprobe reports in those words."""
+    if "moov atom not found" in str(detail or "").lower():
+        return INCOMPLETE_RECORDING_MESSAGE
+    return UNREADABLE_MESSAGE
 
 
 def _video_is_playable(codec: str, pixel_format: str, allowed: frozenset[str]) -> bool:

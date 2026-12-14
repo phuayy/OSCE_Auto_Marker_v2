@@ -7,7 +7,7 @@ import glob
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from enum import Enum
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -39,10 +39,11 @@ ProgressCallback = Callable[[float], Awaitable[None]]
 # artifact belongs to a different engine.
 ENGINE_MARKER_WHISPERX = "whisperx"
 
-# Called as the browser-copy transcode starts an attempt (``fraction`` 0.0, or
+# Called as the browser-copy ladder starts an attempt (``fraction`` 0.0, or
 # None when the source's duration is unknown) and again as ffmpeg advances
-# within it. ``attempt`` is 1-based: 2 means the conservative profile.
-TranscodeProgressCallback = Callable[[int, float | None], Awaitable[None]]
+# within it. ``attempt`` is 1-based and ``step`` is what that attempt runs, so
+# a fall-through from a remux to a transcode is visible to the listener.
+TranscodeProgressCallback = Callable[[int, PlaybackStep, float | None], Awaitable[None]]
 
 
 logger = logging.getLogger(__name__)
@@ -62,11 +63,33 @@ def _rotation_degrees(value: Any) -> int:
 POSTER_OFFSET_SECONDS = 1.0
 
 
-class _BrowserCopyProfile(Enum):
-    """The two ffmpeg setting sets the browser copy is attempted with."""
+@dataclass(frozen=True)
+class _CopyAttempt:
+    """One rung of the browser-copy ladder: the step it runs and, for a
+    transcode, whether it uses the conservative ffmpeg settings."""
 
-    STANDARD = "standard"
-    CONSERVATIVE = "conservative"
+    step: PlaybackStep
+    conservative: bool = False
+
+    @property
+    def label(self) -> str:
+        if self.step is PlaybackStep.REMUX:
+            return "Browser playback copy, remux (ffmpeg)"
+        if self.step is PlaybackStep.AUDIO:
+            return "Browser playback copy, audio only (ffmpeg)"
+        if self.conservative:
+            return "Browser playback copy, conservative (ffmpeg)"
+        return "Browser playback copy (ffmpeg)"
+
+
+def _copy_ladder(plan: PlaybackPlan) -> tuple[_CopyAttempt, ...]:
+    """The attempts for a plan, cheapest first. A rewrap or audio-only copy is
+    only as good as the source's own streams, so each failure falls to a full
+    transcode, then to its conservative settings."""
+    transcodes = (_CopyAttempt(PlaybackStep.TRANSCODE), _CopyAttempt(PlaybackStep.TRANSCODE, conservative=True))
+    if plan.step in (PlaybackStep.REMUX, PlaybackStep.AUDIO):
+        return (_CopyAttempt(plan.step), *transcodes)
+    return transcodes
 
 
 class MediaPipeline:
@@ -468,9 +491,10 @@ class MediaPipeline:
     ) -> dict[str, Any] | None:
         """Make sure a browser can play this session's source video.
 
-        Returns the metadata of an H.264 copy (written once, under
-        ``output/playback/<session>/``) when the source needs one, or None when
-        the source plays as it is, the feature is off, or there is no video.
+        Returns the metadata of an MP4 copy (written once, under
+        ``output/playback/<session>/``) by the cheapest step that makes the
+        source play, or None when the source plays as it is, the feature is
+        off, or there is no video.
         A copy already on disk is reused, so a retried job does not transcode
         twice. Callers record the result on ``files.video.playback``; the
         workspace plays that in place of the original.
@@ -498,8 +522,8 @@ class MediaPipeline:
                 plan = await self.playback_plan(source_path)
                 if plan is None or plan.step is PlaybackStep.DIRECT:
                     return None
-                await self._transcode_for_browser(
-                    source_path, output_path, duration_seconds=duration_seconds, on_progress=on_progress
+                await self._write_browser_copy(
+                    source_path, output_path, plan, duration_seconds=duration_seconds, on_progress=on_progress
                 )
         return artifact_metadata(output_path, f"/media/playback/{session_id}")
 
@@ -551,64 +575,83 @@ class MediaPipeline:
 
         await self._run_ffmpeg_atomic(output_path, build_args, "Poster frame (ffmpeg)")
 
-    async def _transcode_for_browser(
+    async def _write_browser_copy(
         self,
         input_path: Path,
         output_path: Path,
+        plan: PlaybackPlan,
         *,
         duration_seconds: float = 0.0,
         on_progress: TranscodeProgressCallback | None = None,
     ) -> None:
-        """Write the H.264/AAC copy, retrying once with the conservative profile.
+        """Write the MP4 copy by walking the plan's attempt ladder.
 
-        Cameras write the odd file the standard settings choke on (broken
-        timestamps, extra data streams, a muxing queue that overflows), and a
-        failed copy used to stay failed until someone pressed "Try again". The
-        second attempt trades fidelity to the source's oddities for a result:
+        Cameras write the odd file a cheap step chokes on (broken timestamps,
+        extra data streams, a muxing queue that overflows), and a failed copy
+        used to stay failed until someone pressed "Try again". The conservative
+        transcode trades fidelity to the source's oddities for a result:
         regenerated timestamps, one stereo audio track, a deeper muxing queue.
-        Both keep the 2 s keyframes and ``faststart`` the clip export relies on.
+        Every attempt keeps ``faststart``; a transcode also keeps the 2 s
+        keyframes the clip export relies on. A remux or audio-only copy keeps
+        the source's own keyframes, so clips stream-copied from it start at the
+        source's GOP boundaries, the precision cutting the original has.
         Cancellation is not a failure and is never retried.
         """
-        profiles = (_BrowserCopyProfile.STANDARD, _BrowserCopyProfile.CONSERVATIVE)
-        for attempt, profile in enumerate(profiles, start=1):
+        ladder = _copy_ladder(plan)
+        for number, attempt in enumerate(ladder, start=1):
             handler: OutputCallback | None = None
             if on_progress is not None:
-                await on_progress(attempt, 0.0 if duration_seconds > 0 else None)
-                handler = progress_output_handler(duration_seconds, functools.partial(on_progress, attempt))
-            label = "Browser playback copy (ffmpeg)" if attempt == 1 else "Browser playback copy, conservative (ffmpeg)"
+                await on_progress(number, attempt.step, 0.0 if duration_seconds > 0 else None)
+                handler = progress_output_handler(duration_seconds, functools.partial(on_progress, number, attempt.step))
             try:
                 await self._run_ffmpeg_atomic(
                     output_path,
-                    lambda output, profile=profile: self._browser_copy_args(input_path, output, profile),
-                    label,
+                    lambda output, attempt=attempt: self._browser_copy_args(input_path, output, attempt, plan),
+                    attempt.label,
                     on_output=handler,
                 )
                 return
             except Exception:
-                if attempt == len(profiles):
+                if number == len(ladder):
                     raise
                 logger.warning(
-                    "Browser playback copy of %s failed; retrying with the conservative profile.",
+                    "Browser playback copy of %s failed at the %s step; falling through to %s.",
                     input_path,
+                    attempt.step.value,
+                    ladder[number].label,
                     exc_info=True,
                 )
 
-    def _browser_copy_args(self, input_path: Path, output: Path, profile: _BrowserCopyProfile) -> list[str]:
-        conservative = profile is _BrowserCopyProfile.CONSERVATIVE
+    def _browser_copy_args(
+        self, input_path: Path, output: Path, attempt: _CopyAttempt, plan: PlaybackPlan
+    ) -> list[str]:
+        head = ["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
+        if attempt.step in (PlaybackStep.REMUX, PlaybackStep.AUDIO):
+            # genpts: AVI/MKV H.264 often lacks the timestamps the MP4 muxer needs.
+            codecs = ["-c", "copy"] if attempt.step is PlaybackStep.REMUX else ["-c:v", "copy", "-c:a", "aac"]
+            return [
+                *head,
+                "-fflags",
+                "+genpts",
+                "-i",
+                str(input_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                *codecs,
+                "-movflags",
+                "+faststart",
+                str(output),
+            ]
+        conservative = attempt.conservative
         max_height = max(0, int(self.settings.playback_copy_max_height or 0))
         # Never upscale; keep the width even, which libx264 requires.
         filters = [] if max_height <= 0 else [f"scale=-2:'min({max_height},ih)'"]
         if conservative:
             filters.append("format=yuv420p")
         return [
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            # Machine-readable progress on stdout (see app.pipeline.ffmpeg_progress).
-            "-progress",
-            "pipe:1",
-            "-nostats",
+            *head,
             *(["-fflags", "+genpts"] if conservative else []),
             "-i",
             str(input_path),

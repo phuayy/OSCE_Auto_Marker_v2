@@ -616,18 +616,20 @@ frontend refuses to open in-flight sessions. Progress lives on
 `total`, `error`, `jobId`), which the session-list projection exposes as
 `clipExportStatus` / `clipExportCompleted` / `clipExportTotal`.
 
-**One transcode per recording; clips are cut from it.** A source no browser
-can decode (HEVC, 10-bit H.264, G.711 audio ...) used to be transcoded twice:
+**One conversion per recording; clips are cut from it.** A source no browser
+can play (HEVC, 10-bit H.264, G.711 audio, an AVI/MKV wrapper ...) used to be transcoded twice:
 once whole to 720p by `prepare_media`, and again clip by clip from the
 full-size original by the export. Now `export_clips_by_id` resolves the crop
 source once per run (`ClipService._resolve_export_source`): the original when
 it plays as it is (or `PLAYBACK_COPY_ENABLED=false`), else the playback copy
 via `MediaPipeline.ensure_playback_copy` — serialised per session by a
 `KeyedLocks`, so an export racing `prepare_media` waits and adopts the file the
-other wrote — recorded on `files.video.playback` if not yet there. The copy
-carries a keyframe every 2 s (`-force_key_frames`), so the clips are
-**stream-copied** from it, accurately enough; a copy written before that flag
-has the default GOP and just cuts less precisely. If the copy cannot be made
+other wrote — recorded on `files.video.playback` if not yet there. A transcoded
+copy carries a keyframe every 2 s (`-force_key_frames`), so the clips are
+**stream-copied** from it, accurately enough; a remuxed or audio-only copy keeps
+the source's own keyframes, so its clips start at the source's GOP boundaries
+(the precision cutting the original always had), and a copy written before the
+flag has the default GOP and just cuts less precisely. If the copy cannot be made
 the export cuts from the original (re-encode, now capped at
 `PLAYBACK_COPY_MAX_HEIGHT` too) rather than failing. Person detection and
 auto-crop keep reading the original. While that resolves, `clipExport.phase`
@@ -1108,13 +1110,20 @@ upload queues it at assembly, beside `auto_crop` / `process_session` (and even
 when `autoProcess` is off). It probes the source (duration, frame size,
 container, codecs), grabs one poster JPEG, and — when no browser can play the
 original (HEVC, 10-bit H.264, ProRes, G.711 audio, or an AVI/MKV whose codecs
-are fine but whose container no browser opens) — writes an H.264/AAC copy. The
-rule lives in [domain/browser_media.py](fastapi_backend/app/domain/browser_media.py)
+are fine but whose container no browser opens) — writes an MP4 copy by the
+cheapest step of a ladder: **remux** (`-c copy`, seconds, for browser codecs in a
+foreign container), **audio** (`-c:v copy -c:a aac`, for foreign audio only) or a
+full **transcode** (libx264). A failed step falls through to the next, ending in
+a conservative transcode, and `media.plan` names the step the current attempt
+runs. A file ffprobe cannot read at all (a phone that died before writing its
+index) fails the record at once with a plain reason
+(`describe_unreadable`: "This recording is incomplete…" for a missing `moov`),
+with no poster or copy attempted. The rule lives in [domain/browser_media.py](fastapi_backend/app/domain/browser_media.py)
 (`plan_playback`: container + codecs -> a `PlaybackStep`; pure), which the probe,
 the clip cutter and the upload probe all read; each result is
 recorded on `files.video` (`media`, `poster`, `playback`) by its own
 mutator as it lands ([services/media_preparation.py](fastapi_backend/app/services/media_preparation.py)).
-The split and scoring never wait for the transcode. The browser plays the
+The split and scoring never wait for the copy. The browser plays the
 copy when there is one, shows the poster instead of a black box meanwhile, and
 sizes the timeline from `media.durationSeconds` when the player cannot report
 a duration ([lib/videoMedia.js](src/lib/videoMedia.js)) — which is what keeps
@@ -1143,12 +1152,11 @@ local-backend concept; Hatchet bounds the machine through worker slots. The
 transcode runs ffmpeg with `-progress pipe:1` (`pipeline/ffmpeg_progress.py`
 reads `out_time_us` through `CommandRunner`'s observer callback) and writes
 `files.video.media.progress` (fraction 0..1, capped at 0.99 until published),
-`.stage` (`MediaPreparationStage`) and `.attempts` through
+`.stage` (`MediaPreparationStage`), `.attempts` and `.plan` (`PlaybackStep`) through
 `TranscodeProgressReporter`, throttled by `MEDIA_PROGRESS_WRITE_INTERVAL_SECONDS`;
-progress and stage are cleared on `ready`/`failed`. A failed first attempt is
-retried once with a conservative ffmpeg profile (regenerated timestamps, first
-audio stream, stereo, a deeper muxing queue; the 2 s keyframes and `faststart`
-stay); cancellation is never retried, and is recorded: a cancelled run writes
+progress and stage are cleared on `ready`/`failed`. The ladder's last rung is a
+conservative ffmpeg profile (regenerated timestamps, first audio stream, stereo,
+a deeper muxing queue; the 2 s keyframes and `faststart` stay); cancellation is never retried, and is recorded: a cancelled run writes
 `failed` / "Conversion was cancelled." (shielded) before re-raising. Because
 `prepare_media` does not own `session.status`, the session reconciliation never
 sees it, so `JobQueueService.reconcile_orphaned_media()` (startup, API role,
@@ -2159,7 +2167,7 @@ server twin of `csvCell`. Only content and communication results are exported
 | `HUMAN_SEGMENTS_CONFIDENCE` | `0.7` | RT-DETR score threshold. Not the knob for edge limbs — use the height ratio |
 | `HUMAN_SEGMENTS_REGION_LEFT_ENABLED` / `HUMAN_SEGMENTS_REGION_RIGHT_ENABLED` | `true` / `true` | Which horizontal zone(s) of the frame count at all — independent of the occupancy preset above. Standalone-CLI default only; the pipeline always passes an explicit resolved value (see `app/pipeline/region_focus.py`) |
 | `HUMAN_SEGMENTS_REGION_LEFT_RATIO` / `HUMAN_SEGMENTS_REGION_RIGHT_RATIO` | `1.0` / `1.0` | Fraction of frame width, measured from that edge inward, that counts as the enabled zone |
-| `PLAYBACK_COPY_ENABLED` / `PLAYBACK_COPY_MAX_HEIGHT` | `true` / `720` | A source the browser cannot decode (HEVC, 10-bit H.264, ProRes, G.711 audio) gets an H.264/AAC copy at `output/playback/<session>/`, written by the `prepare_media` job, recorded on `files.video.playback` and played by the workspace in place of the original (`app/services/media_preparation.py`); clips of such a source are stream-copied from that copy (one transcode per recording; the copy has a keyframe every 2 s), and the re-encode fallback is capped at the same height. The max height also bounds the poster frame. Processing always reads the original |
+| `PLAYBACK_COPY_ENABLED` / `PLAYBACK_COPY_MAX_HEIGHT` | `true` / `720` | A source the browser cannot play (HEVC, 10-bit H.264, ProRes, G.711 audio, an AVI/MKV wrapper) gets an MP4 copy at `output/playback/<session>/` by the cheapest ladder step (remux, audio-only, transcode; falling through on failure), written by the `prepare_media` job, recorded on `files.video.playback` with the step on `media.plan`, and played by the workspace in place of the original (`app/services/media_preparation.py`); clips of such a source are stream-copied from that copy (one conversion per recording; a transcoded copy has a keyframe every 2 s), and the re-encode fallback is capped at the same height. The max height also bounds the poster frame. Processing always reads the original |
 | `RUBRIC_LLM_FALLBACK` | `true` | When deterministic rubric extraction fails on a new/changed PDF, let an LLM extract it instead (`scripts/rubric_llm_fallback.py`). `false` = fail as before. See **Rubric extraction LLM fallback** |
 | `PARALLEL_SCORING` | `true` | Run content branch parallel to communication branch |
 | `MAX_UPLOAD_BATCH_SIZE` / `UPLOAD_BATCH_TTL_SECONDS` / `MAX_OPEN_UPLOAD_BATCHES_PER_USER` | `50` / `21600` / `2` | Batch upload allowances: most recordings one `POST /api/uploads/batches` may reserve, how long it stays spendable, and unspent batches an account may hold at once. See **Upload Flow** |
