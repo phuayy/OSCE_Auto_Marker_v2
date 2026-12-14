@@ -27,6 +27,10 @@
 #   --yes            Accept every default; no questions except the ones only
 #                    a person can answer (the Google sign-in client ID)
 #   --update         Only ship the current code to an existing deployment
+#   --no-gate        Skip the start page and its Google sign-in client. The VM
+#                    is still created and started; once it switches itself
+#                    off, start it with: gcloud compute instances start ...
+#                    Run setup again without this flag to add the start page.
 #   -h, --help
 
 set -Eeuo pipefail
@@ -38,7 +42,7 @@ source "$HERE/setup/common.sh"
 
 trap 'die "an unexpected error on line $LINENO. Fix what the message above says and run the same command again: finished steps are skipped."' ERR
 
-ARG_PROJECT="" ARG_REGION="" ARG_DOMAIN="" UPDATE_ONLY=0
+ARG_PROJECT="" ARG_REGION="" ARG_DOMAIN="" UPDATE_ONLY=0 NO_GATE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project) ARG_PROJECT="$2"; shift 2 ;;
@@ -46,6 +50,7 @@ while [[ $# -gt 0 ]]; do
     --domain)  ARG_DOMAIN="$2"; shift 2 ;;
     --yes|-y)  export OSCE_ASSUME_YES=1; shift ;;
     --update)  UPDATE_ONLY=1; shift ;;
+    --no-gate) NO_GATE=1; shift ;;
     -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "Unknown option $1 (see --help)" ;;
   esac
@@ -614,11 +619,20 @@ check_app() {
 summary() {
   local password
   password="$(secret_read "$OSCE_SECRET_ADMIN" || echo '(run: gcloud secrets versions access latest --secret '"$OSCE_SECRET_ADMIN"')')"
+  local start_line="Start page (bookmark this, share it):   ${_B}${GATE_URL:-}${_N}"
+  local switch_on="people switch it on
+  from the start page"
+  if [[ "$NO_GATE" == 1 ]]; then
+    start_line="Start page:                             none (--no-gate); switch the VM on with
+      gcloud compute instances start $INSTANCE --zone $ZONE --project $PROJECT"
+    switch_on="switch it on
+  with the command above"
+  fi
   cat <<EOF
 
 ${_B}${_G}All set.${_N}
 
-  Start page (bookmark this, share it):   ${_B}$GATE_URL${_N}
+  $start_line
   The marker itself:                      https://$(app_domain)
   First sign-in to the marker:            user ${_B}admin${_N}, password ${_B}$password${_N}
       (also any time: gcloud secrets versions access latest --secret $OSCE_SECRET_ADMIN --project $PROJECT)
@@ -629,8 +643,7 @@ ${_B}${_G}All set.${_N}
        shows a link to copy and send yourself.
     3. Change the admin password from the Account page.
 
-  The machine switches itself off after ${IDLE_MINUTES} idle minutes; people switch it on
-  from the start page. While it is off you pay only for its disk and its fixed
+  The machine switches itself off after ${IDLE_MINUTES} idle minutes; $switch_on. While it is off you pay only for its disk and its fixed
   address (roughly US\$25-30 a month together; see deploy/gcp/QUICKSTART.md).
 
   Update to newer code later:   git pull && bash deploy/gcp/setup.sh --update
@@ -657,7 +670,8 @@ main() {
     ensure_vm
     wait_for_install
     GATE_URL="https://$OSCE_GATE_SERVICE-$(project_number).$REGION.run.app"
-    if confirm "Redeploy the start page as well (picks up gate code changes)?"; then deploy_gate; fi
+    if [[ "$NO_GATE" != 1 && -n "${OAUTH_CLIENT_ID:-}" ]] &&
+        confirm "Redeploy the start page as well (picks up gate code changes)?"; then deploy_gate; fi
     check_app
     ok "Updated."
     return
@@ -672,8 +686,13 @@ main() {
   ensure_network
   upload_bundle
   ensure_vm
-  ensure_oauth_client      # done while the VM installs
-  deploy_gate
+  if [[ "$NO_GATE" == 1 ]]; then
+    step "Start page"
+    info "Skipped (--no-gate). Run setup again without --no-gate to add it."
+  else
+    ensure_oauth_client    # done while the VM installs
+    deploy_gate
+  fi
   wait_for_install
   check_app
   config_save
