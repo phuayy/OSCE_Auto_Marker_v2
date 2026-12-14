@@ -155,13 +155,22 @@ class JobQueueService:
         its upload is never dispatched. A session claiming to be in flight
         without such a row is terminal, and saying so is what hands it back to
         the user.
+
+        The sessions are read before the jobs: upload recovery resumes an
+        interrupted assembly beside this sweep, and its commit queues the run's
+        job in the same transaction that moves the session to ``queued``. A
+        session seen in flight therefore has its job in the read that follows;
+        the other order fails a run that is about to start.
         """
+        in_flight = [
+            str(entry.get("id") or "")
+            for entry in await self.sessions.list_sessions()
+            if str(entry.get("status") or "") in JOB_DRIVEN_STATUSES and entry.get("id")
+        ]
         driven = await self.repository.in_progress_session_ids(STATUS_OWNING_TASK_TYPES)
         orphaned: list[str] = []
-        for entry in await self.sessions.list_sessions():
-            status = str(entry.get("status") or "")
-            session_id = str(entry.get("id") or "")
-            if status not in JOB_DRIVEN_STATUSES or not session_id or session_id in driven:
+        for session_id in in_flight:
+            if session_id in driven:
                 continue
             orphaned.append(session_id)
             await self._fail_session(
@@ -193,14 +202,18 @@ class JobQueueService:
         ``prepare_media`` row is marked failed, which the workspace answers with
         its "Try again" button. A purged video or a session with no ``media``
         projects ``media: null`` and is skipped. Same gating as
-        ``reconcile_orphaned_sessions`` (only the process that owns recovery).
+        ``reconcile_orphaned_sessions`` (only the process that owns recovery),
+        and the same read order for the same reason: sessions first, then jobs.
         """
+        pending = [
+            str(entry.get("id") or "")
+            for entry in await self.sessions.list_sessions()
+            if entry.get("id") and (entry.get("media") or {}).get("status") in PENDING_MEDIA_STATUSES
+        ]
         active = await self.repository.in_progress_session_ids({TaskType.PREPARE_MEDIA})
         reset: list[str] = []
-        for entry in await self.sessions.list_sessions():
-            session_id = str(entry.get("id") or "")
-            media = entry.get("media") or {}
-            if not session_id or session_id in active or media.get("status") not in PENDING_MEDIA_STATUSES:
+        for session_id in pending:
+            if session_id in active:
                 continue
             if await self._abandon_task_record(session_id, TaskType.PREPARE_MEDIA, INTERRUPTED_MESSAGE):
                 reset.append(session_id)

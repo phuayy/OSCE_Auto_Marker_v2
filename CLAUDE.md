@@ -1229,6 +1229,11 @@ guarantees keep that true across restarts:
   restart". A side task (`prepare_media`, `export_clips`) never moves
   `status`, and a job still `waiting_for_upload` is never dispatched, so
   neither keeps a session in flight.
+  It reads the sessions before the job rows: upload recovery resumes an
+  interrupted assembly beside it, and the assembly's commit queues the run's
+  job in the same transaction that moves the session to `queued`, so a session
+  the sweep sees in flight has its job in the read that follows.
+  `reconcile_orphaned_media()` reads in the same order for the same reason.
   It runs only in the process that owns recovery (API, local backend) — a
   Hatchet worker booting beside a live API must not judge sessions whose jobs
   run elsewhere. The list projection carries `error` so the card shows the
