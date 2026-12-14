@@ -438,7 +438,7 @@ against. The same term list also biases WhisperX's own decoding
 (`--hotwords`) before `transcript_correction.py`'s orthographic/phonetic
 passes run over the result.
 
-**A word that already names a medicine or a clinical term was said, not misheard.** The corrector assumes anything close to a corpus term is a misrecognition of it, which is false when the speaker named a different real medicine: "quinine" is not a misheard "quinidine", and rewriting it hands the scorers a drug the student never said. So no window that spells a name in [medicine_names.py](fastapi_backend/app/pipeline/medicine_names.py) (generic names, one token each) is rewritten unless the term names that medicine too, which keeps "insulin glar jean" -> "insulin glargine". Ordinary English words are not protected: they are what a transcriber breaks a term into ("nasal blog", "para set a mole"). The same module's `CLINICAL_TERMS` covers the non-medicine words a corpus cannot list the look-alikes of (both sides of each confusable pair, UK and US spelling: hypo-/hyperglycaemia, dysphasia/dysphagia), so a student's correct "hypoglycaemia" cannot become a corpus "hyperglycaemia" at 0.889 similarity; `PROTECTED_WORDS` is the one set the corrector reads, and raising the threshold is not the fix because it would drop legitimate corrections. Real terms only, never misspellings. Extending either list is a data change.
+**A word that already names a medicine or a clinical term was said, not misheard.** The corrector assumes anything close to a corpus term is a misrecognition of it, which is false when the speaker named a different real medicine: "quinine" is not a misheard "quinidine", and rewriting it hands the scorers a drug the student never said. So no window that spells a name in [medicine_names.py](fastapi_backend/app/pipeline/medicine_names.py) (generic names, one token each) is rewritten unless the term names that medicine too, which keeps "insulin glar jean" -> "insulin glargine". Ordinary English words are not protected: they are what a transcriber breaks a term into ("nasal blog", "para set a mole"). The same module's `CLINICAL_TERMS` covers the non-medicine words a corpus cannot list the look-alikes of (both sides of each confusable pair, UK and US spelling: hypo-/hyperglycaemia, dysphasia/dysphagia), so a student's correct "hypoglycaemia" cannot become a corpus "hyperglycaemia" at 0.889 similarity. The seeded corpora's own look-alikes are in it too ("palpitations" is not the seeded "palpation", "antipyretics" not its "antibiotics", "earache" not its "headache"), so a term added to `SEED_CORPORA` brings the clinical words it could swallow with it; `PROTECTED_WORDS` is the one set the corrector reads, and raising the threshold is not the fix because it would drop legitimate corrections. Real terms only, never misspellings. Extending either list is a data change.
 
 ---
 
@@ -1246,6 +1246,11 @@ guarantees keep that true across restarts:
   restart". A side task (`prepare_media`, `export_clips`) never moves
   `status`, and a job still `waiting_for_upload` is never dispatched, so
   neither keeps a session in flight.
+  It reads the sessions before the job rows: upload recovery resumes an
+  interrupted assembly beside it, and the assembly's commit queues the run's
+  job in the same transaction that moves the session to `queued`, so a session
+  the sweep sees in flight has its job in the read that follows.
+  `reconcile_orphaned_media()` reads in the same order for the same reason.
   It runs only in the process that owns recovery (API, local backend) — a
   Hatchet worker booting beside a live API must not judge sessions whose jobs
   run elsewhere. The list projection carries `error` so the card shows the
@@ -2878,7 +2883,9 @@ owns it for both rubric kinds.
   check stays fast and fails closed on adversarial text). A `critical` flag is
   accepted only when the document carries a critical marker (`critical`,
   `essential`, `mandatory`, `must-pass`) on the same item, from its own number
-  to the next item or the end of its line, and does not negate it ("non-critical",
+  to the next item (a number or a bullet glyph; a dash inside an item, as in
+  "CRITICAL - Washes hands", sets the marker off and does not end it) or the end
+  of its line, and does not negate it ("non-critical",
   "not essential": `rubric_section.affirmed_flags`, the rule the deterministic
   `[CRITICAL CRITERIA]` reader shares); otherwise it is
   downgraded to non-critical and a warning is recorded in the provenance

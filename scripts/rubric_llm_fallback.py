@@ -50,7 +50,9 @@ from rubric_section import affirmed_flags, has_extractable_text, locate_phrase
 # contiguous near-verbatim match and a critical flag needs a document marker.
 # v3: a negated marker ("non-critical", "Not essential") or one on another item
 # of the same line no longer backs a critical flag.
-RUBRIC_EXTRACTION_PROMPT_VERSION = "rubric-extraction-v3"
+# v4: a dash between a marker and its own label ("CRITICAL - Washes hands") no
+# longer ends the item.
+RUBRIC_EXTRACTION_PROMPT_VERSION = "rubric-extraction-v4"
 
 # Environment switch, forwarded to every subprocess by Settings.subprocess_env.
 FALLBACK_ENV_VAR = "RUBRIC_LLM_FALLBACK"
@@ -90,8 +92,11 @@ _WORD_RE = re.compile(r"[a-z0-9]+", re.IGNORECASE)
 # prompt names. A superset of the deterministic parser's ``[CRITICAL CRITERIA]``,
 # because the fallback exists for layouts that parser does not recognise.
 _CRITICAL_MARKER_RE = re.compile(r"\b(?:critical|essential|mandatory|must[\s-]?pass)\b", re.IGNORECASE)
-# Where the next checklist item starts, so one item's marker is not read off its neighbour.
-_NEXT_ITEM_RE = re.compile(r"\s(?:\d{1,3}[.)]|[•‣●▪*-])\s")
+# Where a checklist item starts mid-line (its number or a bullet glyph), so one
+# item's marker is not read off its neighbour. Not "-" or "*": mid-line, those
+# set a marker off from its own label ("CRITICAL - Washes hands"); a list
+# bulleted with them starts each item on its own line.
+_NEXT_ITEM_RE = re.compile(r"\s(?:\d{1,3}[.)]|[•‣●▪])\s")
 _MARKER_LOOKBEHIND_CHARS = 40
 _MARKER_LOOKAHEAD_CHARS = 160
 _NUMBERING_RE = re.compile(r"^\s*(?:[-*•‣●▪]\s+|\(?\d{1,3}[.)]\s+|\(?[A-Za-z][.)]\s+)")
