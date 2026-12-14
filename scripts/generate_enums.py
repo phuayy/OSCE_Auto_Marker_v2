@@ -16,6 +16,7 @@ from app.domain.enums import (
     MediaPreparationStatus,
     OutputKey,
     PipelineStep,
+    PlaybackStep,
     RescoreCode,
     ScoreDisplay,
     ScoringBranch,
@@ -41,7 +42,7 @@ def render() -> str:
     ]
     for enum in (
         SessionStatus, PipelineStep, StepStatus, UploadStatus, ClipExportStatus, ClipExportPhase, ClipExportScope,
-        MediaPreparationStatus, MediaPreparationStage, UploadProbeStatus, UploadProbeWarning,
+        MediaPreparationStatus, MediaPreparationStage, PlaybackStep, UploadProbeStatus, UploadProbeWarning,
         JobStatus, TaskType, Workflow, SegmentationMethod, ClipKind, UploadFileKind, OutputKey,
         MarkingMode, TieBreak, UserRole, UserStatus, ScoreDisplay, ScoringBranch, RescoreCode,
         RubricVersionStatus, RubricChangeKind,

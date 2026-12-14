@@ -137,6 +137,7 @@ OSCE-AI-FYP/
 │       │   └── migration_runner.py  # Runs "alembic upgrade head" at startup
 │       ├── domain/
 │       │   ├── users.py        # UserRole / UserStatus / ActionTokenPurpose, normalisers, password policy
+│       │   ├── browser_media.py # What a browser plays and which playback step a file needs (container + codecs; pure)
 │       │   ├── actors.py       # Actor (who a request acts as) + the createdBy provenance snapshot
 │       │   ├── access.py       # may_mutate / ensure_may_mutate — creator-or-admin gate on a provenance-bearing record
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
@@ -1105,8 +1106,12 @@ one policy question: does the queue drive `session.status`?
 **`prepare_media` is what the player needs, whatever the camera wrote.** Every
 upload queues it at assembly, beside `auto_crop` / `process_session` (and even
 when `autoProcess` is off). It probes the source (duration, frame size,
-codecs), grabs one poster JPEG, and — when no browser can decode the original
-(HEVC, 10-bit H.264, ProRes, G.711 audio) — writes an H.264/AAC copy, each
+container, codecs), grabs one poster JPEG, and — when no browser can play the
+original (HEVC, 10-bit H.264, ProRes, G.711 audio, or an AVI/MKV whose codecs
+are fine but whose container no browser opens) — writes an H.264/AAC copy. The
+rule lives in [domain/browser_media.py](fastapi_backend/app/domain/browser_media.py)
+(`plan_playback`: container + codecs -> a `PlaybackStep`; pure), which the probe,
+the clip cutter and the upload probe all read; each result is
 recorded on `files.video` (`media`, `poster`, `playback`) by its own
 mutator as it lands ([services/media_preparation.py](fastapi_backend/app/services/media_preparation.py)).
 The split and scoring never wait for the transcode. The browser plays the

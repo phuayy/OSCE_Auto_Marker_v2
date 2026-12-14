@@ -502,6 +502,8 @@ PUBLIC_MEDIA_FACT_KEYS = (
     "height",
     "videoCodec",
     "audioCodec",
+    "container",
+    "mimeType",
     "browserPlayable",
     "stage",
     "progress",

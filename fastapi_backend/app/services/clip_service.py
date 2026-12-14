@@ -19,6 +19,7 @@ from app.domain.enums import (
     ClipExportStatus,
     ClipKind,
     PipelineStep,
+    PlaybackStep,
     SegmentationMethod,
     StepStatus,
     TaskType,
@@ -830,7 +831,8 @@ class ClipService:
         if not self.media.settings.playback_copy_enabled:
             return original
         try:
-            if await self.media.video_is_browser_playable(original):
+            plan = await self.media.playback_plan(original)
+            if plan is None or plan.step is PlaybackStep.DIRECT:
                 return original
             playback = await self.media.ensure_playback_copy(session)
             path = Path(str((playback or {}).get("absolutePath") or ""))

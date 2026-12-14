@@ -199,7 +199,7 @@ def test_several_audio_streams_and_mkv_are_read(container, fixtures) -> None:
     _send(container, upload_id, file_id, data, [1], len(data))
     result = _probe(container, upload_id)
     assert result["status"] == UploadProbeStatus.READY
-    assert result["warnings"] == [UploadProbeWarning.MULTIPLE_AUDIO_STREAMS]
+    assert result["warnings"] == [UploadProbeWarning.WILL_CONVERT, UploadProbeWarning.MULTIPLE_AUDIO_STREAMS]
     assert result["facts"]["audioStreams"] == 2
 
 

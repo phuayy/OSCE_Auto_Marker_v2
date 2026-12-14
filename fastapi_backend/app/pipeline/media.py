@@ -20,6 +20,8 @@ from app.core.locks import KeyedLocks
 from app.core.process import CommandRunner, OutputCallback
 from app.core.resources import ResourceLease
 from app.core.utils import atomic_replace, clamp_number, format_timestamp, utc_now_iso
+from app.domain.browser_media import PlaybackPlan, container_family, plan_playback
+from app.domain.enums import PlaybackStep
 from app.pipeline import person_presets
 from app.pipeline.ffmpeg_progress import progress_output_handler
 from app.pipeline import region_focus
@@ -85,7 +87,7 @@ class MediaPipeline:
         self.gpu = gpu
         # (path, size, mtime) -> playable; a clip export probes the same
         # source once per clip otherwise.
-        self._playability_cache: dict[tuple[str, int, int], bool] = {}
+        self._playability_cache: dict[tuple[str, int, int], PlaybackPlan | None] = {}
 
     @staticmethod
     def count_usable_segments(payload: Any) -> int:
@@ -366,23 +368,13 @@ class MediaPipeline:
     # Browser playback
     # ------------------------------------------------------------------
 
-    # What every current desktop browser decodes without a platform plugin.
-    # H.264 only in 8-bit 4:2:0: Chrome refuses High 10 / 4:2:2 / 4:4:4, and a
-    # camera that records "H.264" in 10-bit is exactly the file that plays
-    # black. HEVC is absent on purpose: Chrome plays it only where the GPU and
-    # OS happen to provide a decoder, which is not something to depend on.
-    BROWSER_VIDEO_CODECS = frozenset({"h264", "vp8", "vp9", "av1"})
-    BROWSER_H264_PIXEL_FORMATS = frozenset({"yuv420p", "yuvj420p"})
-    # Audio too: IP/CCTV cameras record G.711 (pcm_mulaw / pcm_alaw) into MP4,
-    # which no browser plays — the clip would be silent at best.
-    BROWSER_AUDIO_CODECS = frozenset({"aac", "mp3", "opus", "vorbis", "flac"})
-
     async def probe_video_stream(self, video_path: Path, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         """What a player needs to know about a file, as ffprobe reports it.
 
         The first video stream's codec, pixel format and frame size, the first
         audio stream's codec ("" when there is none), how many audio streams
-        there are, the video's display rotation in degrees (0-359, from the
+        there are, the container family, the codec profiles and level, the
+        colour transfer and primaries (lower-case, "" when absent), the video's display rotation in degrees (0-359, from the
         rotate tag or the display matrix) and the container's duration in
         seconds (0.0 when it does not say). ``timeout_seconds`` replaces the
         runner's default watchdog for a caller that wants a quick answer.
@@ -391,8 +383,8 @@ class MediaPipeline:
             "-v",
             "error",
             "-show_entries",
-            "stream=codec_type,codec_name,pix_fmt,width,height:stream_tags=rotate"
-            ":stream_side_data=rotation:format=duration",
+            "stream=codec_type,codec_name,profile,level,pix_fmt,color_transfer,color_primaries,width,height"
+            ":stream_tags=rotate:stream_side_data=rotation:format=duration,format_name",
             "-of",
             "json",
             str(video_path),
@@ -424,8 +416,14 @@ class MediaPipeline:
         container = document.get("format") if isinstance(document.get("format"), dict) else {}
         return {
             "codec": str(video.get("codec_name") or "").lower(),
+            "container": container_family(str(container.get("format_name") or ""), video_path.suffix),
+            "profile": str(video.get("profile") or ""),
+            "level": positive_number(video.get("level"), int),
             "pixelFormat": str(video.get("pix_fmt") or "").lower(),
+            "colorTransfer": str(video.get("color_transfer") or "").lower(),
+            "colorPrimaries": str(video.get("color_primaries") or "").lower(),
             "audioCodec": str(audio.get("codec_name") or "").lower(),
+            "audioProfile": str(audio.get("profile") or ""),
             "audioStreams": sum(1 for stream in streams if stream.get("codec_type") == "audio"),
             "rotation": next((degrees for degrees in map(_rotation_degrees, rotation_sources) if degrees), 0),
             "width": positive_number(video.get("width"), int),
@@ -433,37 +431,25 @@ class MediaPipeline:
             "durationSeconds": positive_number(container.get("duration"), float),
         }
 
-    @classmethod
-    def is_browser_playable(cls, stream: dict[str, str]) -> bool:
-        codec = str(stream.get("codec") or "")
-        if codec not in cls.BROWSER_VIDEO_CODECS:
-            return False
-        if codec == "h264":
-            pixel_format = str(stream.get("pixelFormat") or "")
-            if pixel_format and pixel_format not in cls.BROWSER_H264_PIXEL_FORMATS:
-                return False
-        audio_codec = str(stream.get("audioCodec") or "")
-        return not audio_codec or audio_codec in cls.BROWSER_AUDIO_CODECS
+    async def playback_plan(self, video_path: Path) -> PlaybackPlan | None:
+        """The cheapest step that makes this file play in a browser.
 
-    async def video_is_browser_playable(self, video_path: Path) -> bool:
-        """Whether a browser can play this file as it is.
-
-        Answers True when the probe itself fails: this only decides whether to
-        spend a transcode, and an unreadable file has bigger problems that the
-        step reading it next will report properly.
+        None means "unknown": the probe failed or there is no video stream.
+        This only decides whether to spend a copy, and an unreadable file has
+        bigger problems that the step reading it next will report properly.
         """
         cache = self.__dict__.setdefault("_playability_cache", {})
         key = self._playability_key(video_path)
         if key is not None and key in cache:
             return cache[key]
         try:
-            playable = self.is_browser_playable(await self.probe_video_stream(video_path))
+            plan = plan_playback(await self.probe_video_stream(video_path))
         except Exception:
             logger.warning("Could not probe %s for browser playability; assuming playable.", video_path, exc_info=True)
-            return True
+            return None
         if key is not None:
-            cache[key] = playable
-        return playable
+            cache[key] = plan
+        return plan
 
     @staticmethod
     def _playability_key(video_path: Path) -> tuple[str, int, int] | None:
@@ -509,11 +495,12 @@ class MediaPipeline:
         locks = self.__dict__.setdefault("_playback_copy_locks", KeyedLocks())
         async with locks.hold(session_id):
             if not output_path.is_file() or output_path.stat().st_size <= 0:
-                if await self.video_is_browser_playable(source_path):
+                plan = await self.playback_plan(source_path)
+                if plan is None or plan.step is PlaybackStep.DIRECT:
                     return None
                 await self._transcode_for_browser(
-                        source_path, output_path, duration_seconds=duration_seconds, on_progress=on_progress
-                    )
+                    source_path, output_path, duration_seconds=duration_seconds, on_progress=on_progress
+                )
         return artifact_metadata(output_path, f"/media/playback/{session_id}")
 
     def poster_path(self, session_id: str) -> Path:
@@ -688,7 +675,10 @@ class MediaPipeline:
         ]
         # A stream copy keeps the source's codec, so clips of a video the
         # browser cannot decode would play black too; those are re-encoded.
-        stream_copy = not self.settings.playback_copy_enabled or await self.video_is_browser_playable(input_path)
+        stream_copy = not self.settings.playback_copy_enabled
+        if not stream_copy:
+            plan = await self.playback_plan(input_path)
+            stream_copy = plan is None or plan.stream_copies_to_mp4
         if stream_copy:
             try:
                 await self.runner.run(self.settings.ffmpeg_bin, args_copy, "Video clip crop (stream copy)")

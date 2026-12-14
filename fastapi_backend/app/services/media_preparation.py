@@ -39,7 +39,8 @@ from typing import Any
 
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
-from app.domain.enums import MediaPreparationStage, MediaPreparationStatus
+from app.domain.browser_media import mime_type, plan_playback
+from app.domain.enums import MediaPreparationStage, MediaPreparationStatus, PlaybackStep
 from app.domain.sessions import PENDING_MEDIA_STATUSES, ensure_source_video_kept, source_video
 from app.pipeline.media import MediaPipeline
 from app.services.session_service import SessionMutator
@@ -212,6 +213,8 @@ def _probe_facts(probe: dict[str, Any], *, browser_playable: bool | None) -> dic
         "videoCodec": probe.get("codec") or None,
         "pixelFormat": probe.get("pixelFormat") or None,
         "audioCodec": probe.get("audioCodec") or None,
+        "container": probe.get("container") or None,
+        "mimeType": mime_type(probe),
         "browserPlayable": browser_playable,
     }
 
@@ -270,7 +273,8 @@ async def _prepare_session_media(
         probe = await media.probe_video_stream(source_path)
     except Exception:
         logger.warning("Could not probe the source video of session %s.", session_id, exc_info=True, extra=context)
-    playable = media.is_browser_playable(probe) if probe.get("codec") else None
+    plan = plan_playback(probe)
+    playable = None if plan is None else plan.step is PlaybackStep.DIRECT
     await commit(session, update_media(**_probe_facts(probe, browser_playable=playable)))
 
     await commit(session, update_media(stage=MediaPreparationStage.POSTER))

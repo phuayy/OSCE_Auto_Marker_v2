@@ -74,6 +74,13 @@ export const MediaPreparationStage = Object.freeze({
   "CONVERTING": "converting"
 });
 
+export const PlaybackStep = Object.freeze({
+  "DIRECT": "direct",
+  "REMUX": "remux",
+  "AUDIO": "audio",
+  "TRANSCODE": "transcode"
+});
+
 export const UploadProbeStatus = Object.freeze({
   "PENDING": "pending",
   "READY": "ready",
