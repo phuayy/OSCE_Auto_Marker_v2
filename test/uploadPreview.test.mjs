@@ -1,5 +1,6 @@
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
   assessPdfFile,
@@ -13,6 +14,7 @@ import {
   fetchUploadLimits,
   formatFileSize,
   normalizeUploadLimits,
+  REWRAP_FAMILIES,
   readPdfHeaderCheck,
   resetUploadLimitsCache,
   startBlockingReason,
@@ -95,23 +97,42 @@ test('a decode error after canPlay maybe converts', () => {
   assert.equal(result.verdict, 'will-convert');
 });
 
-test('mkv and avi the browser cannot open are unknown, not rejected', () => {
-  const pending = { canPlay: '', metadataLoaded: false, decodeError: false };
+test('mkv and avi are rewrapped whatever the browser says, and never block Start', () => {
+  const states = [
+    { canPlay: '', metadataLoaded: false, decodeError: false },
+    { ...loaded, canPlay: 'maybe', durationSeconds: 90 },
+    { canPlay: '', metadataLoaded: false, decodeError: true },
+  ];
   for (const name of ['a.mkv', 'a.avi']) {
-    const result = assess({ file: file({ name, type: '' }), browser: pending });
-    assert.equal(result.verdict, 'unknown');
-    assert.equal(blockingReason(result), null);
+    for (const browser of states) {
+      const result = assess({ file: file({ name, type: '' }), browser });
+      assert.equal(result.verdict, 'will-convert');
+      assert.equal(result.warnings[0].code, 'will_convert');
+      assert.match(result.warnings[0].message, /rewrapped as MP4 after upload.*usually takes seconds/);
+      assert.equal(blockingReason(result), null);
+    }
   }
-  assert.equal(assess({ file: file({ name: 'a.mkv', type: '' }), browser: { ...pending, decodeError: true } }).verdict, 'will-convert');
 });
 
-test('a browser-readable mkv plays and its facts come from the element', () => {
+test('a browser-readable mkv still takes its facts from the element', () => {
   const result = assess({ file: file({ name: 'a.mkv', type: '' }), browser: { ...loaded, canPlay: 'maybe', durationSeconds: 90 } });
-  assert.equal(result.verdict, 'plays');
   assert.equal(result.facts.durationSeconds, 90);
   assert.equal(result.facts.width, 1920);
   assert.equal(result.facts.audioTracks, null, 'unknown without the container');
-  assert.deepEqual(codes(result), []);
+  assert.deepEqual(codes(result), ['will_convert']);
+});
+
+test('the families that rewrap match the server container table', () => {
+  const table = JSON.parse(readFileSync(new URL('./fixtures/browser_containers.json', import.meta.url), 'utf8'));
+  const serverName = { mkv: 'matroska' };
+  assert.deepEqual([...REWRAP_FAMILIES].map((family) => serverName[family] || family).sort(), [...table.rewrap].sort());
+  const direct = ['mp4', 'mov', 'webm'];
+  assert.deepEqual(direct.sort(), [...table.direct].sort());
+  for (const family of direct) {
+    const name = `a.${family}`;
+    const result = assess({ file: file({ name, type: '' }), container: family === 'webm' ? null : container([video(), audio()]), browser: loaded });
+    assert.equal(result.verdict, 'plays', family);
+  }
 });
 
 test('an mp4 whose structure cannot be read, failing to decode, is unknown with a warning', () => {

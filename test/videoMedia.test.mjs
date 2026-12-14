@@ -221,3 +221,64 @@ test('every stage the server reports has a reading; probing and the poster are n
   const early = describeMediaState({ id: 's1', ...PROJECTED, media: { status: 'running', stage: 'probing', browserPlayable: true } });
   assert.equal(early.canWatch, true);
 });
+
+const HEVC = 'video/mp4; codecs="hvc1.1.6.L93.B0, mp4a.40.2"';
+const hevcSession = (media = {}) => sessionWith({
+  url: '/media/source/s1.mp4',
+  media: { status: 'running', stage: 'converting', browserPlayable: false, mimeType: HEVC, plan: 'transcode', ...media },
+});
+const here = (answer) => ({ canPlayType: (type) => (type === HEVC ? answer : '') });
+
+test('an original this browser decodes is watchable while the copy is made', () => {
+  const state = describeMediaState(hevcSession(), here('probably'));
+  assert.equal(state.state, 'plays-here');
+  assert.equal(state.label, 'Ready to watch in this browser');
+  assert.equal(state.detail, 'Other browsers will use a converted copy.');
+  assert.equal(state.canWatch, true);
+  assert.equal(describeMediaState(hevcSession({ status: 'queued' }), here('probably')).state, 'plays-here');
+});
+
+test('an original this browser cannot decode keeps the conversion wording', () => {
+  assert.equal(describeMediaState(hevcSession(), here('')).state, 'converting');
+  assert.equal(describeMediaState(hevcSession(), here('maybe')).state, 'converting');
+  assert.equal(describeMediaState(hevcSession()).state, 'converting', 'node has no video element');
+});
+
+test('a list row gives the same answer as the full session', () => {
+  const row = { media: { status: 'running', stage: 'converting', browserPlayable: false, mimeType: HEVC }, hasPlayback: false, posterUrl: null };
+  assert.equal(describeMediaState(row, here('probably')).state, 'plays-here');
+});
+
+test('a copy, a failure and a removed video outrank the local answer', () => {
+  const copy = sessionWith({ url: '/x', playback: { url: '/p' }, media: { status: 'ready', browserPlayable: false, mimeType: HEVC } });
+  assert.equal(describeMediaState(copy, here('probably')).state, 'converted');
+  assert.equal(describeMediaState(hevcSession({ status: 'failed' }), here('probably')).state, 'failed');
+  const purged = sessionWith({ url: '/x', purgedAt: 'then', media: { status: 'running', browserPlayable: false, mimeType: HEVC } });
+  assert.equal(describeMediaState(purged, here('probably')).state, 'unknown');
+});
+
+test('the preparation note stays hidden when this browser plays the original', () => {
+  const session = hevcSession();
+  assert.equal(describeVideoMedia(session, here('probably')).playsHere, true);
+  assert.equal(describePreparationPanel(session, here('probably')).show, false);
+  assert.equal(describePreparationPanel(session, { ...here('probably'), playerFailed: true }).show, true);
+  assert.equal(describePreparationPanel(session, here('')).show, true);
+  assert.equal(describePreparationPanel(hevcSession({ status: 'failed' }), here('probably')).show, true);
+});
+
+test('wording follows the ladder step', () => {
+  assert.equal(describeMediaState(hevcSession({ plan: 'remux', progress: null }), here('')).label, 'Rewrapping for playback');
+  assert.equal(describeMediaState(hevcSession({ plan: 'remux' }), here('')).detail, 'Usually takes a few seconds.');
+  assert.equal(describeMediaState(hevcSession({ status: 'queued', plan: 'audio' }), here('')).label, 'Waiting to convert the audio');
+  assert.equal(describeMediaState(hevcSession({ plan: 'audio' }), here('')).label, 'Converting the audio for playback');
+  assert.equal(describeMediaState(hevcSession({ status: 'queued', plan: 'remux' }), here('')).label, 'Waiting to rewrap');
+  assert.equal(describeMediaState(hevcSession({ status: 'queued', plan: 'transcode' }), here('')).label, 'Waiting to convert');
+  assert.equal(describeMediaState(hevcSession({ status: 'queued', plan: null }), here('')).label, 'Waiting to convert');
+  assert.equal(describeVideoMedia(hevcSession({ plan: 'remux' })).plan, 'remux');
+});
+
+test('the preparation sentence names the step', () => {
+  assert.match(describePreparation(hevcSession({ plan: 'remux' })), /^Rewrapping this video for playback\./);
+  assert.match(describePreparation(hevcSession({ plan: 'audio' })), /^Converting this video's audio for playback\./);
+  assert.match(describePreparation(hevcSession({ plan: 'transcode' })), /^Preparing a playable copy of this video\./);
+});

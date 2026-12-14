@@ -150,6 +150,8 @@ def _video_summary(row: Any) -> dict[str, Any]:
             "attempts": _optional_int(row.media_attempts),
             "durationSeconds": _optional_float(row.media_duration),
             "browserPlayable": None if row.media_browser_playable is None else bool(row.media_browser_playable),
+            "plan": row.media_plan or None,
+            "mimeType": row.media_mime_type or None,
         },
         "posterUrl": None if purged else row.poster_url or None,
         "hasPlayback": not purged and bool(row.playback_url),
@@ -573,6 +575,8 @@ class SessionRepository:
             payload["files", "video", "media", "attempts"].as_float().label("media_attempts"),
             payload["files", "video", "media", "durationSeconds"].as_float().label("media_duration"),
             payload["files", "video", "media", "browserPlayable"].as_boolean().label("media_browser_playable"),
+            payload["files", "video", "media", "plan"].as_string().label("media_plan"),
+            payload["files", "video", "media", "mimeType"].as_string().label("media_mime_type"),
         ).order_by(SessionRecord.created_at.desc(), SessionRecord.id.desc())
         if roots_only:
             statement = statement.where(SessionRecord.parent_session_id.is_(None))

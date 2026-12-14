@@ -61,6 +61,7 @@ OSCE-AI-FYP/
 │   │   ├── ui/dialog.jsx       # Modal: dialog semantics, Escape, focus trap + restore, backdrop
 │   │   └── ui/skeleton.jsx     # The one bone every skeleton is built from
 │   ├── lib/
+│   │   ├── nativePlayback.js   # Whether THIS browser decodes the original: `canPlayType(media.mimeType) === 'probably'` (pure; DOM only in the default adapter)
 │   │   ├── uploadPreview.js    # What the upload form says about a chosen file: verdict (plays / will-convert / unknown / rejected), warnings, limits fetch (pure)
 │   │   ├── isoBmff.js          # Read-only MP4/MOV `moov` reader (duration, tracks, rotation, codecs); never throws (pure)
 │   │   ├── llmProviders.js     # Routing + marking-mode form logic (pure)
@@ -1124,7 +1125,16 @@ the clip cutter and the upload probe all read; each result is
 recorded on `files.video` (`media`, `poster`, `playback`) by its own
 mutator as it lands ([services/media_preparation.py](fastapi_backend/app/services/media_preparation.py)).
 The split and scoring never wait for the copy. The browser plays the
-copy when there is one, shows the poster instead of a black box meanwhile, and
+copy when there is one, else the original — and when the server says other
+browsers cannot decode it but `canPlayType(media.mimeType)` answers "probably"
+here (`lib/nativePlayback.js`; Safari plays HEVC, Chrome/Edge with a hardware
+decoder), the card says "Ready to watch in this browser" (`plays-here`, watchable
+at once, no conversion note) while the copy is still made for everyone else.
+Wording follows `media.plan`: a rewrap or audio fix reads "Rewrapping for
+playback" / "Converting the audio for playback" and "usually takes a few
+seconds"; the upload form says an MKV or AVI "will be rewrapped as MP4 after
+upload" (`REWRAP_FAMILIES`, pinned to `browser_containers.json`). It shows the
+poster instead of a black box meanwhile, and
 sizes the timeline from `media.durationSeconds` when the player cannot report
 a duration ([lib/videoMedia.js](src/lib/videoMedia.js)) — which is what keeps
 **Export clips** usable for a recording that will not play. A session from
