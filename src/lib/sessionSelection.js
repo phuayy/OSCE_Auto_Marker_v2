@@ -10,6 +10,7 @@ import { SessionStatus } from './enums.js';
 import { canMutateSession } from './authz.js';
 import { offersRerun } from './rerunAction.js';
 import { rescoreAvailability } from './rescoreAction.js';
+import { lookupTable } from './lookupTable.js';
 
 export const BulkAction = Object.freeze({
   RERUN: 'rerun',
@@ -116,11 +117,11 @@ export function bulkAvailability(entries, identity) {
   return result;
 }
 
-const WORDING = {
+const WORDING = lookupTable({
   [BulkAction.RERUN]: { done: 'queued for re-run', cannot: 're-run' },
   [BulkAction.RESCORE]: { done: 'queued for re-score', cannot: 're-score' },
   [BulkAction.DELETE]: { done: 'deleted', cannot: 'delete' },
-};
+});
 
 function plural(count) {
   return `${count} ${count === 1 ? 'session' : 'sessions'}`;

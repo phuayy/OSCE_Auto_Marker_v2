@@ -160,7 +160,7 @@ def test_touch_heartbeat_rejects_a_different_worker(tmp_path) -> None:
 
     assert touched is False
     unchanged = asyncio.run(repository.read("job-1"))
-    assert unchanged["lockedAt"] == "2026-01-01T00:00:02Z"
+    assert unchanged["lockedAt"] == "2026-01-01T00:00:02.000000Z"
 
 
 def test_touch_heartbeat_rejects_a_non_running_job(tmp_path) -> None:

@@ -76,6 +76,26 @@ test('each criterion is joined by index with its votes and resolution', () => {
   assert.equal(report.criteria.get(7), undefined);
 });
 
+test('a dispute a majority of markers settled is counted apart from the tie-breaks', () => {
+  const report = panelReport({
+    panel: {
+      markers: [{ key: 'a' }, { key: 'b' }, { key: 'c' }],
+      adjudicator: { called: false },
+      criteria: [
+        { index: 0, votes: ['Yes', 'No', 'No'], resolution: 'majority', sided_with: 1 },
+        { index: 1, votes: ['Yes', 'Yes', 'Yes'], resolution: 'agreed' },
+      ],
+      tie_break: 'lenient',
+    },
+  });
+  const settled = report.criteria.get(0);
+  assert.equal(settled.disputed, true);
+  assert.equal(settled.label, 'Majority of markers');
+  assert.equal(report.disputedCount, 1);
+  assert.equal(report.majorityCount, 1);
+  assert.equal(panelReport(PANEL_SHEET).majorityCount, 0);
+});
+
 test('a degraded panel is surfaced with its reason', () => {
   const report = panelReport({
     panel: {
@@ -103,6 +123,7 @@ test('labels and helpers', () => {
   assert.equal(markerInitial(2), 'C');
   assert.deepEqual(describeResolution('agreed'), { label: 'Markers agreed', tone: 'neutral' });
   assert.deepEqual(describeResolution('tie_break:first_marker'), { label: 'Tie-break (first marker)', tone: 'warning' });
+  assert.deepEqual(describeResolution('majority'), { label: 'Majority of markers', tone: 'warning' });
   assert.deepEqual(describeResolution(''), { label: 'Unknown', tone: 'neutral' });
   assert.equal(describeAgreement({ total: 25, agreed: 22 }), '22/25 agreed');
   assert.equal(describeAgreement({ total: 25, agreed: 22, cohen_kappa: null }), '22/25 agreed');

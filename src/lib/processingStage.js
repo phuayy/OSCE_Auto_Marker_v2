@@ -1,4 +1,5 @@
 import { PipelineStep, SessionStatus, StepStatus, Workflow } from './enums.js';
+import { lookupTable } from './lookupTable.js';
 // Stage gauge for in-flight sessions.
 //
 // Lives outside the main component because it is pure: it maps one row of the
@@ -31,10 +32,21 @@ export const PIPELINE_STAGE_SEQUENCE = [
 // as 100% complete.
 const STAGE_SLICES = PIPELINE_STAGE_SEQUENCE.length + 1;
 
+// One bar for the whole life of a run: `assembling` and `queued` sit at fixed
+// marks, and a processing run (either workflow) is placed on a span that starts
+// at PROCESSING_FLOOR, just above `queued`, so entering it never lowers the
+// bar. Progress is credited only on evidence: a running step that has reported
+// nothing counts as zero, because its first reading starts near zero and
+// crediting it in advance would be taken back when that reading arrived.
+const ASSEMBLING_FRACTION = 0.05;
+const QUEUED_FRACTION = 0.1;
+const PROCESSING_FLOOR = 0.15;
+const PIPELINE_SPAN = [PROCESSING_FLOOR, 1];
+
 // Steps renamed in the backend, old key -> current key. Sessions recorded
 // before the transcription engine became selectable still carry 'whisperx' in
 // their payload, and their cards must keep gauging correctly.
-const LEGACY_STEP_ALIASES = { whisperx: PipelineStep.TRANSCRIPTION };
+const LEGACY_STEP_ALIASES = lookupTable({ whisperx: PipelineStep.TRANSCRIPTION });
 
 // The long workflow's own steps. It never runs the pipeline sequence above —
 // its single job is to split the recording — so it is gauged separately.
@@ -49,9 +61,13 @@ export const SEGMENTATION_STEPS = new Map([
 const DEFAULT_SEGMENTATION_LABEL = 'Detecting student boundaries';
 
 // Where a segmentation run's own 0-100% is placed on the card's bar. It starts
-// above zero (the job is demonstrably under way) and stops below one (writing
-// the clip list and flipping the status is still to come).
-const SEGMENTATION_SPAN = [0.15, 0.95];
+// at the processing floor (the job is demonstrably under way) and stops below
+// one (writing the clip list and flipping the status is still to come).
+const SEGMENTATION_SPAN = [PROCESSING_FLOOR, 0.95];
+
+function placeInSpan([floor, ceiling], share) {
+  return floor + (ceiling - floor) * share;
+}
 
 export function canonicalStepId(step) {
   const id = String(step || '');
@@ -69,7 +85,9 @@ function normalizePercent(raw) {
 }
 
 // Live 0-100 completion of the current step, or null when the running step
-// reports no progress of its own (only WhisperX does today).
+// reports no progress of its own (audio extraction, normalisation and bell
+// detection stay silent; transcription, panel content scoring and person
+// detection stream).
 function readStepPercent(entry) {
   return normalizePercent(entry?.stepProgress);
 }
@@ -104,9 +122,7 @@ function stageFromSteps(steps) {
       if (index > highestCompletedIndex) highestCompletedIndex = index;
     } else if (status === StepStatus.RUNNING) {
       const percent = normalizePercent(state?.progress);
-      // No reading: credited in full, same historical rule as the
-      // currentStep/stepProgress path below.
-      credits += percent === null ? 1 : percent / 100;
+      credits += percent === null ? 0 : percent / 100;
       if (index > highestRunningIndex) {
         highestRunningIndex = index;
         runningPercent = percent;
@@ -114,7 +130,7 @@ function stageFromSteps(steps) {
     }
   }
 
-  const fraction = credits / STAGE_SLICES;
+  const fraction = placeInSpan(PIPELINE_SPAN, credits / STAGE_SLICES);
 
   if (highestRunningIndex >= 0) {
     return {
@@ -136,10 +152,10 @@ function stageFromSteps(steps) {
 export function describeProcessingStage(entry) {
   const status = String(entry?.status || '').toLowerCase();
   if (status === SessionStatus.ASSEMBLING) {
-    return { label: 'Assembling upload', fraction: 0.05, stepPercent: null };
+    return { label: 'Assembling upload', fraction: ASSEMBLING_FRACTION, stepPercent: null };
   }
   if (status === SessionStatus.QUEUED) {
-    return { label: 'Queued for processing', fraction: 0.1, stepPercent: null };
+    return { label: 'Queued for processing', fraction: QUEUED_FRACTION, stepPercent: null };
   }
   if (status !== SessionStatus.PROCESSING) {
     return null;
@@ -149,16 +165,10 @@ export function describeProcessingStage(entry) {
     const label = SEGMENTATION_STEPS.get(segmentationStep) || DEFAULT_SEGMENTATION_LABEL;
     // Only a recognised segmentation step may contribute a reading.
     const percent = SEGMENTATION_STEPS.has(segmentationStep) ? readStepPercent(entry) : null;
-    if (percent === null) {
-      // No reading: the historical fixed midpoint. Honest about the one thing
-      // that is known — it is running — and about the one that is not.
-      return { label, fraction: 0.5, stepPercent: null };
-    }
-    const [floor, ceiling] = SEGMENTATION_SPAN;
     return {
       label,
-      fraction: floor + (ceiling - floor) * (percent / 100),
-      stepPercent: Math.round(percent),
+      fraction: placeInSpan(SEGMENTATION_SPAN, (percent ?? 0) / 100),
+      stepPercent: percent === null ? null : Math.round(percent),
     };
   }
   // A `steps` map (added for PARALLEL_SCORING) supersedes the single
@@ -173,17 +183,14 @@ export function describeProcessingStage(entry) {
   const stepIndex = PIPELINE_STAGE_SEQUENCE.findIndex(([step]) => step === currentStep);
   if (stepIndex >= 0) {
     const stepPercent = readStepPercent(entry);
-    // Without a reading, a running step is credited in full — the historical
-    // behaviour, and still the best guess for the steps that stay silent. With
-    // one, the bar moves inside the step's own slice instead of jumping.
-    const completedSlices = stepPercent === null ? stepIndex + 1 : stepIndex + stepPercent / 100;
+    const completedSlices = stepIndex + (stepPercent ?? 0) / 100;
     return {
       label: PIPELINE_STAGE_SEQUENCE[stepIndex][1],
-      fraction: completedSlices / STAGE_SLICES,
+      fraction: placeInSpan(PIPELINE_SPAN, completedSlices / STAGE_SLICES),
       stepPercent: stepPercent === null ? null : Math.round(stepPercent),
     };
   }
-  return { label: 'Processing', fraction: 0.15, stepPercent: null };
+  return { label: 'Processing', fraction: PROCESSING_FLOOR, stepPercent: null };
 }
 
 // Single line for the card and the clip run rows: the stage, plus its own

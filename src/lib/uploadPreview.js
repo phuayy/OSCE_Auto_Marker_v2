@@ -10,6 +10,8 @@
 // Pure: no React, no DOM, no fetch of its own (`fetchUploadLimits` is handed
 // the client). See test/uploadPreview.test.mjs.
 
+import { lookupTable } from './lookupTable.js';
+
 export const UPLOAD_LIMITS_ENDPOINT = '/api/uploads/limits';
 
 export const VERY_LONG_SECONDS = 3 * 60 * 60;
@@ -27,32 +29,32 @@ export const Severity = Object.freeze({ ERROR: 'error', WARNING: 'warning', INFO
 // Containers whose `moov` box src/lib/isoBmff.js can read.
 const ISO_FAMILIES = new Set(['mp4', 'mov']);
 
-const FAMILY_BY_EXTENSION = {
+const FAMILY_BY_EXTENSION = lookupTable({
   '.mp4': 'mp4', '.m4v': 'mp4', '.mov': 'mov', '.mkv': 'mkv', '.webm': 'webm', '.avi': 'avi',
-};
-const FAMILY_BY_MIME = {
+});
+const FAMILY_BY_MIME = lookupTable({
   'video/mp4': 'mp4', 'video/quicktime': 'mov', 'video/x-matroska': 'mkv',
   'video/webm': 'webm', 'video/x-msvideo': 'avi',
-};
-const MIME_BY_FAMILY = {
+});
+const MIME_BY_FAMILY = lookupTable({
   mp4: 'video/mp4', mov: 'video/quicktime', mkv: 'video/x-matroska', webm: 'video/webm', avi: 'video/x-msvideo',
-};
+});
 
 // What the server's own browser-playability rule accepts
 // (fastapi_backend/app/pipeline/media.py): anything else gets a converted copy.
 const SAFE_VIDEO_CODECS = new Set(['avc1', 'avc3', 'vp08', 'vp09', 'av01']);
 const SAFE_AUDIO_CODECS = new Set(['mp4a', 'Opus', 'opus', 'fLaC', '.mp3', 'mp3 ']);
 
-const CODEC_NAMES = {
+const CODEC_NAMES = lookupTable({
   avc1: 'H.264', avc3: 'H.264', hvc1: 'HEVC (H.265)', hev1: 'HEVC (H.265)', dvh1: 'Dolby Vision', dvhe: 'Dolby Vision',
   vp08: 'VP8', vp09: 'VP9', av01: 'AV1', mp4v: 'MPEG-4 Visual',
   apch: 'ProRes', apcn: 'ProRes', apcs: 'ProRes', apco: 'ProRes', ap4h: 'ProRes', ap4x: 'ProRes',
   mp4a: 'AAC', 'ac-3': 'Dolby Digital', 'ec-3': 'Dolby Digital Plus', Opus: 'Opus', opus: 'Opus', fLaC: 'FLAC',
   '.mp3': 'MP3', 'mp3 ': 'MP3', alaw: 'G.711 A-law', ulaw: 'G.711 u-law', samr: 'AMR',
   sowt: 'PCM', twos: 'PCM', ipcm: 'PCM', lpcm: 'PCM', in24: 'PCM', in32: 'PCM', fl32: 'PCM', fl64: 'PCM',
-};
+});
 
-const CAN_PLAY_RANK = { '': 0, maybe: 1, probably: 2 };
+const CAN_PLAY_RANK = lookupTable({ '': 0, maybe: 1, probably: 2 });
 
 function positive(value) {
   const number = Number(value);

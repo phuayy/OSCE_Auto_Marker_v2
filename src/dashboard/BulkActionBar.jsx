@@ -15,12 +15,13 @@ import {
   eligibleIds,
   summarizeBulkResult,
 } from '@/lib/sessionSelection';
+import { lookupTable } from '@/lib/lookupTable';
 
-const TONE_CLASSES = {
+const TONE_CLASSES = lookupTable({
   success: 'border-emerald-200 bg-emerald-50 text-emerald-700',
   warning: 'border-amber-200 bg-amber-50 text-amber-800',
   danger: 'border-rose-200 bg-rose-50 text-rose-700',
-};
+});
 
 // The bar that appears over the Saved sessions list while rows are selected.
 // What each button may do is lib/sessionSelection.js's decision; this runs the

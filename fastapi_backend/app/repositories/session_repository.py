@@ -650,10 +650,11 @@ class SessionRepository:
             return [str(row) for row in result.scalars().all()]
 
     async def list_video_retention_candidates(self, cutoff: datetime, *, limit: int = 200) -> list[str]:
-        """Ids of top-level sessions created before ``cutoff`` that still
-        record a stored video — including one whose purge was claimed
-        (``purgedAt``) but interrupted before the file was deleted, so the
-        next sweep finishes it. Whether the video is in use is not judged
+        """Ids of top-level sessions created before ``cutoff`` whose footage
+        purge is not complete: a stored video is still recorded, or a purge
+        was claimed (``purgedAt``) but never marked ``purgeCompletedAt`` — one
+        interrupted partway, or one an older build finished without the
+        recording's clips — so the next sweep finishes it. Whether the video is in use is not judged
         here; ``SessionMaintenanceService.purge_expired_video`` decides that
         in the write that claims it.
 
@@ -671,7 +672,13 @@ class SessionRepository:
             .where(
                 SessionRecord.parent_session_id.is_(None),
                 SessionRecord.created_at < cutoff,
-                payload["files", "video", "absolutePath"].as_string().isnot(None),
+                or_(
+                    payload["files", "video", "absolutePath"].as_string().isnot(None),
+                    and_(
+                        payload["files", "video", "purgedAt"].as_string().isnot(None),
+                        payload["files", "video", "purgeCompletedAt"].as_string().is_(None),
+                    ),
+                ),
             )
             .order_by(SessionRecord.created_at.asc())
             .limit(limit)

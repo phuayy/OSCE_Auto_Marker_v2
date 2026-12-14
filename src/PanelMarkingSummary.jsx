@@ -13,8 +13,9 @@ import React, { useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronUp, FileJson, Users } from 'lucide-react';
 
 import { resolveMediaUrl } from '@/auth';
+import { lookupTable } from '@/lib/lookupTable';
 
-const TONE_CLASSES = Object.freeze({
+const TONE_CLASSES = lookupTable({
   neutral: 'bg-slate-200 text-slate-700',
   attention: 'bg-violet-100 text-violet-800',
   warning: 'bg-amber-100 text-amber-800',
@@ -22,6 +23,10 @@ const TONE_CLASSES = Object.freeze({
 
 function voteClasses(vote) {
   return vote === 'Yes' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700';
+}
+
+function countDisputed(count) {
+  return `${count} disputed ${count === 1 ? 'criterion' : 'criteria'}`;
 }
 
 // `artifacts` is the session output's `panelArtifacts` — the API's record of
@@ -79,13 +84,20 @@ export function PanelMarkingSummary({ report, artifacts = null }) {
             {report.disputedCount
               ? ` on ${report.disputedCount} disputed ${report.disputedCount === 1 ? 'criterion' : 'criteria'}.`
               : '.'}
-            {report.adjudicator.ok === false ? ' It could not settle every dispute; see the tie-break rows below.' : ''}
+            {report.adjudicator.ok === false ? ' It could not settle every dispute; the rows below say how the rest were decided.' : ''}
           </>
         ) : report.disputedCount ? (
           <>
-            No adjudicator answered: {report.disputedCount} disputed{' '}
-            {report.disputedCount === 1 ? 'criterion' : 'criteria'} fell to the{' '}
-            <span className="font-mono">{report.tieBreak}</span> tie-break.
+            No adjudicator answered:{' '}
+            {report.majorityCount > 0 ? `${countDisputed(report.majorityCount)} went with the markers' majority` : null}
+            {report.majorityCount > 0 && report.disputedCount > report.majorityCount ? '; ' : null}
+            {report.disputedCount > report.majorityCount ? (
+              <>
+                {countDisputed(report.disputedCount - report.majorityCount)} fell to the{' '}
+                <span className="font-mono">{report.tieBreak}</span> tie-break
+              </>
+            ) : null}
+            .
           </>
         ) : (
           'The markers agreed on every criterion; no adjudication was needed.'

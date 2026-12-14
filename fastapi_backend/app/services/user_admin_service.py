@@ -523,10 +523,11 @@ class UserAdminService:
     async def request_password_reset(self, identifier: str) -> None:
         """Public: whoever holds the mailbox gets a link; everyone else learns nothing.
 
-        Only an active account with an address gets anything, and what it gets
-        (the token and the email) is produced after this returns, so the
-        caller spends one lookup whatever it asked about and cannot tell a
-        known address from an unknown one by how long the answer took. An
+        The route calls this only after its answer has been sent, so nothing
+        here can show in how long that answer took. Only an active account
+        with an address gets anything, and what it gets (the token and the
+        email) is produced in a tracked task, so the call returns after one
+        lookup whatever it asked about and never waits on the relay. An
         invited account is ignored like an unknown one: it has no password to
         reset, and this endpoint is open to anyone who knows the address, so it
         must not be able to void the invitation that account is waiting on.

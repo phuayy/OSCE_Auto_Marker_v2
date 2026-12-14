@@ -10,7 +10,7 @@ Final-year project (FYP) that automatically marks OSCE (Objective Structured Cli
 
 | Layer | Technology |
 |---|---|
-| Frontend | React 18 + Vite 8 (Rolldown), Tailwind CSS, shadcn/ui, plain JS (no TypeScript) |
+| Frontend | React + Vite 8 (Rolldown), Tailwind CSS, shadcn/ui, plain JS (no TypeScript) |
 | Backend | FastAPI (Python 3.11+), uvicorn, SQLAlchemy async |
 | Databases | One SQLAlchemy async engine (`OrmDatabase`) for everything — sessions, assessments, rubric assets, videos **and** the job queue. `app/database/models.py` is the only schema description; Alembic migrates it. SQLite or PostgreSQL |
 | AI scoring | Pluggable LLM providers behind a router (NVIDIA, OpenAI, Anthropic, DeepSeek, Gemini, OpenRouter) for content + communication; librosa for audio professionalism — all run as **subprocesses** via `scripts/`. Primary and fallback model chosen in Settings, stored in `app_settings`, read live per run |
@@ -76,6 +76,7 @@ OSCE-AI-FYP/
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
 │   │   ├── clipAssessments.js  # Clip -> its newest child session, run status, stale-cut flag (pure)
 │   │   ├── coalesce.js         # Single-flight wrapper: a burst of refresh triggers = one run + one catch-up (pure)
+│   │   ├── lookupTable.js      # lookupTable({...}): the null-prototype frozen table every key -> value table is built with (pure)
 │   │   ├── clipExportOutcome.js # What the editor does when an export/recrop job lands (pure)
 │   │   ├── processingStage.js  # Session card's stage gauge, from the projection's `steps` (pure)
 │   │   ├── navigation.js       # parseRoute / buildRoute (hash-based deep links); PUBLIC_VIEWS / ADMIN_VIEWS
@@ -112,7 +113,8 @@ OSCE-AI-FYP/
 │   │       ├── 0012_upload_records.py           # UploadRecord table (see Session storage lifecycle contracts)
 │   │       ├── 0013_upload_admission_index.py   # index behind require_expensive_operation's admission query
 │   │       ├── 0017_communication_rubric_versions.py # the communication rubric's version history (one active row)
-│   │       └── 0018_sessions_name_key.py        # sessions.name_key + unique index; dedupes legacy names (oldest keeps)
+│   │       ├── 0018_sessions_name_key.py        # sessions.name_key + unique index; dedupes legacy names (oldest keeps)
+│   │       └── 0019_fixed_width_job_timestamps.py # job timestamps rewritten as fixed-width text (data only)
 │   └── app/
 │       ├── main.py             # FastAPI app, middleware, startup/shutdown
 │       ├── core/
@@ -869,13 +871,19 @@ depends on it:
   `UPDATE … WHERE status = 'queued'` matches the row owns the job; a second
   worker's matches nothing. That is what makes `claim_queued` atomic on both
   backends without a lock table or `SELECT … FOR UPDATE`.
-* **Job timestamps are ISO-8601 UTC text**, not `DateTime` like every other
-  model. They are the job document the browser reads and `session.job` stores,
-  they sort as strings, and the rows on disk already hold text.
+* **Job timestamps are fixed-width ISO-8601 UTC text**
+  (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), not `DateTime` like every other model.
+  They are the job document the browser reads and `session.job` stores, they
+  sort as strings, and the rows on disk already hold text. String order is
+  time order only at one width: `isoformat()` drops the fraction on a whole
+  second, and `…05Z` sorts after `…05.750000Z`. So `utc_now_iso` and the
+  reaper's cutoff both format through `core.utils.fixed_utc_iso`,
+  `JobRepository` normalises any timestamp a caller hands it (a legacy job
+  file included), and revision `0019` rewrote the rows written before.
 
 **Every read-then-write transaction takes SQLite's write lock before it reads.**
 `claim_queued`, `_finish` (`mark_succeeded` / `mark_failed` / `mark_cancelled`),
-`requeue_interrupted_job`, `requeue_failed_run`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
+`recover_interrupted_jobs`, `requeue_interrupted_job`, `requeue_failed_run`, `prepare_retry_attempt`, `rerun`, `record_dispatch`,
 `clear_dispatch_if_queued`, `write` and `delete_for_session` all call
 `OrmDatabase.ensure_write_locked` — `BEGIN
 IMMEDIATE` on SQLite, idempotent, a no-op on PostgreSQL — as their first
@@ -1186,6 +1194,15 @@ and the job; `SessionMaintenanceService.start_processing` / `start_auto_crop`
 job record through `update`). A handler that awaited the pipeline held the
 connection for as long as transcription took, and a restart mid-way left the
 session `processing` with no job row for recovery to find.
+
+**A run that ends closes its attempt row, a restart included.** `job_attempts`
+holds one row per claim, closed by whatever ends that run: a finish, a retried
+failure, a fenced requeue, Hatchet's retry preparation and the startup requeue
+(`recover_interrupted_jobs`). Recovery runs only where no run can be alive (API
+role, `local` backend, before dispatch), so it closes *every* open attempt as
+`interrupted` in the transaction that requeues the jobs — including any an
+older build's restart left open. It used to requeue the job and leave the
+killed run's attempt `running` for ever, beside the next claim's.
 
 **Re-score is the cheap redo; Re-run is the expensive one.** A rubric edit or a
 different scoring model changes what the scorers say about a transcript that is
@@ -1588,7 +1605,10 @@ removing each other at once queue there, and the second is refused.
 changed" notice go out from tracked background tasks
 (`UserAdminService.drain()` on shutdown), so a slow relay neither stalls the
 fresh token a password change returns nor lets a reset request's timing reveal
-whether an account exists. A reset request for an invited account does nothing
+whether an account exists. `POST /api/auth/password-reset/request` goes further:
+it answers first and looks the identifier up in a Starlette background task, so
+no work that depends on the identifier (lookup, token, email) runs before the
+answer is sent. A reset request for an invited account does nothing
 (it must not void the invitation). `DEFAULT_ADMIN_PASSWORD` is held to the
 password policy plus a placeholder check (`bootstrap_password_problems`) when a
 bootstrap actually happens: `ENVIRONMENT=production` refuses to start,
@@ -1739,7 +1759,8 @@ bare `React.lazy`, because a deployed app needs all three:
 Vendor code is split from application code in
 [vite.config.js](vite.config.js) (Rolldown's `codeSplitting.groups`; Vite 8): React, framer-motion and the
 icon set are their own chunks, so shipping a UI fix does not invalidate the
-~280 kB of dependencies a returning browser already holds.
+dependencies a returning browser already holds. `npm run build` lists every
+chunk with its size.
 
 **The session workspace is the fourth lazy route, and it is the one that pays.**
 The same criterion applies to it as to the other three, only more strongly: a
@@ -1747,45 +1768,51 @@ session *in flight is not enterable at all*, so reaching the workspace is always
 a deliberate second click on a terminal session. Everything only it can show —
 the player, the crop timeline, the four result tabs, the clip-assessment list,
 `LongVideoSummaryCharts`, `PanelMarkingSummary` — now lives under
-[src/workspace/](src/workspace/) and loads with it. Entry chunk: 186 kB
--> 105 kB (53.6 -> 32.1 kB gzipped); the dashboard file, 5,872 -> 3,160 lines.
+[src/workspace/](src/workspace/) and loads with it, out of the entry chunk.
 **That split is a load-time win, not a maintainability one** — line count and
-cyclomatic complexity are different axes, and only one moved: the component
-function itself still measures cyclomatic complexity 101
-(`OSCEAiMarkerMockup.jsx`), `SessionWorkspace.jsx` 94. Splitting either
+cyclomatic complexity are different axes, and only one moved:
+`OSCEAiMarkerMockup` and `SessionWorkspace` are still the two most complex
+functions in `src/` by a wide margin, as
+`npx eslint --rule '{"complexity": ["warn", 50]}' src` shows. Splitting either
 further is a real, separately-scoped refactor (extracting hooks and
 sub-components without changing the upload/session-state behaviour they
 share), not something to fold into an unrelated change — flagged here so it
 is a deliberate choice, not a forgotten one.
 
+Sizes, line counts and complexities are not written down in this file: each is
+owned by the code, and every one once recorded here went stale.
+`npm run build`, `wc -l` and the eslint `complexity` rule measure them on
+demand; `test/docMetrics.test.mjs` refuses a measured number in CLAUDE.md or
+`docs/`.
+
 **The extraction plan, scoped but not yet started** (2026-09-19 architecture
-audit). `OSCEAiMarkerMockup.jsx` is 3,428 lines / 62 `useState` / 20
-`useEffect` today. The state already sorts into six mostly-independent
+audit). Most of `OSCEAiMarkerMockup.jsx`'s state — its `useState` and
+`useRef` cells and the effects over them — sorts into six mostly-independent
 clusters by what they're read/written for — a custom-hooks pass (state +
 effects move to `src/hooks/*.js`, JSX and render structure untouched) can
 pull each out without the render-structure risk a full component split would
 carry:
 
-| Hook | Owns | State it takes with it |
-|---|---|---|
-| `useUploadForm` | The new-session form before a file is sent | `videoFile`, `caseStudyFile`, `uploadFlow`, `segmentationMethod`, `segmentationPresets`, `segmentationPreset`, `customOccupancy`, `regionFocus`, `sessionNameInput`, `showConfirmStart`, `corpora`, `selectedCorpusId`, `showCorpusManager`, `videoInputRef`, `caseStudyInputRef` |
-| `useSessionIndex` | The dashboard list: fetch, page, coalesced refresh | `sessionIndex`, `sessionIndexLoading`, `hasMoreSessions`, `sessionPageCountRef`, `hasLoadedSessionIndex`, `sessionIndexError`, `sessionNameDrafts`, `renamingSessionId`, `deletingSessionId`, `rerunningSessionId`, `startingSessionId`, `sessionIndexRequestSeqRef`, `refreshSessionIndexRef`, `hasInFlightSessions` |
-| `useUploadTransfer` | An in-flight upload's own phase/overlay, independent of `uploadTracker` itself | `isUploading`, `uploadOverlayDismissed`, `activeUploadSessionIdRef`, `runtimeSeconds` |
-| `useOpenSession` | Loading/closing the workspace payload for one session | `session`, `transcript`, `scoreReport`, `communicationScores`, `audioProfessionalism`, `audioProfLoadError`, `isLoadingWorkspace`, `workspaceLoad`, `workspaceLoadRef`, `showWorkspace`, `parentSessionSnapshot`, `error`, `notice` |
-| `useManualTimelineEditor` | The crop timeline's own draft/drag state (stays owned by the dashboard per the rule below, just moved) | `localVideoUrl`, `activeSegmentId`, `selectedClipId`, `videoDurationSeconds`, `isRecropping`, `cropDraft`, `manualSegmentCount`, `manualBoundaries`, `manualLabels`, `manualSegmentKinds`, `timelineMenu`, `draggingBoundaryIndex`, `isSavingManualSegments`, `currentVideoTime`, `renamingClipId`, plus the six timeline/video refs |
-| `useClipAssessments` | Clip list derivations + per-clip run/export state | `clipAssessmentRuns`, `selectedClipAssessmentIds`, `isQueueingSelectedClips`, `clipSummaries`, `isLoadingClipSummaries`, `awaitingClipExportFor`, `clipExportJustFinished`, `clipExportWasWatchedRef`, plus the `videoClips`/`clipAssessmentIndex`/`selectedClip`/etc. `useMemo`s |
+| Hook | Owns |
+|---|---|
+| `useUploadForm` | The new-session form before a file is sent: the chosen files, the workflow and segmentation options (preset, custom occupancy, region focus), the corpus, the session name, single vs. batch mode, the confirm-start dialog and why Start is blocked |
+| `useSessionIndex` | The dashboard list: fetch, paging, filter, coalesced refresh, row selection, and each row's own action in flight (rename, delete, re-run, re-score, start, watch) |
+| `useUploadTransfer` | An in-flight upload's own phase/overlay, independent of `uploadTracker` itself: whether one is running, the overlay's dismissal, its session id, elapsed time |
+| `useOpenSession` | Loading/closing the workspace payload for one session: the document, its transcript and score sheets, the workspace placeholder, a clip child's parent snapshot, error and notice |
+| `useManualTimelineEditor` | The crop timeline's own draft/drag state (stays owned by the dashboard per the rule below, just moved): separators, labels, kinds, the drag, the context menu, the player's position and duration, recrop and playable-copy requests, and the timeline/video refs |
+| `useClipAssessments` | Clip list derivations + per-clip run/export state: run rows, the selection, cohort summaries, the export watch, and the `videoClips` / `clipAssessmentIndex` / `selectedClip` memos |
 
 Two rules carry over unchanged from the workspace split, because the same
 reasons apply: **the dashboard still owns session state** — nothing above
-moves ownership to a child component, only out of the 3,428-line function and
+moves ownership to a child component, only out of the component function and
 into a hook the component calls, so the write-then-refetch contract in
 "Session write contract" is untouched — and each hook is a plain function of
 its inputs/outputs (return a bundle, the way `manualTimeline` and
 `clipSplitterSharedProps` already travel as bundles today), so
 `test/bundleSplit.test.mjs`-style structural tests can pin what each hook is
-and is not allowed to import. Expect the six to land at cyclomatic complexity
-101 minus roughly what each table row's effects/handlers account for, not
-zero — the JSX itself, and the handlers only JSX calls, stay in the
+and is not allowed to import. Expect the component's complexity to fall by
+roughly what each table row's effects/handlers account for, not to zero — the
+JSX itself, and the handlers only JSX calls, stay in the
 component. Do this as its own branch with its own manual browser pass (the
 form, the dashboard list, opening/closing a session, the timeline editor, a
 clip run) before merging, the same bar "For UI or frontend changes" already
@@ -1836,7 +1863,12 @@ exactly that.
   The gauge reads `steps` rather than the scalar `currentStep`/`stepProgress`
   because `PARALLEL_SCORING` runs two branches at once: the bar is the sum of
   completed steps plus each running step's own fraction, so it is monotonic and
-  one branch finishing can never drop it back to a bare "Processing". The
+  one branch finishing can never drop it back to a bare "Processing". A
+  running step with no reading yet counts as zero, not as done: its first
+  reading starts at 0, and crediting it in advance is what used to pull the
+  bar back when that reading arrived. Every state sits on one bar:
+  `assembling` 0.05, `queued` 0.1, and a processing run (either workflow) on a
+  span that starts at 0.15. The
   scalars remain — they are now a *projection* of `steps`, derived in one place
   (`sync_current_step` in [domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py)),
   which is what stops the card ever pairing one step's name with another step's
@@ -2047,6 +2079,8 @@ directly with its own `body.error ||` fallback — so those screens had no retry
 never reported reachability, and showed a generic message for every FastAPI
 refusal, which answers with `detail`. `test/apiClientCoverage.test.mjs` is a
 structural test that fails if a bare `fetch(` comes back.
+
+**A table answers only for its own keys.** Every key -> value table the browser reads with an outside string (a hash segment, a server status or code, a file's MIME type, a prop) is built by `lookupTable({...})` ([lib/lookupTable.js](src/lib/lookupTable.js)): frozen, no prototype. A plain object literal also answers for `Object.prototype`, so `#/constructor` used to open the `Object` function as a view and a re-score skipped with code `toString` was explained as native code. `test/lookupTables.test.mjs` fails if a module-scope object table is read with a computed key, or an object literal is indexed in place, without it. Function-scope records keyed by server-minted ids are not tables and are not covered.
 
 Credentials are attached in exactly one place: `installFetchAuthShim` patches
 `window.fetch` for `/api/*` and clears the session on a 401, so `apiFetch` and
@@ -2389,6 +2423,8 @@ Content scorer has checkpoint/repair: saves after each LLM call, up to 2 repair 
 
 **An answer names the criterion it scores; its position does not.** Both prompts hand each criterion an `id` (content: its 1-based rubric position, added at prompt time, so the cached rubric is unchanged; communication: the rubric's own id), and each answer echoes it. `match_criteria_answers` in [core/scorer_utils.py](fastapi_backend/app/core/scorer_utils.py) is the one place either scorer pairs an answer with a criterion. It matches by `id`, and the answer's `label` must agree with that criterion (case and whitespace folded). An answer with no id is matched by an exact label, which is how a sheet written before `content-marking-v3` still re-validates. Position is never used. An answer that names no criterion, contradicts its own label, or repeats a criterion is a validation issue, so the repair loop runs. A criterion still unmatched after the repairs is written as "No" / "None" with the issue in `warnings`. The validator used to pair the i-th answer with the i-th criterion and overwrite its label, so a reordered reply moved a critical "No" onto another criterion and the student passed with no issue raised. The adjudicator's resolutions were always keyed by index; a disputed index answered twice is now an issue too, not "the last one wins".
 
+**An evidence timestamp names one second, in every reader.** The scorers write a model's cited moment onto the sheet (`normalize_timestamp`), the panel adjudicator centres its transcript window on it, and the workspace seeks the player to it. All of them read it through one rule, `evidence_timestamp_seconds` in [core/scorer_utils.py](fastapi_backend/app/core/scorer_utils.py) and its twin `parseEvidenceTimestamp` in [lib/format.js](src/lib/format.js): `[H:]MM:SS[.fraction]`, a leading field of one to three digits (`120:05` is 120 minutes), later fields 00-59, the fraction a decimal fraction of a second, and nothing read out of a longer digit or colon run. Anything else is no timestamp, which the validators send back for repair. Both are pinned to `test/fixtures/evidence_timestamps.json`. The leading field used to stop at two digits, so `120:05` was written as `00:20:05`, and the browser read `.9` as nine milliseconds.
+
 **The rubric is extracted from the case-study PDF once, not once per marker.**
 Pulling the clinical context, the rubric section and the criteria out of a PDF
 is a pure function of that file's bytes, so `scripts/case_study_rubric.py`
@@ -2610,7 +2646,7 @@ passed:**
 |---|---|
 | One marker fails after its own retries | Final sheet = the survivor's, verbatim, with `panel.degraded = {reason, effective_mode: "single", marker}`; the step completes; the results view shows a "Single marker only" banner; the next run refreshes it, reusing the good sheet and re-marking only the failed marker |
 | Every marker fails | The step fails, as single mode would |
-| Adjudicator dead / bad JSON after 2 repairs | Each unsettled dispute falls to `tieBreak` (`lenient` = Yes, the rubric's own borderline rule; `strict`; `first_marker`), labelled `tie_break:<policy>` per criterion; feedback falls back to the marker whose verdicts sit closest to the final ones, and the sheet says whose |
+| Adjudicator dead / bad JSON after 2 repairs | Each unsettled dispute goes to a strict majority of the markers when there is one (`majority`; only a panel of three or more can have one), and only a tie falls to `tieBreak` (`lenient` = Yes, the rubric's own borderline rule; `strict`; `first_marker`), labelled `tie_break:<policy>` per criterion; feedback falls back to the marker whose verdicts sit closest to the final ones, and the sheet says whose |
 | A marker sheet from another rubric | `SheetAlignmentError`: the run fails rather than reconcile unrelated criteria item-by-item |
 | Restart mid-panel | Marker sheets on disk are adopted (`marker_sheet_needs_refresh`: well-formed **and** written by the model the marker names — the sheet records the *requested* model id, so the check is exact); a half-finished marker resumes from the assessor's own checkpoint; the adjudicator checkpoints each reply under `.<id>.json.checkpoint.json` and resumes without re-asking |
 | Mode / marker / adjudicator / tie-break changed | `final_sheet_needs_refresh` is mode-aware: a single sheet under panel (and vice versa), a swapped marker key or adjudicator, a degraded sheet, or a tie-break change that actually decided something all refresh; marker sheets are still reused |
@@ -2624,7 +2660,7 @@ model, own pass/fail), `adjudicator` (who, whether called, whether it settled
 everything, `feedback_source`), `agreement` (`total`, `agreed`, `disputed`,
 `percent`, `cohen_kappa` — `null` when undefined, two-rater only —
 `pass_fail_agreed`), `criteria[]` (every vote, every reason, `resolution` ∈
-`agreed | adjudicated | tie_break:<policy> | sole_marker`, `sided_with`,
+`agreed | adjudicated | majority | tie_break:<policy> | sole_marker`, `sided_with`,
 `confidence`), `tie_break`, `degraded`, `warnings`. The API adds
 `outputs.scores.panelArtifacts` (URLs of each marker's sheet and the
 adjudication record) so links stay a deployment concern, not the sheet's. The
@@ -3062,4 +3098,4 @@ marker's input to a run.
 - Targeted verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_upload_records.py tests/test_session_pagination.py tests/test_session_maintenance.py tests/test_routes.py tests/test_alembic_migrations.py`; frontend pagination: `node --test test/sessionPages.test.mjs`.
 - Resource admission: `require_expensive_operation` shares one per-account hourly budget across upload initiation and session/clip/job compute entry points. **The budget is spent by admitted work, not by attempts.** The dependency takes the unit before the handler runs (so concurrent requests cannot overspend it) and refunds it when the handler raises — a 409 for a session already in flight, an upload over the concurrent cap, an invalid body, a 500 — because a refused request did no work. Two answers succeed without queuing anything and refund it themselves: a "Run selected" batch whose every clip was refused, and a recrop of a clip never cut (`job: null`). An assessment answered with the clip's child already in flight still spends its unit; the browser never sends one (a running clip is not selectable). Every route declares it as `EXPENSIVE_OPERATION` (function scope: the refund lands before the client reads the refusal). `POST /api/uploads/initiate` declares `UPLOAD_ADMISSION` instead: the same charge and refund, or one unit of the caller's batch allowance when `X-Upload-Batch` is sent (see **Many recordings**). It used to be charged at the door, so ten clicks on a busy session's Re-run locked the account out of every expensive action for an hour. Upload service admission locks the account and counts persisted active uploads in the creation transaction; retryable failed uploads retain a slot until abort/expiry, and assembly consumes capacity even after transfer expiry. Migration `0013` indexes the admission query. Verify with `uv run --no-sync pytest fastapi_backend/tests/test_resource_admission.py fastapi_backend/tests/test_expensive_budget_refunds.py fastapi_backend/tests/test_auth_security.py` and `node --test test/streamTicket.test.mjs`.
 - Bearer credentials belong only in Authorization headers. Media/SSE use short-lived tickets; failed minting must never add a bearer query parameter. Query strings can still contain ticket credentials, so logs are not credential-free.
-- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored video (`files.video.absolutePath`) once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup — after job recovery and orphan reconciliation, so a session recovery just requeued or failed is judged by the state boot leaves it in — and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, an upload still arriving (`waiting_for_upload`, `uploading`), a live `clipExport`, a pending `files.video.media`) and in that same write. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop, `mark_media_queued` and `POST /api/jobs/{id}/rerun` (`JobRepository.rerun`, with the session row locked in its requeue transaction) all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A claim a crash interrupted (`purgedAt` set, path still recorded) is a candidate again and is finished, never undone. `prepare_session_sources` skips a purged video on both backends (`storage.base.source_is_purged`), so a re-score job neither materialises the deleted object nor writes a path back onto it. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py`.
+- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored footage, meaning its video (`files.video.absolutePath`) with the playable copy and poster and, for a long recording, every clip cut from it (`clips/<id>/`), once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup — after job recovery and orphan reconciliation, so a session recovery just requeued or failed is judged by the state boot leaves it in — and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, an upload still arriving (`waiting_for_upload`, `uploading`), a live `clipExport`, a pending `files.video.media`) and in that same write. A clip child's video is one of those clips, so the purge claims each child's `files.video` the same way, and a child in use blocks the whole recording until the next sweep. No child record is left naming a deleted clip, and the child's re-run, media preparation and a re-assessment of its clip are refused like the recording's. `ClipService.assess_clip` re-reads the recording after creating a child, so a purge that lands meanwhile fails that child instead of queuing it. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop, `mark_media_queued` and `POST /api/jobs/{id}/rerun` (`JobRepository.rerun`, with the session row locked in its requeue transaction) all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A purge is complete when `files.video.purgeCompletedAt` is set (children first, the recording last). A claim without it is a candidate again and is finished, never undone. That includes a recording an older build purged without its clips. The clip list keeps its labels and ranges with no file fields. `prepare_session_sources` skips a purged video on both backends (`storage.base.source_is_purged`), so a re-score job neither materialises the deleted object nor writes a path back onto it. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py fastapi_backend/tests/test_video_retention_clips.py`.

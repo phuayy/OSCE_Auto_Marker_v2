@@ -1,10 +1,11 @@
 import React from 'react';
 import { cn } from '@/lib/utils';
+import { lookupTable } from '@/lib/lookupTable';
 
 // Tones are the app's status vocabulary, named by meaning rather than by
 // hue, so "a failed run is rose" is decided here once. `accent` is the
 // long-video workflow's violet; `info` the primary cyan.
-const variants = {
+const variants = lookupTable({
   default: 'bg-slate-100 text-slate-700',
   neutral: 'bg-slate-100 text-slate-700',
   info: 'bg-cyan-100 text-cyan-800',
@@ -14,7 +15,7 @@ const variants = {
   danger: 'bg-rose-100 text-rose-700',
   // Kept for callers that predate the tones.
   secondary: 'bg-cyan-100 text-cyan-800',
-};
+});
 
 export function Badge({ variant = 'default', className, ...props }) {
   return (

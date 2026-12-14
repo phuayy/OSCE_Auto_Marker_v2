@@ -6,6 +6,7 @@
 // records a new version carrying the old rubric (`restoredFromVersion`).
 
 import { RubricChangeKind, RubricVersionStatus } from './enums.js';
+import { lookupTable } from './lookupTable.js';
 
 export const VERSIONS_ENDPOINT = '/api/communication-rubric/versions';
 
@@ -17,14 +18,14 @@ export function restoreEndpoint(versionId) {
   return `/api/admin/communication-rubric/versions/${encodeURIComponent(String(versionId))}/restore`;
 }
 
-const CHANGE_LABELS = {
+const CHANGE_LABELS = lookupTable({
   [RubricChangeKind.UPLOAD]: 'Uploaded a PDF',
   [RubricChangeKind.DRAFT]: 'Saved an AI-extracted draft',
   [RubricChangeKind.EDIT]: 'Edited the rubric',
   [RubricChangeKind.RESET]: 'Reset to the bundled default',
   [RubricChangeKind.DEFAULT]: 'Bundled default',
   [RubricChangeKind.ADOPTED]: 'In use before version history',
-};
+});
 
 /** What this version changed, as a short phrase. */
 export function describeVersionChange(version) {

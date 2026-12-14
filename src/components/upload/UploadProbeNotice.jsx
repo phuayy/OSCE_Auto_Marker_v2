@@ -2,11 +2,12 @@ import { useEffect, useState } from 'react';
 import { AlertTriangle, Info } from 'lucide-react';
 import { apiJson } from '@/lib/apiFetch';
 import { describeUploadProbe, watchUploadProbe } from '@/lib/uploadProbe';
+import { lookupTable } from '@/lib/lookupTable';
 
-const TONES = {
+const TONES = lookupTable({
   warning: { box: 'border-amber-200 bg-amber-50 text-amber-800', Icon: AlertTriangle },
   info: { box: 'border-slate-200 bg-slate-50 text-slate-700', Icon: Info },
-};
+});
 
 /**
  * What the server saw in the first bytes of the video while it uploads. Renders
