@@ -21,11 +21,12 @@ from app.core.process import CommandRunner, OutputCallback
 from app.core.resources import ResourceLease
 from app.core.utils import atomic_replace, clamp_number, format_timestamp, utc_now_iso
 from app.domain.browser_media import PlaybackPlan, container_family, plan_playback
-from app.domain.enums import PlaybackStep
+from app.domain.enums import PlaybackEncoder, PlaybackStep
 from app.pipeline import person_presets
 from app.pipeline.ffmpeg_progress import progress_output_handler
 from app.pipeline import region_focus
 from app.pipeline.progress_tracker import ProgressTracker
+from app.pipeline.video_encoders import HDR_TO_SDR_FILTER, EncoderSelector, video_encoder_args
 from app.pipeline.whisperx_options import WhisperxRunOptions
 from app.services.auth_service import AuthService
 from app.services.event_service import EventService
@@ -70,6 +71,7 @@ class _CopyAttempt:
 
     step: PlaybackStep
     conservative: bool = False
+    encoder: PlaybackEncoder = PlaybackEncoder.LIBX264
 
     @property
     def label(self) -> str:
@@ -79,14 +81,21 @@ class _CopyAttempt:
             return "Browser playback copy, audio only (ffmpeg)"
         if self.conservative:
             return "Browser playback copy, conservative (ffmpeg)"
+        if self.encoder is PlaybackEncoder.H264_NVENC:
+            return "Browser playback copy (ffmpeg, h264_nvenc)"
         return "Browser playback copy (ffmpeg)"
 
 
-def _copy_ladder(plan: PlaybackPlan) -> tuple[_CopyAttempt, ...]:
+def _copy_ladder(plan: PlaybackPlan, encoder: PlaybackEncoder = PlaybackEncoder.LIBX264) -> tuple[_CopyAttempt, ...]:
     """The attempts for a plan, cheapest first. A rewrap or audio-only copy is
     only as good as the source's own streams, so each failure falls to a full
-    transcode, then to its conservative settings."""
-    transcodes = (_CopyAttempt(PlaybackStep.TRANSCODE), _CopyAttempt(PlaybackStep.TRANSCODE, conservative=True))
+    transcode, then to its conservative settings. The conservative attempt is
+    always libx264: it is the one that must work, so a driver that fails the
+    GPU encode costs an attempt, never the copy."""
+    transcodes = (
+        _CopyAttempt(PlaybackStep.TRANSCODE, encoder=encoder),
+        _CopyAttempt(PlaybackStep.TRANSCODE, conservative=True),
+    )
     if plan.step in (PlaybackStep.REMUX, PlaybackStep.AUDIO):
         return (_CopyAttempt(plan.step), *transcodes)
     return transcodes
@@ -111,6 +120,7 @@ class MediaPipeline:
         # (path, size, mtime) -> playable; a clip export probes the same
         # source once per clip otherwise.
         self._playability_cache: dict[tuple[str, int, int], PlaybackPlan | None] = {}
+        self.encoders = EncoderSelector(settings, runner)
 
     @staticmethod
     def count_usable_segments(payload: Any) -> int:
@@ -597,7 +607,9 @@ class MediaPipeline:
         source's GOP boundaries, the precision cutting the original has.
         Cancellation is not a failure and is never retried.
         """
-        ladder = _copy_ladder(plan)
+        encoder = await self.encoders.resolve()
+        tone_map = plan.hdr and await self._tone_mapping_for(input_path)
+        ladder = _copy_ladder(plan, encoder)
         for number, attempt in enumerate(ladder, start=1):
             handler: OutputCallback | None = None
             if on_progress is not None:
@@ -606,7 +618,7 @@ class MediaPipeline:
             try:
                 await self._run_ffmpeg_atomic(
                     output_path,
-                    lambda output, attempt=attempt: self._browser_copy_args(input_path, output, attempt, plan),
+                    lambda output, attempt=attempt: self._browser_copy_args(input_path, output, attempt, plan, tone_map=tone_map),
                     attempt.label,
                     on_output=handler,
                 )
@@ -622,8 +634,17 @@ class MediaPipeline:
                     exc_info=True,
                 )
 
+    async def _tone_mapping_for(self, input_path: Path) -> bool:
+        if await self.encoders.tone_mapping_available():
+            return True
+        logger.warning(
+            "%s is HDR but this ffmpeg has no zscale/tonemap filters; its browser copy will not be tone-mapped.",
+            input_path,
+        )
+        return False
+
     def _browser_copy_args(
-        self, input_path: Path, output: Path, attempt: _CopyAttempt, plan: PlaybackPlan
+        self, input_path: Path, output: Path, attempt: _CopyAttempt, plan: PlaybackPlan, *, tone_map: bool = False
     ) -> list[str]:
         head = ["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
         if attempt.step in (PlaybackStep.REMUX, PlaybackStep.AUDIO):
@@ -647,7 +668,9 @@ class MediaPipeline:
         conservative = attempt.conservative
         max_height = max(0, int(self.settings.playback_copy_max_height or 0))
         # Never upscale; keep the width even, which libx264 requires.
-        filters = [] if max_height <= 0 else [f"scale=-2:'min({max_height},ih)'"]
+        filters = [HDR_TO_SDR_FILTER] if tone_map else []
+        if max_height > 0:
+            filters.append(f"scale=-2:'min({max_height},ih)'")
         if conservative:
             filters.append("format=yuv420p")
         return [
@@ -661,13 +684,7 @@ class MediaPipeline:
             "0:a:0?" if conservative else "0:a?",
             *(["-max_muxing_queue_size", "1024", "-ac", "2"] if conservative else []),
             *(["-vf", ",".join(filters)] if filters else []),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "26",
-            *([] if conservative else ["-pix_fmt", "yuv420p"]),
+            *self._encoder_args(attempt),
             # A keyframe every 2 s, so a clip cut from this copy by stream copy
             # starts close to where it was asked to. Copies written before this
             # flag existed have the encoder's default GOP; cuts on them are just
@@ -680,6 +697,15 @@ class MediaPipeline:
             "+faststart",
             str(output),
         ]
+
+    @staticmethod
+    def _encoder_args(attempt: _CopyAttempt) -> list[str]:
+        args = video_encoder_args(attempt.encoder)
+        if attempt.conservative:
+            # The pixel format is already forced by the filter chain.
+            index = args.index("-pix_fmt")
+            return args[:index] + args[index + 2 :]
+        return args
 
     async def crop_video_segment(
         self,

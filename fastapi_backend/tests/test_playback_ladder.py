@@ -54,7 +54,7 @@ class FakeRunner:
 
 
 def make(tmp_path: Path, runner: Any, suffix: str = ".mp4") -> tuple[MediaPipeline, dict[str, Any]]:
-    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, media_progress_write_interval_seconds=0.0)
+    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, media_progress_write_interval_seconds=0.0, playback_encoder="libx264")
     media = MediaPipeline(settings, runner, events=None, auth=None, gpu=ResourceLease.unbounded())  # type: ignore[arg-type]
     video = tmp_path / f"source{suffix}"
     video.write_bytes(b"source")

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import shutil
 from pathlib import Path
 from typing import Any
@@ -10,9 +11,12 @@ from sqlalchemy import text
 
 from app.api.dependencies import get_container, require_admin
 from app.database.change_tracking import verify_change_tracking
+from app.domain.enums import PlaybackEncoder
 from app.schemas.common import HealthResponse
 from app.services.container import AppContainer
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -99,10 +103,29 @@ async def diagnostics(response: Response, container: AppContainer = Depends(get_
         # A steady "waiting" above zero says the machine is transcription-bound,
         # not that anything is wrong.
         "leases": {"gpu": container.gpu.stats()},
+        "media": await _media_encoding(container),
         # On-demand hosting: how long this deployment has been quiet, against
         # the window after which it switches its VM off (disabled = always on).
         "idleShutdown": (await container.idle_shutdown.state()).as_dict(),
     }
+
+
+async def _media_encoding(container: AppContainer) -> dict[str, Any]:
+    """Which encoder browser copies get on this machine, and whether HDR can be
+    tone-mapped. Nulls rather than an error: this is a dashboard, not a check."""
+    configured = container.settings.playback_encoder_choice.value
+    try:
+        selector = container.media.encoders
+        encoder = await selector.resolve()
+        return {
+            "playbackEncoder": encoder.value,
+            "hardwareEncoder": encoder is not PlaybackEncoder.LIBX264,
+            "toneMapping": await selector.tone_mapping_available(),
+            "configured": configured,
+        }
+    except Exception:
+        logger.warning("Media encoder diagnostics failed.", exc_info=True)
+        return {"playbackEncoder": None, "hardwareEncoder": None, "toneMapping": None, "configured": configured}
 
 
 async def _run_critical_checks(container: AppContainer) -> tuple[bool, bool, bool]:

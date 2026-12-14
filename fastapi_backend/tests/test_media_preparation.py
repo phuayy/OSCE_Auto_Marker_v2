@@ -43,7 +43,7 @@ class FakeRunner:
 
 
 def make_media(tmp_path: Path, stream: dict[str, str]) -> tuple[MediaPipeline, FakeRunner]:
-    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0)
+    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0, playback_encoder="libx264")
     runner = FakeRunner(stream)
     media = MediaPipeline(settings, runner, events=None, auth=None, gpu=ResourceLease.unbounded())  # type: ignore[arg-type]
     return media, runner

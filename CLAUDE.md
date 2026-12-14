@@ -229,7 +229,7 @@ OSCE-AI-FYP/
 │       │       ├── async_uploads.py     # /api/uploads/** (initiate, part, complete, abort) — the ONLY ingest path
 │       │       ├── auth.py              # /api/auth/login|me|logout|stream-ticket|password + the public link endpoints
 │       │       ├── users.py             # /api/admin/users/** — router-level require_admin
-│       │       ├── health.py            # /api/health (liveness) + /api/health/ready (readiness, minimal) + /api/admin/health/diagnostics (binaries/caches/leases, admin-only)
+│       │       ├── health.py            # /api/health (liveness) + /api/health/ready (readiness, minimal) + /api/admin/health/diagnostics (binaries/caches/leases/media encoder, admin-only)
 │       │       ├── jobs.py              # /api/jobs/**
 │       │       ├── rubrics.py           # /api/rubrics/**
 │       │       ├── media.py             # /media/** static file serving (auth-gated)
@@ -1113,8 +1113,11 @@ original (HEVC, 10-bit H.264, ProRes, G.711 audio, or an AVI/MKV whose codecs
 are fine but whose container no browser opens) — writes an MP4 copy by the
 cheapest step of a ladder: **remux** (`-c copy`, seconds, for browser codecs in a
 foreign container), **audio** (`-c:v copy -c:a aac`, for foreign audio only) or a
-full **transcode** (libx264). A failed step falls through to the next, ending in
-a conservative transcode, and `media.plan` names the step the current attempt
+full **transcode** (NVENC when `PLAYBACK_ENCODER` finds a working GPU encoder,
+libx264 otherwise; an HDR source — PQ or HLG — is tone-mapped to BT.709 SDR
+first, `video_encoders.HDR_TO_SDR_FILTER`, so a 10-bit phone clip is not flat
+and grey). A failed step falls through to the next, ending in
+a conservative transcode (always libx264), and `media.plan` names the step the current attempt
 runs. A file ffprobe cannot read at all (a phone that died before writing its
 index) fails the record at once with a plain reason
 (`describe_unreadable`: "This recording is incomplete…" for a missing `moov`),
@@ -2167,6 +2170,7 @@ server twin of `csvCell`. Only content and communication results are exported
 | `HUMAN_SEGMENTS_CONFIDENCE` | `0.7` | RT-DETR score threshold. Not the knob for edge limbs — use the height ratio |
 | `HUMAN_SEGMENTS_REGION_LEFT_ENABLED` / `HUMAN_SEGMENTS_REGION_RIGHT_ENABLED` | `true` / `true` | Which horizontal zone(s) of the frame count at all — independent of the occupancy preset above. Standalone-CLI default only; the pipeline always passes an explicit resolved value (see `app/pipeline/region_focus.py`) |
 | `HUMAN_SEGMENTS_REGION_LEFT_RATIO` / `HUMAN_SEGMENTS_REGION_RIGHT_RATIO` | `1.0` / `1.0` | Fraction of frame width, measured from that edge inward, that counts as the enabled zone |
+| `PLAYBACK_ENCODER` | `auto` | Encoder for a transcoded browser copy: `auto` \| `libx264` \| `h264_nvenc`. `auto` (and `h264_nvenc`) runs one tiny trial NVENC encode per process (`EncoderSelector`, `app/pipeline/video_encoders.py`) and uses the GPU's encoder block if it works, libx264 if not; the conservative retry is always libx264, so a bad driver costs an attempt, not the copy. NVENC is separate from the CUDA cores, so it takes no GPU lease. An unknown value is a startup warning and means `auto`. `GET /api/admin/health/diagnostics` reports the answer under `media` |
 | `PLAYBACK_COPY_ENABLED` / `PLAYBACK_COPY_MAX_HEIGHT` | `true` / `720` | A source the browser cannot play (HEVC, 10-bit H.264, ProRes, G.711 audio, an AVI/MKV wrapper) gets an MP4 copy at `output/playback/<session>/` by the cheapest ladder step (remux, audio-only, transcode; falling through on failure), written by the `prepare_media` job, recorded on `files.video.playback` with the step on `media.plan`, and played by the workspace in place of the original (`app/services/media_preparation.py`); clips of such a source are stream-copied from that copy (one conversion per recording; a transcoded copy has a keyframe every 2 s), and the re-encode fallback is capped at the same height. The max height also bounds the poster frame. Processing always reads the original |
 | `RUBRIC_LLM_FALLBACK` | `true` | When deterministic rubric extraction fails on a new/changed PDF, let an LLM extract it instead (`scripts/rubric_llm_fallback.py`). `false` = fail as before. See **Rubric extraction LLM fallback** |
 | `PARALLEL_SCORING` | `true` | Run content branch parallel to communication branch |
@@ -2829,7 +2833,7 @@ request is verified against — see **Authentication and accounts**),
 **Two-tier settings**' sibling, `VersionedCache`; this used to be echoed on
 `GET /api/events/versions`, a route every signed-in marker polls, until that
 was judged more operator detail than a marker needs) and
-`caches.changeFeedPushActive`. Counters only — a cache holding API keys must
+`caches.changeFeedPushActive`; its `media` block (`playbackEncoder`, `hardwareEncoder`, `toneMapping`, `configured`) says which encoder browser copies get. Counters only — a cache holding API keys must
 not become the way they leak. `pushActive: false` with a
 high hit rate is the shape worth alerting on: rotations are still arriving, but
 by counter comparison rather than by announcement.

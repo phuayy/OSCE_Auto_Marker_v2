@@ -216,3 +216,12 @@ class OutputKey(StrEnum):
     COMMUNICATION_SCORES = "communicationScores"
     VIDEO_CLIPS = "videoClips"
     SCORES = "scores"
+
+
+class PlaybackEncoder(StrEnum):
+    """Which encoder writes a browser copy. ``auto`` is a setting, not an
+    encoder: the selector resolves it to one of the other two. Server-side only."""
+
+    AUTO = "auto"
+    LIBX264 = "libx264"
+    H264_NVENC = "h264_nvenc"

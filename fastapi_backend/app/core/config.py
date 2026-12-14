@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from app.core.env import read_bool_env, read_csv_env, read_float_env, read_int_env
+from app.domain.enums import PlaybackEncoder
 from app.domain.session_names import SESSION_NAME_MAX_LENGTH
 from app.pipeline.audio_filters import validate_filter_chain
 from app.database.db_url import (
@@ -732,6 +733,9 @@ class Settings:
     # Height of that copy; it is only for watching, so 720p keeps the
     # transcode of a long recording affordable on a CPU. 0 = source height.
     playback_copy_max_height: int = read_int_env("PLAYBACK_COPY_MAX_HEIGHT", 720)
+    # Encoder for that copy: "auto" uses the GPU's NVENC block when a trial
+    # encode works and libx264 otherwise (app/pipeline/video_encoders.py).
+    playback_encoder: str = os.getenv("PLAYBACK_ENCODER", "auto").strip().lower() or "auto"
     bell_end_offset_seconds: float = read_float_env("BELL_END_OFFSET_SECONDS", 5.0)
     bell_start_offset_seconds: float = read_float_env("BELL_START_OFFSET_SECONDS", 0.0)
     enable_python_bell_detector: bool = read_bool_env("ENABLE_PYTHON_BELL_DETECTOR", True)
@@ -1045,6 +1049,13 @@ class Settings:
             )
         return errors
 
+    @property
+    def playback_encoder_choice(self) -> PlaybackEncoder:
+        try:
+            return PlaybackEncoder(self.playback_encoder)
+        except ValueError:
+            return PlaybackEncoder.AUTO
+
     def collect_runtime_warnings(self) -> list[str]:
         """Return human-readable warnings for insecure/permissive configuration.
 
@@ -1064,6 +1075,11 @@ class Settings:
                     f"{variable} is not a safe ffmpeg filter chain and is passed to ffmpeg as "
                     f"written: {error}"
                 )
+        if self.playback_encoder not in {encoder.value for encoder in PlaybackEncoder}:
+            warnings.append(
+                f"PLAYBACK_ENCODER={self.playback_encoder!r} is not one of "
+                f"{', '.join(encoder.value for encoder in PlaybackEncoder)}; treated as auto."
+            )
         total_timeout = read_float_env("LLM_TOTAL_TIMEOUT_SECONDS", 0.0)
         request_timeout = read_float_env(
             "LLM_REQUEST_TIMEOUT_SECONDS", read_float_env("NVIDIA_REQUEST_TIMEOUT_SECONDS", 360.0)

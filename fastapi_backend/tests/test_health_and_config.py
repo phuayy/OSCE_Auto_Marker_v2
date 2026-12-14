@@ -78,6 +78,9 @@ def test_diagnostics_reports_binaries_caches_and_leases_for_an_admin(tmp_path) -
     ):
         assert key in body["caches"]
     assert "gpu" in body["leases"]
+    assert body["media"]["configured"] == "auto"
+    assert body["media"]["playbackEncoder"] in {"libx264", "h264_nvenc"}
+    assert isinstance(body["media"]["hardwareEncoder"], bool) and isinstance(body["media"]["toneMapping"], bool)
 
 
 def test_readiness_fails_when_counter_table_disappears(tmp_path) -> None:

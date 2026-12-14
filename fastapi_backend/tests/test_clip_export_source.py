@@ -52,7 +52,7 @@ class RecordingNotifications:
 
 
 def _build(tmp_path: Path):
-    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0)
+    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, auto_crop_min_clip_seconds=1.0, playback_encoder="libx264")
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"video")
     session = {
