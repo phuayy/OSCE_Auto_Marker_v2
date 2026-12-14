@@ -199,3 +199,27 @@ def test_a_quota_metric_the_region_lacks_reads_as_none(sandbox) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "t4=[] all=1" in result.stdout
+
+
+def test_no_gate_skips_the_sign_in_client_and_the_start_page(tmp_path) -> None:
+    # main() with every step stubbed: --no-gate must not ask for the client ID
+    # (which loops until one is pasted) nor deploy the gate.
+    calls = tmp_path / "calls"
+    stubs = " ".join(
+        f'{name}() {{ echo {name} >>"{calls}"; }};'
+        for name in (
+            "require_gcloud", "choose_project", "ensure_billing", "enable_apis", "config_load",
+            "choose_region_and_gpu", "choose_settings", "config_save", "ensure_buckets",
+            "ensure_secrets", "ensure_identities", "ensure_network", "upload_bundle", "ensure_vm",
+            "ensure_oauth_client", "deploy_gate", "wait_for_install", "check_app", "summary",
+        )
+    )
+    driver = tmp_path / "driver.sh"
+    driver.write_text(
+        f'export OSCE_SETUP_SOURCE_ONLY=1\nsource "{SCRIPT}" --no-gate\n{stubs}\nPROJECT=p\nmain\n'
+    )
+    result = subprocess.run([BASH, str(driver)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    ran = calls.read_text().split()
+    assert "ensure_oauth_client" not in ran and "deploy_gate" not in ran
+    assert ran[-1] == "summary" and "ensure_vm" in ran
