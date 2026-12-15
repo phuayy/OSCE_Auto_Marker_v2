@@ -8,11 +8,18 @@ from __future__ import annotations
 
 import re
 
+# "PART 1." / "Part 2:" opening a heading in a combined marking guide.
+_PART_PREFIX = r"part\s*\d+\s*[.:)\-\u2013]"
+
 # Ordered regex markers that identify the start of the embedded rubric section.
-# The first two are exact (fast path); the third tolerates the header being
-# split across a page boundary (e.g. "Analytical\n\n[Page 5]\nChecklist"), which
-# the prior exact-only matcher silently missed.
+# The first is the checklist's own heading, alone on its line ("Analytical
+# Checklist", "PART 1. ANALYTICAL CHECKLIST"): a combined marking guide names
+# the checklist earlier, in its examiner notes ("o Part 1 Analytical Checklist
+# (mandatory)"), and the section must not start there. The next two are the
+# unanchored forms; the last tolerates the header being split across a page
+# boundary (e.g. "Analytical\n\n[Page 5]\nChecklist").
 RUBRIC_SECTION_MARKERS: tuple[str, ...] = (
+    rf"^[ \t]*(?:{_PART_PREFIX}\s*)?analytical\s+checklist[ \t]*$",
     r"analytical\s+checklist",
     r"gathering\s+information\s*/\s*introduction\s+yes\s+no",
     r"analytical(?:\s|\[page[^\]]*\])+checklist",
@@ -24,7 +31,16 @@ RUBRIC_SECTION_MARKERS: tuple[str, ...] = (
 MIN_EXTRACTABLE_TEXT_CHARS = 200
 
 _PAGE_MARKER_RE = re.compile(r"\[page\s*\d+\]", flags=re.IGNORECASE)
-_REFERENCES_RE = re.compile(r"\breferences?\s*:", flags=re.IGNORECASE)
+# Where the checklist ends: its references, or -- in a combined marking guide --
+# the next part's heading ("PART 2. OSCE RUBRICS") or the communication rubric's
+# own title. Without the last two, the final criterion swallowed the whole
+# communication rubric and the feedback samples after it.
+_RUBRIC_SECTION_END_RE = re.compile(
+    r"\breferences?\s*:"
+    rf"|^[ \t]*{_PART_PREFIX}"
+    r"|^[ \t]*(?:PHR\d{4}\s+)?(?:OSCE|COMMUNICATION)\s+RUBRICS?[ \t]*$",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
 
 # Words that turn the flag right after them into its opposite: "non-critical",
 # "non critical", "not essential", "not a must-pass item", "isn't mandatory",
@@ -51,7 +67,7 @@ def split_case_study_context_and_rubric(case_study_text: str) -> tuple[str, str]
 
     rubric_start_index = -1
     for pattern in RUBRIC_SECTION_MARKERS:
-        marker_match = re.search(pattern, full_text, flags=re.IGNORECASE)
+        marker_match = re.search(pattern, full_text, flags=re.IGNORECASE | re.MULTILINE)
         if marker_match:
             rubric_start_index = marker_match.start()
             break
@@ -60,11 +76,13 @@ def split_case_study_context_and_rubric(case_study_text: str) -> tuple[str, str]
         return full_text, ""
 
     case_context = full_text[:rubric_start_index].strip()
-    rubric_section = full_text[rubric_start_index:].strip()
-
-    references_match = _REFERENCES_RE.search(rubric_section)
-    if references_match:
-        rubric_section = rubric_section[: references_match.start()].strip()
+    rubric_end_index = len(full_text)
+    # Searched from the end of the marker, so "PART 1. ANALYTICAL CHECKLIST"
+    # does not end the section it opens.
+    end_match = _RUBRIC_SECTION_END_RE.search(full_text, marker_match.end())
+    if end_match:
+        rubric_end_index = end_match.start()
+    rubric_section = full_text[rubric_start_index:rubric_end_index].strip()
 
     return case_context, rubric_section
 
