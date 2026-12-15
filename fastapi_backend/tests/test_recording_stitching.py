@@ -401,3 +401,24 @@ def test_the_workflow_decides_the_task_type_in_one_place() -> None:
     assert task_type_for_workflow("LONG") == TaskType.AUTO_CROP
     assert task_type_for_workflow("standard") == TaskType.PROCESS_SESSION
     assert task_type_for_workflow(None) == TaskType.PROCESS_SESSION
+
+
+def test_the_browser_is_told_how_the_video_was_joined(tmp_path) -> None:
+    """The workspace explains a joined video from ``files.video.stitch``; the
+    record carries names, sizes and times only, nothing from the server's disk."""
+    from app.services.container import create_container
+    from tests.test_session_maintenance import _settings
+
+    async def scenario() -> None:
+        container = create_container(_settings(tmp_path))
+        stitch = {
+            "method": StitchMethod.COPY,
+            "reasons": [],
+            "stitchedAt": "2026-12-15T00:00:00.000000Z",
+            "parts": [{"originalName": "GX01.MP4", "sizeBytes": 3, "durationSeconds": 3.0, "offsetSeconds": 0.0}],
+        }
+        session = {"id": "s1", "files": {"video": {"fileName": "joined.mp4", "stitch": stitch}}}
+        assert container.sessions.public_session(session)["files"]["video"]["stitch"] == stitch
+        await container.shutdown()
+
+    run(scenario())
