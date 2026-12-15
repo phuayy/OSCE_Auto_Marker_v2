@@ -331,11 +331,10 @@ class ScoringPipeline:
         audio_prof_path = (audio_professionalism or {}).get("absolutePath")
         if audio_prof_path and Path(str(audio_prof_path)).exists():
             args.extend(["--audio-professionalism", str(audio_prof_path)])
-        parsed_rubric = await self.rubric_service.ensure_parsed()
+        parsed_rubric, rubric_json_path = await self.rubric_service.scoring_rubric(session.get("communicationRubric"))
         rubric_asset_id = (
             parsed_rubric.get("rubric_asset_id") if isinstance(parsed_rubric, dict) else None
         )
-        rubric_json_path = self.settings.paths.communication_rubric_json_path
         if rubric_json_path.exists():
             args.extend(["--parsed-rubric", str(rubric_json_path)])
         elif self.settings.paths.default_rubric_source_pdf.exists():

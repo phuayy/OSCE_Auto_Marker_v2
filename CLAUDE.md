@@ -45,6 +45,9 @@ OSCE-AI-FYP/
 │   ├── workspace/              # The opened-session view — its own chunk, loaded by the click that opens a session
 │   │   ├── SessionWorkspace.jsx        # Chunk root: results model, player/download handlers, the whole subtree
 │   │   ├── ManualTimelineEditor.jsx    # Manual crop timeline (separators, labels, Export clips)
+│   │   ├── RedetectPanel.jsx           # "Re-detect" crop tab: detection settings form, inline confirm, POST /redetect
+│   │   ├── CaseStudySwapDialog.jsx     # Header "Replace" dialog: pick a PDF, PUT /case-study
+│   │   ├── CommunicationRubricDialog.jsx # Header "Change" dialog: pick a communication rubric version, PUT /communication-rubric
 │   │   ├── CommunicationScoresTab.jsx  # Communication rubric tab
 │   │   ├── StudentClipSplitterCard.jsx # Auto-split clip list + per-clip trim
 │   │   └── primitives.jsx              # StatusRow / Metric / FeedbackBlock / ContentSheetEmptyState / IndicatorList
@@ -52,6 +55,7 @@ OSCE-AI-FYP/
 │   │   ├── upload/BatchUploadPanel.jsx # "Several recordings": multi-select/drop zone, per-row name/status/progress, Start / Cancel / Retry failed
 │   │   ├── AuthShell.jsx       # The dark pre-login frame + its fields/buttons; every pre-login screen composes it
 │   │   ├── AuthNewPasswordFields.jsx # "New password" + "Confirm" on that frame (invitation and reset screens)
+│   │   ├── DetectionSettingsFields.jsx # How a recording is split: method, occupancy preset, custom numbers, region focus; controlled over one detectionSettings value, shared by the upload form (and re-detection)
 │   │   ├── upload/UploadFilePreview.jsx # Upload form: player + verdict chip + warnings for the chosen recording, PDF check; reports why Start must be blocked (rejected recording, unusable PDF)
 │   │   ├── TargetPicker.jsx    # One provider+model choice; shared by every settings card that asks for one
 │   │   ├── PageHeader.jsx      # The sticky page bar every route shares (h1, Back, actions, theme toggle) + SkipToContent
@@ -62,6 +66,8 @@ OSCE-AI-FYP/
 │   │   └── ui/skeleton.jsx     # The one bone every skeleton is built from
 │   ├── lib/
 │   │   ├── nativePlayback.js   # Whether THIS browser decodes the original: `canPlayType(media.mimeType) === 'probably'` (pure; DOM only in the default adapter)
+│   │   ├── detectionSettings.js # The detection configuration value + every transition, request builder, hydrate-from-session and summary (pure)
+│   │   ├── useSegmentationCatalog.js # Fetches the occupancy-preset catalogue once per mount; non-fatal
 │   │   ├── uploadPreview.js    # What the upload form says about a chosen file: verdict (plays / will-convert / unknown / rejected), warnings, limits fetch (pure)
 │   │   ├── isoBmff.js          # Read-only MP4/MOV `moov` reader (duration, tracks, rotation, codecs); never throws (pure)
 │   │   ├── llmProviders.js     # Routing + marking-mode form logic (pure)
@@ -75,6 +81,10 @@ OSCE-AI-FYP/
 │   │   ├── uploadSubmission.js # submitUpload: initiate -> per-file transfer (one resume) -> complete, all dependencies injected, no module state (pure)
 │   │   ├── batchUpload.js      # Batch upload queue: planBatch / runBatch / resetFailed / summarizeBatch (pure, DI; reserves one allowance, 2 recordings at a time, waits out the in-flight 429)
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
+│   │   ├── redetectAction.js   # Re-detect: endpoint, request (= buildDetectionRequest), availability, notice (pure)
+│   │   ├── caseStudySwap.js    # Case-study swap: eligibility mirroring the server's rule, multipart form, confirmation (pure)
+│   │   ├── communicationRubricChoice.js # A session's communication rubric version: default (latest), option labels, change eligibility mirroring the server, wording (pure)
+│   │   ├── useCommunicationRubricVersions.js # Fetches the rubric version list once per mount; non-fatal
 │   │   ├── clipAssessments.js  # Clip -> its newest child session, run status, stale-cut flag (pure)
 │   │   ├── coalesce.js         # Single-flight wrapper: a burst of refresh triggers = one run + one catch-up (pure)
 │   │   ├── lookupTable.js      # lookupTable({...}): the null-prototype frozen table every key -> value table is built with (pure)
@@ -141,6 +151,9 @@ OSCE-AI-FYP/
 │       ├── domain/
 │       │   ├── users.py        # UserRole / UserStatus / ActionTokenPurpose, normalisers, password policy
 │       │   ├── browser_media.py # What a browser plays and which playback step a file needs (container + codecs; pure)
+│       │   ├── marking_inputs.py  # ensure_marking_input_replaceable: the one rule for swapping a marking input (clip child, in flight, already marked) (pure)
+│       │   ├── communication_rubric_choice.py # session.communicationRubric: the record, the clip child's copy, when it may change (pure)
+│       │   ├── case_study.py   # files.caseStudy record builder (upload + swap), the copy a clip child carries, when a case study may be swapped (pure)
 │       │   ├── actors.py       # Actor (who a request acts as) + the createdBy provenance snapshot
 │       │   ├── access.py       # may_mutate / ensure_may_mutate — creator-or-admin gate on a provenance-bearing record
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
@@ -178,6 +191,8 @@ OSCE-AI-FYP/
 │       │   ├── session_service.py
 │       │   ├── session_bulk_service.py  # POST /api/sessions/bulk: action registry, per-item ownership + results
 │       │   ├── pipeline_service.py      # Orchestrates full assessment pipeline
+│       │   ├── communication_rubric_choice_service.py # Pin a session's communication rubric version before it is marked (PUT /api/sessions/{id}/communication-rubric)
+│       │   ├── case_study_service.py    # Swap a session's case-study PDF before it is marked (PUT /api/sessions/{id}/case-study)
 │       │   ├── clip_service.py          # Auto-crop, clip export planning/execution, clip assessment
 │       │   ├── async_upload_service.py  # Chunked multipart upload + assembly
 │       │   ├── upload_batches.py        # Per-account batch-upload allowances (one hourly-budget charge for N initiates)
@@ -303,6 +318,8 @@ AppContainer
  ├── scoring           ScoringPipeline(settings, runner, events, auth, rubrics, llm_settings)
  ├── pipeline          PipelineService(sessions, events, media, scoring, assessments)
  ├── clips             ClipService(sessions, events, media, pipeline, jobs)
+ ├── case_study        CaseStudyService(settings, sessions, jobs, storage, rubric_assets)
+ ├── communication_rubric_choice CommunicationRubricChoiceService(sessions, jobs, rubrics)
  ├── async_uploads     AsyncUploadService(settings, repo, sessions, storage, jobs, media, events, rubric_assets, videos)
  ├── users             UserRepository(orm_database)
  ├── user_directory    UserDirectory(users, changes) — what AuthService verifies every token against
@@ -513,7 +530,24 @@ worse than not offering it. Picking any other preset also snaps the region
 back to the full frame (a `useEffect` keyed on the same lock, not duplicated
 at every place the preset can change — the radio click and the catalogue's
 own fallback when a stored preset id no longer exists), so the state stays
-correct underneath even while the panel is unmounted.
+correct underneath even while the panel is unmounted. That rule now lives in
+`selectDetectionPreset` ([detectionSettings.js](src/lib/detectionSettings.js)),
+not in an effect, so every path that changes the preset applies it.
+
+**Re-detection is Re-run segmentation with new settings.** `POST
+/api/sessions/{id}/redetect` (202, owner-gated, one expensive-operation unit)
+takes `{segmentation, segmentationOptions?, regionFocusOptions?}` — the same
+`DetectionSettingsFields` model the upload's `initiate` inherits
+(`schemas/uploads.py`), so the "human" synonym, the JSON-string coercion and
+the resolved preset numbers are one rule; `session_fields()` is the single
+spelling of the three keys both doors write, and `bells` clears the option
+blocks. `SessionMaintenanceService.redetect_session` shares `rerun_session`'s
+body (`_rerun`) and writes those keys in the same `_admit` mutator that queues
+the run, so a refused request (409: not a long recording or a clip child, in
+flight, occupied by an export, video purged; 422: bad options) changes
+nothing, and the job's `segmentation` is the new value. Exported clips and clip
+children stay, exactly as with Re-run; the new split replaces the clip list
+when the job succeeds.
 
 1. Segmentation (`auto_crop` job): bell detector (`scripts/detect_bell_segments.py`) or
    person detector (RT-DETR) proposes ranges. `build_clip_drafts_from_ranges`
@@ -550,6 +584,29 @@ correct underneath even while the panel is unmounted.
    clip used to spend one unit each, so a 15-student recording queued 10 and got 429 for 5.
    A batch whose every clip was refused queued nothing and is not charged.
 5. Each clip assessment creates a **child** session (`parentSessionId` set), runs full pipeline.
+
+**The case study can be swapped until something is marked against it.**
+`PUT /api/sessions/{id}/case-study` (multipart field `caseStudy`, owner-gated, no
+expensive-operation charge — no compute) replaces `files.caseStudy` without
+uploading the recording again ([case_study_service.py](fastapi_backend/app/services/case_study_service.py)).
+One rule, `ensure_case_study_replaceable` in
+[domain/case_study.py](fastapi_backend/app/domain/case_study.py), refuses with 409 a
+clip child (its case study is its recording's), a session in flight, and one whose
+`outputs.scores` exists (those marks were made against the current PDF); the service
+asks it first, then `ensure_session_unoccupied` (an export job occupies the
+session), and the `sessions.update` mutator asks again on the fresh row. The PDF is
+streamed to a temp file in the staging area under `MAX_PDF_UPLOAD_MB` (413),
+judged by name and by bytes (`ensure_case_study_declaration` / `ensure_pdf_file`,
+shared with the upload), then stored by `ObjectStorage.store_object` under a
+**new** key (a random segment before the file name) and never over the old
+object, which may be a deduplicated rubric asset other sessions point at. It is
+registered through `RubricAssetService`; if the same PDF is already an asset the
+session points at that one and the redundant new object is deleted. The record
+is built by the same `case_study_file_meta` the upload uses, plus `replacedAt`.
+A clip child copies its recording's case study (`case_study_for_child`) both when
+it is created and when a finished child is re-assessed (`_resume_clip_child`), so a
+swap reaches every clip assessed afterwards; a child already marked keeps its marks
+until re-run.
 
 **A draft clip cannot be assessed.** `existing_file(meta)` in
 [domain/sessions.py](fastapi_backend/app/domain/sessions.py) is the one answer
@@ -1461,10 +1518,13 @@ running first on the way in and last on the way out):
    actually arriving are counted — a chunked body (no `Content-Length` at
    all) or one that understates itself is refused with 413 the moment it
    passes the limit, instead of being buffered without bound. The limit is
-   `MAX_REQUEST_BODY_MB` everywhere except `PUT /api/uploads/{id}/parts/{n}`,
-   the one route built to carry a multi-megabyte body, which is capped at
-   `UPLOAD_PART_SIZE_MB` instead (and `put_part` still checks the bytes it
-   stored). The overrun is raised as `RequestBodyTooLarge`, a
+   `MAX_REQUEST_BODY_MB` everywhere except the routes `main.py` names in the
+   middleware's per-route table (`RouteBodyLimit`: method + path pattern +
+   limit; a route missing from it gets the generic cap): `PUT
+   /api/uploads/{id}/parts/{n}`, capped at `UPLOAD_PART_SIZE_MB` (and
+   `put_part` still checks the bytes it stored), and `PUT
+   /api/sessions/{id}/case-study`, capped at `MAX_PDF_UPLOAD_MB` plus a named
+   multipart-envelope allowance (the service checks the file's own bytes). The overrun is raised as `RequestBodyTooLarge`, a
    `fastapi.HTTPException` subclass, because FastAPI turns any other
    exception raised while parsing a body into a 400; for the same reason
    `http_error` passes an `HTTPException` through unchanged rather than
@@ -2022,6 +2082,19 @@ results; successes leave the selection).
   (`lib/sessionStartAction.js` — "Start assessment" or "Split into clips",
   matching the server's own `_task_type_for` split), "Re-run" + "Open" for a
   failed one, "Open" when terminal.
+- Re-detect (`workspace/RedetectPanel.jsx`, third tab of a long recording's crop workflow) — the upload
+  form's `DetectionSettingsFields` seeded from `detectionSettingsFromSession`, `POST /sessions/{id}/redetect`
+  with `buildDetectionRequest`'s body. The queued run puts the session in flight, so the panel only calls
+  `onRedetectQueued`; the dashboard (`finishRedetect`) goes home, words the notice and refreshes the index,
+  the `finishRescore` pattern. Disabled for a non-owner or while any clip export runs.
+- Case-study swap (`workspace/CaseStudySwapDialog.jsx`, "Replace" in the header strip) —
+  `lib/caseStudySwap.js` mirrors the server's `ensure_case_study_replaceable` (clip child, in flight, already
+  marked) so the button is offered only when the `PUT /sessions/{id}/case-study` would be accepted; the
+  answer's session replaces the open one through the dashboard's `setSession` (no workspace refetch).
+- Communication rubric version (`components/CommunicationRubricVersionSelect.jsx`, the one dropdown): in the
+  upload confirmation and above the batch panel, defaulted to the active version (`defaultVersionId`), sent as
+  `communicationRubricVersionId`; in the workspace header, "Change" opens `workspace/CommunicationRubricDialog.jsx`
+  (`PUT /sessions/{id}/communication-rubric`, the same `setSession` hand-back as the case-study swap).
 - `describeProcessingStage(entry)` — maps list-projection fields to the card's
   human-readable stage + completion fraction.
 
@@ -3071,6 +3144,25 @@ traced to the version it was marked against; the communication tab says which
 (`sheetRubricVersionLabel` in [lib/rubricVersions.js](src/lib/rubricVersions.js)).
 A session already scored keeps its marks until it is re-run.
 
+**Every version stays usable: a session pins the one it is marked against.**
+`session.communicationRubric = {versionId, versionNumber, changedAt?}`
+([domain/communication_rubric_choice.py](fastapi_backend/app/domain/communication_rubric_choice.py)).
+The upload's `initiate` takes `communicationRubricVersionId` (null = the version
+active at upload; unknown = 400) and records it; `PUT
+/api/sessions/{id}/communication-rubric` `{versionId}` (owner-gated, no budget,
+404 unknown version) repoints it until the session's communication is marked:
+the refusals are the case study's (`ensure_marking_input_replaceable` in
+[domain/marking_inputs.py](fastapi_backend/app/domain/marking_inputs.py): clip
+child, in flight, `communicationScores` present), plus an export job occupying
+the session. A clip child copies its recording's choice when it is created and
+when a finished child is re-assessed. `RubricService.scoring_rubric(choice)` is
+what the communication scorer is handed: a pinned version is written once to
+`auth/communication_rubric_versions/<id>.json` (version rows never change, so
+an existing file is already right), and a session with no choice (from before
+this) gets the active file as before. A pinned version that no longer exists is
+a non-retryable 422. Activating a new version changes no session that already
+pinned another.
+
 ### Prompt-version audit ledger
 
 Every `PROMPT_VERSION`-style constant (`scripts/content_marking.py`'s
@@ -3133,5 +3225,5 @@ marker's input to a run.
 - **List filters and bulk actions.** `GET /api/sessions` also takes `q` (case-insensitive name substring, trimmed, at most 100 chars, LIKE wildcards escaped; a scan, folding only ASCII case on SQLite), repeatable `status` (any of), `createdBy` (`me` or a user id, on the indexed `created_by`) and `workflow` (`standard` also matches a session with none recorded). They are parsed once into `SessionListFilter` ([domain/session_filters.py](fastapi_backend/app/domain/session_filters.py)); bad values are 422, and the page-cache key includes the whole normalised filter. `POST /api/sessions/bulk` `{action, sessionIds (1-100, unique), options?}` answers 200 `{results: [{sessionId, ok, status, error?, code?}], summary}`: items run sequentially in request order, each behind `ensure_may_mutate` (the route has no `{session_id}`, so `test_session_routes_are_guarded.py` allowlists it) and the same service call as the single route; one failure never stops the rest (a clip ticked beside its recording that the recording's delete already removed reports `ok` with `note: "Deleted with its recording."`). Per-item status/message come from `core/error_mapping.classify_error`, which `api/errors.http_error` also wraps. Actions are the `BULK_SESSION_ACTIONS` registry in [session_bulk_service.py](fastapi_backend/app/services/session_bulk_service.py) (`BulkAction(handler, charges_budget, options_model)`); `rerun` spends the expensive-operation budget once per request, after validation (`charge_expensive_operation`, the same helper `require_expensive_operation` uses), and gives the unit back when no item was admitted; `delete` spends none. `rescore` (options `{branches}`, the single route's body; `RescoreRequest`) is charged the same way and reports a refused item with its `RescoreCode` in `code` (`in_flight`, `no_transcript`, `not_rescorable`) instead of the generic status code; the bar's **Re-score** opens `RescoreDialog` in bulk mode. A bulk **Export** (any marker, up to `MAX_EXPORT_SESSIONS` finished sessions) is the Analytics export request (`requestCriteriaExport`), and `test/dashboardServerContract.test.mjs` pins the list-filter, bulk-answer and export parameters against the server's limits.
 - Targeted verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_upload_records.py tests/test_session_pagination.py tests/test_session_maintenance.py tests/test_routes.py tests/test_alembic_migrations.py`; frontend pagination: `node --test test/sessionPages.test.mjs`.
 - Resource admission: `require_expensive_operation` shares one per-account hourly budget across upload initiation and session/clip/job compute entry points. **The budget is spent by admitted work, not by attempts.** The dependency takes the unit before the handler runs (so concurrent requests cannot overspend it) and refunds it when the handler raises — a 409 for a session already in flight, an upload over the concurrent cap, an invalid body, a 500 — because a refused request did no work. Two answers succeed without queuing anything and refund it themselves: a "Run selected" batch whose every clip was refused, and a recrop of a clip never cut (`job: null`). An assessment answered with the clip's child already in flight still spends its unit; the browser never sends one (a running clip is not selectable). Every route declares it as `EXPENSIVE_OPERATION` (function scope: the refund lands before the client reads the refusal). `POST /api/uploads/initiate` declares `UPLOAD_ADMISSION` instead: the same charge and refund, or one unit of the caller's batch allowance when `X-Upload-Batch` is sent (see **Many recordings**). It used to be charged at the door, so ten clicks on a busy session's Re-run locked the account out of every expensive action for an hour. Upload service admission locks the account and counts persisted active uploads in the creation transaction; retryable failed uploads retain a slot until abort/expiry, and assembly consumes capacity even after transfer expiry. Migration `0013` indexes the admission query. Verify with `uv run --no-sync pytest fastapi_backend/tests/test_resource_admission.py fastapi_backend/tests/test_expensive_budget_refunds.py fastapi_backend/tests/test_auth_security.py` and `node --test test/streamTicket.test.mjs`.
-- Bearer credentials belong only in Authorization headers. Media/SSE use short-lived tickets; failed minting must never add a bearer query parameter. Query strings can still contain ticket credentials, so logs are not credential-free.
+- Bearer credentials belong only in Authorization headers. Media/SSE use short-lived tickets; failed minting must never add a bearer query parameter. Query strings can still contain ticket credentials, so logs are not credential-free. A `<video>` on a `/media/` URL keeps the ticket it was given, so the workspace resolves its source once per source, never per render ([lib/useTicketedMediaSource.js](src/lib/useTicketedMediaSource.js)): re-resolving on render used to drop the ticket from the URL once the cached one lapsed (`STREAM_TICKET_TTL_SECONDS`), and a workspace left open for ten minutes lost its video. A range request the server refuses after the ticket lapses reloads the player once with a new ticket and resumes where it was ([lib/mediaReload.js](src/lib/mediaReload.js)); a format failure is never retried.
 - **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored footage, meaning its video (`files.video.absolutePath`) with the playable copy and poster and, for a long recording, every clip cut from it (`clips/<id>/`), once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup — after job recovery and orphan reconciliation, so a session recovery just requeued or failed is judged by the state boot leaves it in — and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, an upload still arriving (`waiting_for_upload`, `uploading`), a live `clipExport`, a pending `files.video.media`) and in that same write. A clip child's video is one of those clips, so the purge claims each child's `files.video` the same way, and a child in use blocks the whole recording until the next sweep. No child record is left naming a deleted clip, and the child's re-run, media preparation and a re-assessment of its clip are refused like the recording's. `ClipService.assess_clip` re-reads the recording after creating a child, so a purge that lands meanwhile fails that child instead of queuing it. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop, `mark_media_queued` and `POST /api/jobs/{id}/rerun` (`JobRepository.rerun`, with the session row locked in its requeue transaction) all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A purge is complete when `files.video.purgeCompletedAt` is set (children first, the recording last). A claim without it is a candidate again and is finished, never undone. That includes a recording an older build purged without its clips. The clip list keeps its labels and ranges with no file fields. `prepare_session_sources` skips a purged video on both backends (`storage.base.source_is_purged`), so a re-score job neither materialises the deleted object nor writes a path back onto it. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py fastapi_backend/tests/test_video_retention_clips.py`.

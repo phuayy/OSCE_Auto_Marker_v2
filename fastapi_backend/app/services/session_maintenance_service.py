@@ -702,8 +702,27 @@ class SessionMaintenanceService:
         ``_admit``'s own race handling both run — and can both refuse — before
         a single file or row this call does not own is touched.
         """
+        return await self._rerun(session_id)
+
+    async def redetect_session(self, session_id: str, detection: dict[str, Any]) -> dict[str, Any]:
+        """Re-run a long recording's segmentation under new detection settings.
+
+        Exactly :meth:`rerun_session` for a long recording (exported clips and
+        their child sessions stay; the new split replaces the clip list when
+        the job succeeds), with ``detection`` — the session fields
+        ``DetectionSettingsFields.session_fields`` resolves — written in the
+        same admission write, so the settings and the run they belong to are
+        claimed together and a refused request changes nothing.
+        """
+        return await self._rerun(session_id, detection=detection)
+
+    async def _rerun(self, session_id: str, *, detection: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The body :meth:`rerun_session` and :meth:`redetect_session` share;
+        ``detection`` is the extra reset only a re-detect has."""
         session = await self._ready_to_start(session_id)
         task_type = self._task_type_for(session)
+        if detection is not None and task_type != TaskType.AUTO_CROP:  # a clip child is never AUTO_CROP
+            raise AppError("Only a recording split into clips can be re-detected.", status_code=409)
 
         reset_pipeline = {
             "startedAt": None,
@@ -730,6 +749,8 @@ class SessionMaintenanceService:
             else:
                 current["outputs"] = {}
             current["pipeline"] = dict(reset_pipeline)
+            if detection is not None:
+                current.update(detection)
             # status/error are set by ``_admit`` itself in the same write.
 
         await self._admit(session, reset=reset)
@@ -770,7 +791,7 @@ class SessionMaintenanceService:
         if task_type == TaskType.AUTO_CROP:
             payload: dict[str, Any] = {
                 "workflow": session.get("workflow"),
-                "segmentation": session.get("segmentation"),
+                "segmentation": (detection or session).get("segmentation"),
                 "rerun": True,
             }
         else:

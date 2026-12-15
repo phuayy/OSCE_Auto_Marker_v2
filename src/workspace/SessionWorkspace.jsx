@@ -13,10 +13,11 @@
 // sheets, the player and download handlers, and the three effects that are
 // meaningless with no player mounted.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
-import { ensureStreamTicket, resolveMediaUrl } from '@/auth';
+import { AnimatePresence, motion } from 'framer-motion';
+import { resolveMediaUrl } from '@/auth';
 import { ApiError, ERROR_KIND, apiJson } from '@/lib/apiFetch';
 import { describeMediaError } from '@/lib/mediaError';
+import { useTicketedMediaSource } from '@/lib/useTicketedMediaSource';
 import { PLAYABLE_COPY_READY_MESSAGE, describeMediaArrival } from '@/lib/mediaWatch';
 import { describePreparationPanel } from '@/lib/videoMedia';
 import { SessionStatus } from '@/lib/enums';
@@ -25,6 +26,13 @@ import { describeProcessingStage, formatProcessingStageLabel } from '@/lib/proce
 import { describeCreator } from '@/lib/provenance';
 import { canMutateSession } from '@/lib/authz';
 import { rescoreAvailability } from '@/lib/rescoreAction';
+import {
+  communicationRubricChangeAvailability,
+  describeCommunicationRubricChanged,
+  describeSessionRubric,
+} from '@/lib/communicationRubricChoice';
+import { caseStudySwapAvailability, describeCaseStudySwapped } from '@/lib/caseStudySwap';
+import { formatWhen } from '@/lib/rubricApi';
 import { INTERMISSION_KIND } from '@/lib/manualTimeline.js';
 import { DRAFT_CLIP_REASON, isDraftClip } from '@/lib/clipSelection';
 import { formatMetricValue, formatRuntime, prettySpeaker } from '@/lib/format';
@@ -59,6 +67,7 @@ import {
   PlayCircle,
   RefreshCw,
   RotateCw,
+  ScanSearch,
   Scissors,
   Sparkles,
   Trash2,
@@ -70,6 +79,9 @@ import { sheetRubricVersionLabel } from '@/lib/rubricVersions';
 import CommunicationScoresTab from '@/workspace/CommunicationScoresTab.jsx';
 import ManualTimelineEditor from '@/workspace/ManualTimelineEditor.jsx';
 import StudentClipSplitterCard from '@/workspace/StudentClipSplitterCard.jsx';
+import RedetectPanel from '@/workspace/RedetectPanel.jsx';
+import CaseStudySwapDialog from '@/workspace/CaseStudySwapDialog.jsx';
+import CommunicationRubricDialog from '@/workspace/CommunicationRubricDialog.jsx';
 import {
   ContentSheetEmptyState,
   FeedbackBlock,
@@ -110,6 +122,7 @@ export default function SessionWorkspace({
   showCropWorkflow,
   clipEditsLocked,
   isPlanExportRunning,
+  isClipExportRunning,
   manualTimeline,
   clipSplitterSharedProps,
   currentModeLabel,
@@ -130,6 +143,9 @@ export default function SessionWorkspace({
   rerunClipAssessment,
   authUser,
   onRequestRescore,
+  onRedetectQueued,
+  onCaseStudyReplaced,
+  onCommunicationRubricChanged,
   deleteClipAssessment,
   openClipAssessmentView,
   deletingSessionId,
@@ -144,6 +160,15 @@ export default function SessionWorkspace({
   // a finished standard session or clip child, to whoever may change it.
   const mayMutate = canMutateSession(authUser, session);
   const rescoreOffered = mayMutate && rescoreAvailability(session).available;
+  // Replacing the case study before the session is marked: the same owner
+  // gate, plus the server's own rule (lib/caseStudySwap.js).
+  const caseStudySwapOffered = mayMutate && caseStudySwapAvailability(session).allowed;
+  const [isSwappingCaseStudy, setIsSwappingCaseStudy] = useState(false);
+  const [caseStudyNotice, setCaseStudyNotice] = useState('');
+  const rubricChange = communicationRubricChangeAvailability(session);
+  const [isChangingRubric, setIsChangingRubric] = useState(false);
+  const [rubricNotice, setRubricNotice] = useState('');
+  const caseStudyReplacedAt = formatWhen(session?.files?.caseStudy?.replacedAt);
   // The same, for a long recording's clips: any clip with a finished child.
   const rescoreClipsOffered =
     mayMutate &&
@@ -233,19 +258,15 @@ export default function SessionWorkspace({
   // copy the server made for the player; downloads keep the original.
   const serverVideoUrl = session?.files?.video?.playback?.url || session?.files?.video?.url;
   const videoPurgedAt = session?.files?.video?.purgedAt || null;
+  // A new source always starts clean: the old one's "cannot play" alert says
+  // nothing about it.
   useEffect(() => {
-    // A new source always starts clean: the old one's "cannot play" alert says
-    // nothing about it, and only a /media/ URL goes through the ticket below
-    // (a signed storage URL has no ticket to clear it).
     setMediaState({ error: null });
-    if (!serverVideoUrl?.startsWith('/media/')) return;
-    let active = true;
-    ensureStreamTicket().then(
-      () => { if (active) setMediaState({ error: null }); },
-      (error) => { if (active) setMediaState({ error }); },
-    );
-    return () => { active = false; };
   }, [serverVideoUrl]);
+  // Resolved once per source, not per render: the URL's stream ticket lapses
+  // while the page sits open, and a refused request reloads the player once
+  // with a new one (lib/useTicketedMediaSource.js).
+  const player = useTicketedMediaSource(serverVideoUrl);
 
   // The playable copy landing while the user is elsewhere on the page (the
   // timeline, usually) changes nothing they can see but the player's source,
@@ -288,13 +309,26 @@ export default function SessionWorkspace({
     return () => { active = false; };
   }, [sessionId, hasServerVideo]);
 
-  const currentVideoUrl = resolveMediaUrl(serverVideoUrl) || localVideoUrl;
+  const currentVideoUrl = player.src || localVideoUrl;
+  // A /media/ source waits for its ticket with the player already drawn.
+  const hasVideo = Boolean(currentVideoUrl || serverVideoUrl);
   // The server's still frame: what the player shows instead of a black box
   // while a playable copy is made, or when the browser cannot decode the file.
-  const posterUrl = resolveMediaUrl(videoMedia?.posterUrl) || undefined;
-  const preparation = describePreparationPanel(session, { playerFailed: Boolean(mediaState.error) });
+  const posterUrl = useMemo(
+    () => (player.src ? resolveMediaUrl(videoMedia?.posterUrl) || undefined : undefined),
+    // Re-resolved with the video, not on every render or ticket rotation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [videoMedia?.posterUrl, player.src],
+  );
+  const playerError = mediaState.error || player.ticketError;
+  const preparation = describePreparationPanel(session, { playerFailed: Boolean(playerError) });
   const offerPreparation = preparation.offer && typeof onPrepareMedia === 'function';
-  const currentSubtitleUrl = resolveMediaUrl(session?.outputs?.subtitleTrack?.url) || null;
+  // The track reloads with the video, never on its own per ticket rotation.
+  const subtitleTrackUrl = session?.outputs?.subtitleTrack?.url || null;
+  const currentSubtitleUrl = useMemo(
+    () => (player.src ? resolveMediaUrl(subtitleTrackUrl) || null : null),
+    [subtitleTrackUrl, player.src],
+  );
 
 
   useEffect(() => {
@@ -607,6 +641,29 @@ export default function SessionWorkspace({
                     <dd className="max-w-[16rem] truncate" title={session?.files?.caseStudy?.originalName || caseStudyFile?.name || ''}>
                       {session?.files?.caseStudy?.originalName || caseStudyFile?.name || '—'}
                     </dd>
+                    {caseStudyReplacedAt ? (
+                      <dd className="text-xs text-slate-500">Replaced {caseStudyReplacedAt}</dd>
+                    ) : null}
+                    {caseStudySwapOffered ? (
+                      <Button variant="outline" size="sm" onClick={() => setIsSwappingCaseStudy(true)}>
+                        Replace
+                      </Button>
+                    ) : null}
+                  </div>
+                  <div className="flex items-baseline gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700">
+                    <dt className="text-xs font-semibold text-slate-500">Communication rubric</dt>
+                    <dd>{describeSessionRubric(session)}</dd>
+                    {mayMutate ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!rubricChange.allowed}
+                        title={rubricChange.reason || undefined}
+                        onClick={() => setIsChangingRubric(true)}
+                      >
+                        Change
+                      </Button>
+                    ) : null}
                   </div>
                   {creator ? (
                     <div className="flex items-baseline gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700">
@@ -623,6 +680,40 @@ export default function SessionWorkspace({
                     </dd>
                   </div>
                 </dl>
+                {caseStudyNotice ? (
+                  <p className="mt-3 text-sm text-emerald-700" role="status">
+                    {caseStudyNotice}
+                  </p>
+                ) : null}
+                {rubricNotice ? (
+                  <p className="mt-3 text-sm text-emerald-700" role="status">
+                    {rubricNotice}
+                  </p>
+                ) : null}
+                <AnimatePresence>
+                  {isChangingRubric && (
+                    <CommunicationRubricDialog
+                      session={session}
+                      onClose={() => setIsChangingRubric(false)}
+                      onDone={(updated) => {
+                        setIsChangingRubric(false);
+                        setRubricNotice(describeCommunicationRubricChanged(updated));
+                        onCommunicationRubricChanged(updated);
+                      }}
+                    />
+                  )}
+                  {isSwappingCaseStudy && (
+                    <CaseStudySwapDialog
+                      sessionId={session.id}
+                      onClose={() => setIsSwappingCaseStudy(false)}
+                      onDone={(updated) => {
+                        setIsSwappingCaseStudy(false);
+                        setCaseStudyNotice(describeCaseStudySwapped(updated));
+                        onCaseStudyReplaced(updated);
+                      }}
+                    />
+                  )}
+                </AnimatePresence>
                 {isClipAssessmentView || rescoreOffered ? (
                   <div className="mt-4 flex flex-wrap items-center gap-2">
                     {isClipAssessmentView ? (
@@ -731,7 +822,7 @@ export default function SessionWorkspace({
                     </div>
                   </CardHeader>
                   <CardContent className="pt-6">
-                    {currentVideoUrl ? (
+                    {hasVideo ? (
                       <div className="space-y-5">
                         <video
                           ref={videoPlayerRef}
@@ -740,9 +831,11 @@ export default function SessionWorkspace({
                           poster={posterUrl}
                           onLoadedMetadata={(event) => {
                             setMediaState({ error: null });
+                            player.onLoadedMetadata(event);
                             handleVideoLoadedMetadata(event);
                           }}
                           onError={(event) => {
+                            if (player.onError(event)) return;
                             const message = describeMediaError(event.currentTarget.error, {
                               local: String(event.currentTarget.currentSrc || '').startsWith('blob:'),
                             });
@@ -751,7 +844,7 @@ export default function SessionWorkspace({
                           onPlay={() => setCopyReadyDismissed(true)}
                           onTimeUpdate={handleVideoTimeUpdate}
                           className="aspect-video w-full rounded-2xl border border-slate-200/90 bg-black shadow-inner"
-                          src={currentVideoUrl}
+                          src={currentVideoUrl || undefined}
                         >
                           {currentSubtitleUrl ? (
                             <track
@@ -764,8 +857,8 @@ export default function SessionWorkspace({
                             />
                           ) : null}
                         </video>
-                        {mediaState.error ? (
-                          <p role="alert" className="text-sm text-rose-600">{mediaState.error.message}</p>
+                        {playerError ? (
+                          <p role="alert" className="text-sm text-rose-600">{playerError.message}</p>
                         ) : null}
                         {!copyReadyDismissed ? (
                           <div
@@ -813,7 +906,7 @@ export default function SessionWorkspace({
                           >
                             <TabsList
                               className={`grid h-auto w-full gap-1 rounded-2xl border border-slate-200/90 p-1.5 ${
-                                clipEditsLocked ? 'grid-cols-1' : 'grid-cols-2'
+                                clipEditsLocked ? 'grid-cols-2' : 'grid-cols-3'
                               }`}
                             >
                               {!clipEditsLocked ? (
@@ -831,6 +924,13 @@ export default function SessionWorkspace({
                               >
                                 <Sparkles className="h-4 w-4 shrink-0 opacity-90" />
                                 Auto-split
+                              </TabsTrigger>
+                              <TabsTrigger
+                                value="redetect"
+                                className="h-auto min-h-[2.75rem] justify-center gap-2 py-2.5 text-xs sm:text-sm"
+                              >
+                                <ScanSearch className="h-4 w-4 shrink-0 opacity-90" />
+                                Re-detect
                               </TabsTrigger>
                             </TabsList>
                             {!clipEditsLocked ? (
@@ -860,6 +960,15 @@ export default function SessionWorkspace({
                                     ? 'Clips exported. Adjust a clip’s crop to re-cut just that student.'
                                     : 'Detected boundaries from the bell / hybrid detector (clips are not generated yet)'
                                 }
+                              />
+                            </TabsContent>
+                            <TabsContent value="redetect" className="mt-4">
+                              <RedetectPanel
+                                session={session}
+                                videoUrl={currentVideoUrl}
+                                mayMutate={mayMutate}
+                                exportRunning={isClipExportRunning}
+                                onQueued={onRedetectQueued}
                               />
                             </TabsContent>
                           </Tabs>

@@ -17,6 +17,10 @@ class RenameSessionRequest(BaseModel):
         return validate_session_name(value)
 
 
+class CommunicationRubricChoiceRequest(BaseModel):
+    versionId: str = Field(min_length=1, max_length=64)
+
+
 class ManualClipsRequest(BaseModel):
     boundaries: list[Annotated[float, Field(ge=0, allow_inf_nan=False)]] = Field(
         default_factory=list, max_length=200

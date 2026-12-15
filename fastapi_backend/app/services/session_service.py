@@ -406,6 +406,9 @@ class SessionService:
             }
             if session.get("corpus")
             else None,
+            # The communication rubric version this session is marked against
+            # (None: from before the choice existed; the active one applies).
+            "communicationRubric": session.get("communicationRubric") or None,
             "files": {
                 "video": {
                     "originalName": video.get("originalName"),
@@ -441,6 +444,8 @@ class SessionService:
                     "rubricAssetId": case_study.get("rubricAssetId"),
                     "rubricDeduplicated": case_study.get("rubricDeduplicated"),
                     "contentSha256": case_study.get("contentSha256"),
+                    # Set when the case study was swapped after upload.
+                    "replacedAt": case_study.get("replacedAt"),
                     "storageRef": public_storage_ref(case_study),
                 }
                 if case_study

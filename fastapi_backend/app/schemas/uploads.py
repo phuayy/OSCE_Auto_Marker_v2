@@ -148,7 +148,95 @@ class InitiateUploadFile(BaseModel):
         return cleaned
 
 
-class UploadMetadataMixin(BaseModel):
+class DetectionSettingsFields(BaseModel):
+    """How a long recording is split into stations: the method, the occupancy
+    rule and the region of the frame the person detector looks in.
+
+    One model for the two doors that choose it, the upload (``initiate``) and a
+    re-detect on an opened recording, so the "human" synonym, the JSON-string
+    coercion and the way the numbers are resolved exist once.
+    """
+
+    # Long-workflow only: which auto-crop segmentation method to use.
+    segmentation: SegmentationMethod | None = None
+    # Person-segmentation only: the occupancy rule for this camera angle.
+    # None = the detector's own default preset.
+    segmentationOptions: PersonSegmentationOptions | None = None
+    # Person-segmentation only: which horizontal zone(s) of the frame to
+    # detect in. None = the detector's own default (the whole frame).
+    regionFocusOptions: RegionFocusOptions | None = None
+
+    @field_validator("segmentation", mode="before")
+    @classmethod
+    def normalize_segmentation(cls, value: Any) -> str | None:
+        if value in {None, ""}:
+            return None
+        cleaned = str(value).strip().lower()
+        # Accept the natural synonym from older clients/scripts.
+        if cleaned == "human":
+            return SegmentationMethod.PERSON
+        return cleaned or None
+
+    @field_validator("segmentationOptions", mode="before")
+    @classmethod
+    def parse_segmentation_options(cls, value: Any) -> Any:
+        return coerce_segmentation_options(value)
+
+    @field_validator("regionFocusOptions", mode="before")
+    @classmethod
+    def parse_region_focus_options(cls, value: Any) -> Any:
+        return coerce_segmentation_options(value)
+
+    def resolved_segmentation_options(self) -> dict[str, object] | None:
+        """Numbers to persist on the session, or None when they do not apply.
+
+        Resolved at upload time rather than at job time so a run is reproducible
+        and auditable: the session records what the preset meant on the day it
+        was chosen, not what the table says whenever the job happens to run.
+        """
+        if self.segmentationOptions is None:
+            return None
+        return self.segmentationOptions.resolved()
+
+    def resolved_region_focus_options(self) -> dict[str, object] | None:
+        """Numbers to persist on the session, or None when they do not apply.
+
+        Same rationale as ``resolved_segmentation_options``: resolved once at
+        upload time so the session records what was chosen, not whatever the
+        default happens to be whenever the job eventually runs.
+        """
+        if self.regionFocusOptions is None:
+            return None
+        return self.regionFocusOptions.resolved()
+
+    def session_fields(self) -> dict[str, object | None]:
+        """The three keys a session records about its detection, resolved.
+
+        The one spelling of what ``initiate`` and a re-detect write onto the
+        session, so the two cannot drift.
+        """
+        return {
+            "segmentation": self.segmentation,
+            "segmentationOptions": self.resolved_segmentation_options(),
+            "regionFocusOptions": self.resolved_region_focus_options(),
+        }
+
+
+class RedetectRequest(DetectionSettingsFields):
+    """Body of ``POST /sessions/{id}/redetect``: new detection settings for a
+    long recording. The method is required; bells has no options to carry."""
+
+    segmentation: SegmentationMethod
+
+    @model_validator(mode="after")
+    def bells_has_no_options(self) -> "RedetectRequest":
+        if self.segmentation == SegmentationMethod.BELLS:
+            self.segmentationOptions = None
+            self.regionFocusOptions = None
+        return self
+
+
+class UploadMetadataMixin(DetectionSettingsFields):
     """Validated upload metadata for the chunked upload's ``initiate`` call.
 
     A mixin rather than plain fields on the request because these invariants —
@@ -163,17 +251,11 @@ class UploadMetadataMixin(BaseModel):
     # auto-generated name. The session service de-duplicates it on save.
     # Over-long names are silently truncated by the validator, not rejected.
     sessionName: str | None = None
-    # Long-workflow only: which auto-crop segmentation method to use.
-    segmentation: SegmentationMethod | None = None
-    # Person-segmentation only: the occupancy rule for this camera angle.
-    # None = the detector's own default preset.
-    segmentationOptions: PersonSegmentationOptions | None = None
-    # Person-segmentation only: which horizontal zone(s) of the frame to
-    # detect in. None = the detector's own default (the whole frame).
-    regionFocusOptions: RegionFocusOptions | None = None
     # Optional transcription-corpus id whose terms bias WhisperX for the whole
     # session (and every clip child). None/""/"none" = plain transcription.
     corpusId: str | None = None
+    # The communication rubric version to mark against; None = the active one.
+    communicationRubricVersionId: str | None = Field(default=None, max_length=64)
 
     @field_validator("workflow", mode="before")
     @classmethod
@@ -198,27 +280,6 @@ class UploadMetadataMixin(BaseModel):
             return None
         return cleaned[:64]
 
-    @field_validator("segmentation", mode="before")
-    @classmethod
-    def normalize_segmentation(cls, value: Any) -> str | None:
-        if value in {None, ""}:
-            return None
-        cleaned = str(value).strip().lower()
-        # Accept the natural synonym from older clients/scripts.
-        if cleaned == "human":
-            return SegmentationMethod.PERSON
-        return cleaned or None
-
-    @field_validator("segmentationOptions", mode="before")
-    @classmethod
-    def parse_segmentation_options(cls, value: Any) -> Any:
-        return coerce_segmentation_options(value)
-
-    @field_validator("regionFocusOptions", mode="before")
-    @classmethod
-    def parse_region_focus_options(cls, value: Any) -> Any:
-        return coerce_segmentation_options(value)
-
     @model_validator(mode="after")
     def segmentation_only_for_long_workflow(self) -> "UploadMetadataMixin":
         if self.workflow != Workflow.LONG:
@@ -230,28 +291,6 @@ class UploadMetadataMixin(BaseModel):
             self.segmentationOptions = None
             self.regionFocusOptions = None
         return self
-
-    def resolved_segmentation_options(self) -> dict[str, object] | None:
-        """Numbers to persist on the session, or None when they do not apply.
-
-        Resolved at upload time rather than at job time so a run is reproducible
-        and auditable: the session records what the preset meant on the day it
-        was chosen, not what the table says whenever the job happens to run.
-        """
-        if self.segmentationOptions is None:
-            return None
-        return self.segmentationOptions.resolved()
-
-    def resolved_region_focus_options(self) -> dict[str, object] | None:
-        """Numbers to persist on the session, or None when they do not apply.
-
-        Same rationale as ``resolved_segmentation_options``: resolved once at
-        upload time so the session records what was chosen, not whatever the
-        default happens to be whenever the job eventually runs.
-        """
-        if self.regionFocusOptions is None:
-            return None
-        return self.regionFocusOptions.resolved()
 
 
 class InitiateUploadRequest(UploadMetadataMixin):

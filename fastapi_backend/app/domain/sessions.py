@@ -50,6 +50,7 @@ class SessionPayload(BaseModel):
     clipExport: dict[str, Any] | None = None
     transcription: dict[str, Any] | None = None
     communicationRubricAssetId: str | None = None
+    communicationRubric: dict[str, Any] | None = None
 
 
 def validate_session_payload(session: dict[str, Any]) -> None:

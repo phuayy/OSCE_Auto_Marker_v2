@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -32,7 +33,7 @@ from app.api.routes import (
 )
 from app.core.activity import counts_as_activity
 from app.core.asyncio_compat import configure_windows_selector_event_loop_policy
-from app.core.body_limit import MaxBodySizeMiddleware
+from app.core.body_limit import MULTIPART_OVERHEAD_BYTES, MaxBodySizeMiddleware, RouteBodyLimit
 from app.core.cache_policy import default_cache_control
 from app.core.config import Settings, settings
 from app.core.exceptions import AppError
@@ -158,7 +159,17 @@ def build_app(app_settings: Settings) -> FastAPI:
     application.add_middleware(
         MaxBodySizeMiddleware,
         max_bytes=app_settings.max_request_body_bytes,
-        part_max_bytes=app_settings.upload_part_size_bytes,
+        route_limits=(
+            RouteBodyLimit(
+                "PUT", re.compile(r"^/api/uploads/[^/]+/parts/\d+$"), app_settings.upload_part_size_bytes, "Upload part"
+            ),
+            RouteBodyLimit(
+                "PUT",
+                re.compile(r"^/api/sessions/[^/]+/case-study$"),
+                app_settings.max_pdf_upload_bytes + MULTIPART_OVERHEAD_BYTES,
+                "Case study",
+            ),
+        ),
     )
 
     # Added last so it wraps everything, including the middlewares above:
