@@ -282,7 +282,16 @@ class JobQueueService:
         payload: dict[str, Any] | None = None,
         *,
         auto_start: bool = True,
+        handoff_from: TaskType | None = None,
     ) -> dict[str, Any]:
+        """Queue ``task_type`` for a session, or return the active job that is.
+
+        ``handoff_from`` is for the one job that may enqueue its own successor:
+        a running ``stitch_recording`` occupies its session, and the work it
+        hands the session on to would otherwise be refused by that very
+        occupancy. Only that task type is excused; every other occupant still
+        refuses.
+        """
         async with self.repository.database.unit_of_work(), self._enqueue_lock:
             existing = await self.repository.find_active(session_id, task_type)
             if existing and str(existing.get("status")) in IN_PROGRESS_JOB_STATUSES:
@@ -290,7 +299,7 @@ class JobQueueService:
             # The backstop under every admission check: whichever request loses
             # a race to the same session is refused here, before its job exists.
             if occupies_session(task_type):
-                await self.ensure_session_unoccupied(session_id)
+                await self.ensure_session_unoccupied(session_id, handoff_from=handoff_from)
 
             job = existing or {
                 "id": str(uuid4()),
@@ -328,15 +337,18 @@ class JobQueueService:
             await self._dispatch(job)
         return job
 
-    async def ensure_session_unoccupied(self, session_id: str) -> None:
+    async def ensure_session_unoccupied(self, session_id: str, *, handoff_from: TaskType | None = None) -> None:
         """Refuse (409) while a job that occupies the session is queued or running.
+
+        ``handoff_from`` excuses that one task type (see ``enqueue``).
 
         The job rows are the authority, not ``session.status``: an
         ``export_clips`` job never moves the status, and a Re-run admitted
         under one used to wipe the export's record out from under it. See
         ``app.services.job_tasks`` for which task types occupy a session.
         """
-        blocking = await self.repository.find_in_progress(session_id, OCCUPYING_TASK_TYPES)
+        occupying = OCCUPYING_TASK_TYPES - {handoff_from} if handoff_from else OCCUPYING_TASK_TYPES
+        blocking = await self.repository.find_in_progress(session_id, occupying)
         if blocking is not None:
             raise AppError(session_busy_message(str(blocking.get("taskType"))), status_code=409)
 
@@ -1192,9 +1204,14 @@ class JobQueueService:
 
         def mutate(session: dict[str, Any]) -> Any:
             current_job_id = (session.get("job") or {}).get("id")
-            if job_status == JobStatus.CANCELLED and current_job_id not in (None, public_job["id"]):
+            if job_status in {JobStatus.CANCELLED, JobStatus.SUCCEEDED} and current_job_id not in (
+                None,
+                public_job["id"],
+            ):
                 # A newer run owns the session now; the old job's cancellation
-                # must neither displace its record nor end it.
+                # must neither displace its record nor end it, and a job that
+                # handed its session on (``stitch_recording``) finishing after
+                # its successor was recorded must not take the record back.
                 return False
             session["job"] = public_job
             if not owns_status:

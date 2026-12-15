@@ -17,9 +17,9 @@ from app.domain.actors import PROVENANCE_KEY, Actor
 from app.domain.case_study import case_study_file_meta, committed_file_meta
 from app.domain.communication_rubric_choice import SESSION_KEY
 from app.domain.drive_reference import parse_drive_reference
-from app.domain.enums import DriveImportStatus, MediaPreparationStatus, TaskType, UploadFileKind, UploadProbeStatus, UploadStatus, Workflow
+from app.domain.enums import DriveImportStatus, UploadFileKind, UploadProbeStatus, UploadStatus
 from app.domain.session_lifecycle import fail_session
-from app.domain.sessions import SessionStatus, empty_outputs
+from app.domain.sessions import SessionStatus, empty_outputs, task_type_for_workflow
 from app.pipeline.media import MediaPipeline
 from app.repositories.corpus_repository import CorpusRepository
 from app.repositories.upload_repository import UploadRepository
@@ -28,6 +28,7 @@ from app.schemas.uploads import CompleteUploadRequest, DriveImportRequest, Initi
 from app.services.artifact_service import ensure_case_study_declaration, ensure_pdf_file
 from app.services.event_service import EventService
 from app.services.google_drive import DriveFile, GoogleDriveClient
+from app.services.ingest_followon import queue_follow_on_jobs
 from app.services.job_queue_service import JobQueueService
 from app.services.rubric_asset_service import RubricAssetService
 from app.services.rubric_service import RubricService, RubricVersionNotFound
@@ -153,10 +154,9 @@ class AsyncUploadService:
                 }
             )
 
-        task_type = TaskType.AUTO_CROP if payload.workflow == Workflow.LONG else TaskType.PROCESS_SESSION
         job = await self.jobs.create_waiting_job(
             session_id,
-            task_type,
+            task_type_for_workflow(payload.workflow),
             payload={"workflow": payload.workflow, "autoProcess": payload.autoProcess, "uploadId": upload_id},
         )
         session = {
@@ -694,32 +694,15 @@ class AsyncUploadService:
                 ),
             }
 
-            job = None
-            if should_process:
-                task_type = TaskType.AUTO_CROP if upload.get("workflow") == Workflow.LONG else TaskType.PROCESS_SESSION
-                job = await self.jobs.enqueue(
-                    session_id,
-                    task_type,
-                    {"uploadId": upload_id, "workflow": upload.get("workflow")},
-                    auto_start=False,
-                )
-            # Runs beside the processing job, never instead of it, and is
-            # queued even for an upload that waits to be started: the player
-            # needs it as soon as anyone opens the session.
-            media_job = await self.jobs.enqueue(
-                session_id, TaskType.PREPARE_MEDIA, {"uploadId": upload_id}, auto_start=False,
+            follow_on = await queue_follow_on_jobs(
+                self.jobs, session_id, upload_id=upload_id, workflow=upload.get("workflow"),
+                should_process=should_process,
             )
-            committed_files["video"]["media"] = {"status": MediaPreparationStatus.QUEUED, "error": None}
-            public_job = self.jobs.public_job(job) if job else None
-            next_status = SessionStatus.QUEUED if job else SessionStatus.UPLOADED
 
             def commit_session(current: dict[str, Any]) -> Any:
-                current["status"] = next_status
-                current["error"] = None
                 current["upload"] = upload_ref
                 current["files"] = committed_files
-                if public_job is not None:
-                    current["job"] = public_job
+                follow_on.apply(current, committed_files["video"])
                 return None
 
             # Persist both records before touching the filesystem. If the process
@@ -730,7 +713,7 @@ class AsyncUploadService:
             await self.sessions.update(session_id, commit_session)
 
             # Part files are only deleted once both records are durable.
-            return [queued for queued in (job, media_job) if queued]
+            return follow_on.to_start
 
     async def _discard_committed_objects(self, upload_id: str, refs: list[dict[str, Any]]) -> None:
         """Remove objects a failed assembly committed.

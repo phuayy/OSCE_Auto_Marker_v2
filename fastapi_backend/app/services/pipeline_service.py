@@ -16,7 +16,7 @@ from app.domain.actors import provenance_user_id
 from app.domain.enums import OutputKey, PipelineStep, StepStatus
 from app.domain.notifications import NotificationType
 from app.domain.outputs import OUTPUT_SPECS, OutputSpec
-from app.domain.session_lifecycle import fail_session, record_progress, sync_current_step
+from app.domain.session_lifecycle import fail_session, record_progress, set_step_state
 from app.domain.sessions import SessionStatus
 from app.pipeline.hallucination_filter import screen_segments
 from app.pipeline.llm_preprocess import (
@@ -37,6 +37,7 @@ from app.services.assessment_service import AssessmentService
 from app.services.event_service import EventService
 from app.services.media_preparation import MediaPreparationOutcome, prepare_session_media
 from app.services.preferences_service import PreferencesService
+from app.services.recording_stitching import RecordingStitcher
 from app.services.session_service import SessionMutator, SessionService
 from app.services.transcription_router import TranscriptionRouter
 
@@ -89,7 +90,9 @@ class PipelineService:
         preprocessor: TranscriptPreprocessor | None = None,
         preferences: PreferencesService | None = None,
         transcription: TranscriptionRouter | None = None,
+        stitcher: RecordingStitcher | None = None,
     ) -> None:
+        self.stitcher = stitcher
         self.sessions = sessions
         self.events = events
         self.media = media
@@ -223,6 +226,13 @@ class PipelineService:
         if self._has_cached_transcript_artifact(session):
             return await self._process_cached_transcript(session)
         return await self._process_from_video(session)
+
+    async def stitch_recording_by_id(self, session_id: str, payload: dict[str, Any]) -> None:
+        """The ``stitch_recording`` job: join the upload's recordings into the
+        session's one video and hand it on (see app.services.recording_stitching)."""
+        if self.stitcher is None:
+            raise AppError("Joining recordings is not available in this process.", status_code=500)
+        await self.stitcher.stitch_session(session_id, payload)
 
     async def prepare_media_by_id(self, session_id: str) -> None:
         """The ``prepare_media`` job: what the browser needs to show this
@@ -791,44 +801,7 @@ class PipelineService:
         metadata: dict[str, Any] | None = None,
         error: Exception | str | None = None,
     ) -> None:
-        step = PipelineStep(step)
-        status = StepStatus(status)
-        now = self.now_iso()
-        pipeline = session.setdefault("pipeline", {})
-        steps = pipeline.setdefault("steps", {})
-        current = dict(steps.get(step) or {})
-        current["status"] = status
-        current["updatedAt"] = now
-
-        if status == StepStatus.RUNNING:
-            current.setdefault("startedAt", now)
-            current.pop("endedAt", None)
-            current.pop("runtimeSeconds", None)
-            # A fresh step starts with no progress reading; a stale one from
-            # the previous step would otherwise be projected onto this one.
-            current.pop("progress", None)
-        elif status in {StepStatus.COMPLETED, StepStatus.FAILED, StepStatus.SKIPPED}:
-            current.setdefault("startedAt", now)
-            current["endedAt"] = now
-            current["runtimeSeconds"] = self.runtime_seconds(str(current["startedAt"]), now)
-
-        if metadata is not None:
-            current_metadata = current.get("metadata") if isinstance(current.get("metadata"), dict) else {}
-            current_metadata.update(metadata)
-            current["metadata"] = current_metadata
-
-        if error is not None:
-            current["error"] = str(error) or type(error).__name__
-        elif status in {StepStatus.RUNNING, StepStatus.COMPLETED, StepStatus.SKIPPED}:
-            current.pop("error", None)
-
-        steps[step] = current
-        # currentStep/stepProgress are a projection of `steps`, never set by
-        # hand: under PARALLEL_SCORING two branches can be running at once,
-        # and deriving both scalars here — instead of each caller poking them
-        # — is what keeps the card from ever pairing one step's name with
-        # another step's percentage. See sync_current_step's docstring.
-        sync_current_step(pipeline)
+        set_step_state(session, step, status, metadata=metadata, error=error, now=self.now_iso())
 
     @staticmethod
     def _audio_output_metadata(session_id: str, audio_path: Path) -> dict[str, Any]:
