@@ -105,6 +105,24 @@ export function normalizeUploadLimits(body) {
     videoExtensions: extensions.length ? extensions : null,
     maxConcurrentUploads: count(body.maxConcurrentUploads),
     maxBatchSize: count(body.maxBatchSize),
+    googleDrive: normalizeDriveConfig(body.googleDrive),
+  };
+}
+
+const DEFAULT_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.readonly';
+
+// What the browser needs to sign in to Google and open the Picker, or null
+// when the server does not offer Drive import (off, or no OAuth client set).
+function normalizeDriveConfig(value) {
+  if (!value || typeof value !== 'object' || value.enabled !== true) return null;
+  const text = (item) => (typeof item === 'string' && item.trim() ? item.trim() : null);
+  const clientId = text(value.clientId);
+  if (!clientId) return null;
+  return {
+    clientId,
+    pickerApiKey: text(value.pickerApiKey),
+    appId: text(value.appId),
+    scope: text(value.scope) || DEFAULT_DRIVE_SCOPE,
   };
 }
 
@@ -385,6 +403,8 @@ export function assessPdfFile({ file, limits = null, headerOk = null }) {
  * shown: only the case study, which the batch shares, is judged.
  */
 export function previewFiles({ batchMode, videoFile, videoUrl, caseStudyFile }) {
+  // A Drive video has no bytes in this browser to play or inspect.
+  if (videoFile?.drive) return { videoFile: null, videoUrl: null, caseStudyFile };
   return batchMode
     ? { videoFile: null, videoUrl: null, caseStudyFile }
     : { videoFile, videoUrl, caseStudyFile };

@@ -50,6 +50,13 @@ test('names default to the file name without its extension, de-duplicated', () =
   assert.equal(new Set(items.map((i) => i.id)).size, 4);
 });
 
+test('two Drive files of the same name and size are two recordings; the same Drive file twice is one', () => {
+  const drive = (fileId) => ({ name: 'Station.mp4', size: 10 * MB, type: 'video/mp4', drive: { fileId } });
+  const { items, rejected } = planBatch([drive('A'.repeat(20)), drive('B'.repeat(20)), drive('A'.repeat(20))], limits);
+  assert.equal(items.length, 2);
+  assert.deepEqual(rejected, [{ name: 'Station.mp4', reason: 'Already in the list.' }]);
+});
+
 test('stripExtension and uniqueName edge cases', () => {
   assert.equal(stripExtension('a.b.mp4'), 'a.b');
   assert.equal(stripExtension('noext'), 'noext');

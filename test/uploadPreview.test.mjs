@@ -14,6 +14,7 @@ import {
   fetchUploadLimits,
   formatFileSize,
   normalizeUploadLimits,
+  previewFiles,
   REWRAP_FAMILIES,
   readPdfHeaderCheck,
   resetUploadLimitsCache,
@@ -257,9 +258,35 @@ test('normalizeUploadLimits trusts only well-formed fields', () => {
   assert.equal(normalizeUploadLimits('x'), null);
   assert.deepEqual(
     normalizeUploadLimits({ maxVideoBytes: 5, maxPdfBytes: -1, videoExtensions: ['MP4', '.mov', 3, ''], maxConcurrentUploads: 2.5, maxBatchSize: 10 }),
-    { maxVideoBytes: 5, maxPdfBytes: null, videoExtensions: ['.mp4', '.mov'], maxConcurrentUploads: null, maxBatchSize: 10 },
+    { maxVideoBytes: 5, maxPdfBytes: null, videoExtensions: ['.mp4', '.mov'], maxConcurrentUploads: null, maxBatchSize: 10, googleDrive: null },
   );
   assert.equal(normalizeUploadLimits({}).videoExtensions, null);
+});
+
+test('normalizeUploadLimits offers Drive import only when the server enables it with a client id', () => {
+  const drive = (googleDrive) => normalizeUploadLimits({ googleDrive }).googleDrive;
+  assert.equal(drive({ enabled: false }), null);
+  assert.equal(drive({ enabled: true }), null);
+  assert.equal(drive('yes'), null);
+  assert.deepEqual(
+    drive({ enabled: true, clientId: 'c.apps.googleusercontent.com', pickerApiKey: 'k', appId: '42', scope: 's' }),
+    { clientId: 'c.apps.googleusercontent.com', pickerApiKey: 'k', appId: '42', scope: 's' },
+  );
+  assert.deepEqual(drive({ enabled: true, clientId: 'c', scope: 7 }), {
+    clientId: 'c',
+    pickerApiKey: null,
+    appId: null,
+    scope: 'https://www.googleapis.com/auth/drive.readonly',
+  });
+});
+
+test('a Drive video has no local bytes to preview', () => {
+  const driveVideo = { name: 'a.mp4', size: 5, type: 'video/mp4', drive: { fileId: 'x'.repeat(20) } };
+  assert.deepEqual(previewFiles({ batchMode: false, videoFile: driveVideo, videoUrl: null, caseStudyFile: null }), {
+    videoFile: null,
+    videoUrl: null,
+    caseStudyFile: null,
+  });
 });
 
 test('fetchUploadLimits asks once, shares an in-flight request, and retries after a failure', async () => {

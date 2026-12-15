@@ -69,3 +69,19 @@ def test_a_bare_id_is_accepted_without_a_kind() -> None:
 def test_anything_else_is_refused(text: str) -> None:
     with pytest.raises(ValueError):
         parse_drive_reference(text)
+
+
+_FIXTURE = __import__("json").loads(
+    (__import__("pathlib").Path(__file__).resolve().parents[2] / "test/fixtures/drive_references.json").read_text()
+)
+
+
+@pytest.mark.parametrize("case", _FIXTURE["valid"], ids=lambda case: case["text"].strip()[:60])
+def test_the_shared_fixture_parses_the_same_here_as_in_the_browser(case) -> None:
+    assert parse_drive_reference(case["text"]) == DriveReference(id=case["id"], kind=DriveReferenceKind(case["kind"]))
+
+
+@pytest.mark.parametrize("text", _FIXTURE["invalid"])
+def test_the_shared_fixture_refuses_the_same_links(text) -> None:
+    with pytest.raises(ValueError):
+        parse_drive_reference(text)
