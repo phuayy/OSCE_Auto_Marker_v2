@@ -14,9 +14,10 @@
 // meaningless with no player mounted.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ensureStreamTicket, resolveMediaUrl } from '@/auth';
+import { resolveMediaUrl } from '@/auth';
 import { ApiError, ERROR_KIND, apiJson } from '@/lib/apiFetch';
 import { describeMediaError } from '@/lib/mediaError';
+import { useTicketedMediaSource } from '@/lib/useTicketedMediaSource';
 import { PLAYABLE_COPY_READY_MESSAGE, describeMediaArrival } from '@/lib/mediaWatch';
 import { describePreparationPanel } from '@/lib/videoMedia';
 import { SessionStatus } from '@/lib/enums';
@@ -257,19 +258,15 @@ export default function SessionWorkspace({
   // copy the server made for the player; downloads keep the original.
   const serverVideoUrl = session?.files?.video?.playback?.url || session?.files?.video?.url;
   const videoPurgedAt = session?.files?.video?.purgedAt || null;
+  // A new source always starts clean: the old one's "cannot play" alert says
+  // nothing about it.
   useEffect(() => {
-    // A new source always starts clean: the old one's "cannot play" alert says
-    // nothing about it, and only a /media/ URL goes through the ticket below
-    // (a signed storage URL has no ticket to clear it).
     setMediaState({ error: null });
-    if (!serverVideoUrl?.startsWith('/media/')) return;
-    let active = true;
-    ensureStreamTicket().then(
-      () => { if (active) setMediaState({ error: null }); },
-      (error) => { if (active) setMediaState({ error }); },
-    );
-    return () => { active = false; };
   }, [serverVideoUrl]);
+  // Resolved once per source, not per render: the URL's stream ticket lapses
+  // while the page sits open, and a refused request reloads the player once
+  // with a new one (lib/useTicketedMediaSource.js).
+  const player = useTicketedMediaSource(serverVideoUrl);
 
   // The playable copy landing while the user is elsewhere on the page (the
   // timeline, usually) changes nothing they can see but the player's source,
@@ -312,13 +309,26 @@ export default function SessionWorkspace({
     return () => { active = false; };
   }, [sessionId, hasServerVideo]);
 
-  const currentVideoUrl = resolveMediaUrl(serverVideoUrl) || localVideoUrl;
+  const currentVideoUrl = player.src || localVideoUrl;
+  // A /media/ source waits for its ticket with the player already drawn.
+  const hasVideo = Boolean(currentVideoUrl || serverVideoUrl);
   // The server's still frame: what the player shows instead of a black box
   // while a playable copy is made, or when the browser cannot decode the file.
-  const posterUrl = resolveMediaUrl(videoMedia?.posterUrl) || undefined;
-  const preparation = describePreparationPanel(session, { playerFailed: Boolean(mediaState.error) });
+  const posterUrl = useMemo(
+    () => (player.src ? resolveMediaUrl(videoMedia?.posterUrl) || undefined : undefined),
+    // Re-resolved with the video, not on every render or ticket rotation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [videoMedia?.posterUrl, player.src],
+  );
+  const playerError = mediaState.error || player.ticketError;
+  const preparation = describePreparationPanel(session, { playerFailed: Boolean(playerError) });
   const offerPreparation = preparation.offer && typeof onPrepareMedia === 'function';
-  const currentSubtitleUrl = resolveMediaUrl(session?.outputs?.subtitleTrack?.url) || null;
+  // The track reloads with the video, never on its own per ticket rotation.
+  const subtitleTrackUrl = session?.outputs?.subtitleTrack?.url || null;
+  const currentSubtitleUrl = useMemo(
+    () => (player.src ? resolveMediaUrl(subtitleTrackUrl) || null : null),
+    [subtitleTrackUrl, player.src],
+  );
 
 
   useEffect(() => {
@@ -812,7 +822,7 @@ export default function SessionWorkspace({
                     </div>
                   </CardHeader>
                   <CardContent className="pt-6">
-                    {currentVideoUrl ? (
+                    {hasVideo ? (
                       <div className="space-y-5">
                         <video
                           ref={videoPlayerRef}
@@ -821,9 +831,11 @@ export default function SessionWorkspace({
                           poster={posterUrl}
                           onLoadedMetadata={(event) => {
                             setMediaState({ error: null });
+                            player.onLoadedMetadata(event);
                             handleVideoLoadedMetadata(event);
                           }}
                           onError={(event) => {
+                            if (player.onError(event)) return;
                             const message = describeMediaError(event.currentTarget.error, {
                               local: String(event.currentTarget.currentSrc || '').startsWith('blob:'),
                             });
@@ -832,7 +844,7 @@ export default function SessionWorkspace({
                           onPlay={() => setCopyReadyDismissed(true)}
                           onTimeUpdate={handleVideoTimeUpdate}
                           className="aspect-video w-full rounded-2xl border border-slate-200/90 bg-black shadow-inner"
-                          src={currentVideoUrl}
+                          src={currentVideoUrl || undefined}
                         >
                           {currentSubtitleUrl ? (
                             <track
@@ -845,8 +857,8 @@ export default function SessionWorkspace({
                             />
                           ) : null}
                         </video>
-                        {mediaState.error ? (
-                          <p role="alert" className="text-sm text-rose-600">{mediaState.error.message}</p>
+                        {playerError ? (
+                          <p role="alert" className="text-sm text-rose-600">{playerError.message}</p>
                         ) : null}
                         {!copyReadyDismissed ? (
                           <div
