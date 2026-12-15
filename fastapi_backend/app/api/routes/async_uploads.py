@@ -11,6 +11,7 @@ from app.api.dependencies import (
 )
 from app.api.errors import http_error
 from app.core.exceptions import AppError
+from app.domain.stitching import MAX_STITCH_PARTS
 from app.schemas.uploads import (
     CompleteUploadRequest,
     DriveImportRequest,
@@ -37,6 +38,7 @@ async def get_upload_limits(container: AppContainer = Depends(get_container)) ->
         "videoExtensions": sorted(VIDEO_EXTENSIONS),
         "maxConcurrentUploads": max(1, settings.max_concurrent_uploads_per_user),
         "maxBatchSize": max(2, settings.max_upload_batch_size),
+        "maxStitchParts": MAX_STITCH_PARTS,
         "googleDrive": _google_drive_config(container),
     }
 

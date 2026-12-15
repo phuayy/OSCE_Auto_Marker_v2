@@ -525,6 +525,11 @@ class SessionMaintenanceService:
         """
         if session.get("parentSessionId"):
             return TaskType.PROCESS_SESSION
+        files = session.get("files") or {}
+        if files.get("videoParts") and not files.get("video"):
+            # Uploaded as several recordings that were never joined: the join
+            # is what is re-run, and it hands the session on to the workflow.
+            return TaskType.STITCH_RECORDING
         if str(session.get("workflow") or "").lower() == Workflow.LONG or session_clips(session):
             return TaskType.AUTO_CROP
         return TaskType.PROCESS_SESSION
@@ -1103,21 +1108,25 @@ class SessionMaintenanceService:
         """
         if self.storage is None or session.get("parentSessionId"):
             return
-        video = (session.get("files") or {}).get("video")
-        storage_ref = video.get("storageRef") if isinstance(video, dict) else None
-        if not isinstance(storage_ref, dict):
-            return
+        files = session.get("files") or {}
+        # The joined video, and the parts it was joined from while a join has
+        # not finished (or its clean-up did not).
+        sources = [files.get("video"), *(files.get("videoParts") or [])]
         session_id = str(session.get("id") or "")
-        try:
-            await self.storage.delete_committed_object(storage_ref)
-        except Exception:
-            logger.warning(
-                "Could not delete committed video object for session %s; the session row is "
-                "already gone, so this is left for an operator to clean up by hand.",
-                session_id,
-                exc_info=True,
-                extra=log_context(session_id, "session_delete"),
-            )
+        for source in sources:
+            storage_ref = source.get("storageRef") if isinstance(source, dict) else None
+            if not isinstance(storage_ref, dict):
+                continue
+            try:
+                await self.storage.delete_committed_object(storage_ref)
+            except Exception:
+                logger.warning(
+                    "Could not delete committed video object for session %s; the session row is "
+                    "already gone, so this is left for an operator to clean up by hand.",
+                    session_id,
+                    exc_info=True,
+                    extra=log_context(session_id, "session_delete"),
+                )
 
     @staticmethod
     def _unlink(path_value: Any) -> None:

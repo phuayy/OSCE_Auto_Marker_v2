@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, StrictInt, field_validator, model_validat
 
 from app.domain.enums import SegmentationMethod, UploadFileKind, Workflow
 from app.domain.session_names import SESSION_NAME_MAX_LENGTH, normalize_session_name  # noqa: F401
+from app.domain.stitching import MAX_STITCH_PARTS
 from app.pipeline import person_presets
 from app.pipeline import region_focus
 
@@ -294,16 +295,20 @@ class UploadMetadataMixin(DetectionSettingsFields):
 
 
 class InitiateUploadRequest(UploadMetadataMixin):
-    files: list[InitiateUploadFile] = Field(min_length=2, max_length=2)
+    # One case study and one to MAX_STITCH_PARTS videos. More than one video
+    # means "join": their order in this list is the order they are joined in.
+    files: list[InitiateUploadFile]
     autoProcess: bool = True
 
     @model_validator(mode="after")
-    def require_video_and_case_study(self) -> "InitiateUploadRequest":
-        files = self.files
-        kinds = [getattr(item, "kind", "") for item in files]
-        if kinds.count("video") != 1:
-            raise ValueError("Exactly one video file is required.")
-        if kinds.count("caseStudy") != 1:
+    def require_videos_and_case_study(self) -> "InitiateUploadRequest":
+        kinds = [item.kind for item in self.files]
+        videos = kinds.count(UploadFileKind.VIDEO)
+        if videos < 1:
+            raise ValueError("At least one video file is required.")
+        if videos > MAX_STITCH_PARTS:
+            raise ValueError(f"At most {MAX_STITCH_PARTS} video files can be joined into one session.")
+        if kinds.count(UploadFileKind.CASE_STUDY) != 1:
             raise ValueError("Exactly one caseStudy PDF file is required.")
         return self
 

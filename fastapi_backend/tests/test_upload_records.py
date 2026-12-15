@@ -190,7 +190,7 @@ def test_final_commit_rolls_back_upload_video_job_and_session(tmp_path, monkeypa
             raise RuntimeError("injected failure")
         monkeypatch.setattr(container.sessions, "update", fail)
         with pytest.raises(RuntimeError, match="injected"):
-            await container.async_uploads._commit_assembled(assembled, True, {}, {}, None, False)
+            await container.async_uploads._commit_assembled(assembled, True, [{}], {}, None, False)
         assert (await container.async_uploads.repository.read("u1"))["status"] == "assembling"
         assert (await container.jobs.repository.read(job["id"]))["status"] == "waiting_for_upload"
         assert (await container.sessions.read("s1"))["status"] == "assembling"

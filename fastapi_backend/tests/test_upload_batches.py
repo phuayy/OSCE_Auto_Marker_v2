@@ -13,6 +13,7 @@ import threading
 import pytest
 
 from app.core.exceptions import AppError
+from app.domain.stitching import MAX_STITCH_PARTS
 from app.services.async_upload_service import VIDEO_EXTENSIONS
 from app.services.upload_batches import UploadBatchAllowances
 from tests.test_routes import build_test_client
@@ -189,6 +190,7 @@ def test_limits_come_from_settings_and_the_service(tmp_path):
         "videoExtensions": sorted(VIDEO_EXTENSIONS),
         "maxConcurrentUploads": 4,
         "maxBatchSize": 50,
+        "maxStitchParts": MAX_STITCH_PARTS,
         "googleDrive": {"enabled": False},
     }
     assert client.get("/api/uploads/limits").status_code == 401

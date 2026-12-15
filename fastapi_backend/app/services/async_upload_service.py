@@ -12,7 +12,7 @@ from app.core.config import Settings
 from app.core.exceptions import AppError, is_retryable_failure
 from app.core.locks import KeyedLocks
 from app.core.tasks import BackgroundTaskRegistry
-from app.core.utils import parse_iso, utc_now_iso
+from app.core.utils import parse_iso, sanitize_file_name, utc_now_iso
 from app.domain.actors import PROVENANCE_KEY, Actor
 from app.domain.case_study import case_study_file_meta, committed_file_meta
 from app.domain.communication_rubric_choice import SESSION_KEY
@@ -154,6 +154,9 @@ class AsyncUploadService:
             )
 
         task_type = TaskType.AUTO_CROP if payload.workflow == Workflow.LONG else TaskType.PROCESS_SESSION
+        if len(self._video_records(upload_files)) > 1:
+            # Several recordings are joined into one before anything else runs.
+            task_type = TaskType.STITCH_RECORDING
         job = await self.jobs.create_waiting_job(
             session_id,
             task_type,
@@ -191,10 +194,7 @@ class AsyncUploadService:
                 "runtimeSeconds": None,
                 "mode": self.settings.whisperx_device,
             },
-            "files": {
-                "video": self._pending_file_meta(upload_files, "video"),
-                "caseStudy": self._pending_file_meta(upload_files, "caseStudy"),
-            },
+            "files": self._pending_session_files(upload_files),
             "outputs": empty_outputs(),
             "error": None,
         }
@@ -584,7 +584,8 @@ class AsyncUploadService:
         by asyncio.create_task, so we catch broadly and emit an SSE error event instead.
         """
         session_id: str | None = None
-        # Objects this run committed and still owns, by kind. If the run fails
+        # Objects this run committed and still owns, by file id (a joined upload
+        # has several videos). If the run fails
         # before the upload record is durable they are removed again (see
         # _discard_committed_objects), so a rejected upload leaves nothing the
         # media mount could serve or the bucket keep.
@@ -596,18 +597,24 @@ class AsyncUploadService:
             committed_refs: dict[str, dict[str, Any]] = {}
             for file_record in upload.get("files") or []:
                 storage_ref = await self.storage.complete_file(upload, file_record)
-                committed_refs[str(file_record["kind"])] = storage_ref
-                owned_refs[str(file_record["kind"])] = dict(storage_ref)
-
-            video_ref = committed_refs.get("video")
-            case_study_ref = committed_refs.get("caseStudy")
-            if not video_ref or not case_study_ref:
-                raise AppError("Both video and caseStudy uploads must be completed.", status_code=400)
-
-            await self._validate_committed_video(video_ref)
-            await self._validate_committed_case_study(case_study_ref)
+                committed_refs[str(file_record["fileId"])] = storage_ref
+                owned_refs[str(file_record["fileId"])] = dict(storage_ref)
 
             case_study_record = self._file_by_kind(upload.get("files") or [], "caseStudy")
+            video_refs = [
+                committed_refs[str(record["fileId"])]
+                for record in self._video_records(upload.get("files") or [])
+            ]
+            case_study_ref = committed_refs.get(str(case_study_record.get("fileId")))
+            if not video_refs or not case_study_ref:
+                raise AppError("Both video and caseStudy uploads must be completed.", status_code=400)
+
+            # Every part is judged, not just the first: one unreadable recording
+            # fails the whole upload (and discards every part this run committed).
+            for video_ref in video_refs:
+                await self._validate_committed_video(video_ref)
+            await self._validate_committed_case_study(case_study_ref)
+
             public_url = self.storage.public_url_for_key(str(case_study_ref.get("key") or ""))
             (
                 case_study_ref,
@@ -623,9 +630,9 @@ class AsyncUploadService:
             # From here the case study is a shared rubric asset (possibly
             # another session's deduplicated object), no longer this upload's
             # to delete.
-            owned_refs.pop("caseStudy", None)
+            owned_refs.pop(str(case_study_record["fileId"]), None)
             jobs = await self._commit_assembled(
-                upload, should_process, video_ref, case_study_ref, case_study_asset, case_study_deduplicated,
+                upload, should_process, video_refs, case_study_ref, case_study_asset, case_study_deduplicated,
             )
 
             # Staging is only released once both records are durable. This is
@@ -646,7 +653,7 @@ class AsyncUploadService:
 
     async def _commit_assembled(
         self, upload: dict[str, Any], should_process: bool,
-        video_ref: dict[str, Any], case_study_ref: dict[str, Any],
+        video_refs: list[dict[str, Any]], case_study_ref: dict[str, Any],
         case_study_asset: dict[str, Any] | None, case_study_deduplicated: bool,
     ) -> list[dict[str, Any]]:
         """Make the upload and its session durable, and queue the jobs that
@@ -662,13 +669,17 @@ class AsyncUploadService:
                 raise AppError("Upload is no longer assembling.", status_code=409)
             current["files"] = upload["files"]
             upload = current
-            video_file_record = self._file_by_kind(upload.get("files") or [], "video")
+            video_file_records = self._video_records(upload.get("files") or [])
+            joined = len(video_refs) > 1
             case_study_file_record = self._file_by_kind(upload.get("files") or [], "caseStudy")
-            await self.videos.save(
-                session_id, video_ref,
-                original_name=str(video_file_record.get("originalName") or ""),
-                safe_name=str(video_file_record.get("safeName") or ""),
-            )
+            if not joined:
+                # A joined upload has no source video yet: the stitch job
+                # produces it, and records it when it does.
+                await self.videos.save(
+                    session_id, video_refs[0],
+                    original_name=str(video_file_records[0].get("originalName") or ""),
+                    safe_name=str(video_file_records[0].get("safeName") or ""),
+                )
 
             upload["status"] = UploadStatus.COMMITTED
             upload["committedAt"] = utc_now_iso()
@@ -679,12 +690,16 @@ class AsyncUploadService:
                 "strategy": upload.get("strategy"),
                 "committedAt": upload["committedAt"],
             }
+            committed_parts = [
+                committed_file_meta(
+                    original_name=record.get("originalName"),
+                    safe_name=record.get("safeName"),
+                    storage_ref=ref,
+                )
+                for record, ref in zip(video_file_records, video_refs)
+            ]
             committed_files = {
-                "video": committed_file_meta(
-                    original_name=video_file_record.get("originalName"),
-                    safe_name=video_file_record.get("safeName"),
-                    storage_ref=video_ref,
-                ),
+                "video": None if joined else committed_parts[0],
                 "caseStudy": case_study_file_meta(
                     original_name=case_study_file_record.get("originalName"),
                     safe_name=case_study_file_record.get("safeName"),
@@ -695,7 +710,19 @@ class AsyncUploadService:
             }
 
             job = None
-            if should_process:
+            media_job = None
+            if joined:
+                committed_files["videoParts"] = committed_parts
+                # The join comes first and hands the session on itself, so it
+                # is queued whether or not the upload asked to be processed
+                # (``autoProcess`` rides in the payload for the hand-off).
+                job = await self.jobs.enqueue(
+                    session_id,
+                    TaskType.STITCH_RECORDING,
+                    {"uploadId": upload_id, "workflow": upload.get("workflow"), "autoProcess": should_process},
+                    auto_start=False,
+                )
+            elif should_process:
                 task_type = TaskType.AUTO_CROP if upload.get("workflow") == Workflow.LONG else TaskType.PROCESS_SESSION
                 job = await self.jobs.enqueue(
                     session_id,
@@ -703,13 +730,15 @@ class AsyncUploadService:
                     {"uploadId": upload_id, "workflow": upload.get("workflow")},
                     auto_start=False,
                 )
-            # Runs beside the processing job, never instead of it, and is
-            # queued even for an upload that waits to be started: the player
-            # needs it as soon as anyone opens the session.
-            media_job = await self.jobs.enqueue(
-                session_id, TaskType.PREPARE_MEDIA, {"uploadId": upload_id}, auto_start=False,
-            )
-            committed_files["video"]["media"] = {"status": MediaPreparationStatus.QUEUED, "error": None}
+            if not joined:
+                # Runs beside the processing job, never instead of it, and is
+                # queued even for an upload that waits to be started: the player
+                # needs it as soon as anyone opens the session. A joined upload
+                # has no video to prepare until the stitch job makes one.
+                media_job = await self.jobs.enqueue(
+                    session_id, TaskType.PREPARE_MEDIA, {"uploadId": upload_id}, auto_start=False,
+                )
+                committed_files["video"]["media"] = {"status": MediaPreparationStatus.QUEUED, "error": None}
             public_job = self.jobs.public_job(job) if job else None
             next_status = SessionStatus.QUEUED if job else SessionStatus.UPLOADED
 
@@ -1160,10 +1189,7 @@ class AsyncUploadService:
             "strategy": upload.get("strategy"),
             "expiresAt": upload.get("expiresAt"),
         }
-        pending_files = {
-            "video": self._pending_file_meta(upload.get("files") or [], "video"),
-            "caseStudy": self._pending_file_meta(upload.get("files") or [], "caseStudy"),
-        }
+        pending_files = self._pending_session_files(upload.get("files") or [])
 
         def mirror(current: dict[str, Any]) -> Any:
             if str(current.get("status")) not in {SessionStatus.WAITING_FOR_UPLOAD, SessionStatus.UPLOADING}:
@@ -1184,6 +1210,7 @@ class AsyncUploadService:
         return {}
 
     def _validate_declared_files(self, payload: InitiateUploadRequest) -> None:
+        self._refuse_colliding_video_names(payload)
         for item in payload.files:
             extension = Path(item.originalName).suffix.lower()
             if item.kind == "video":
@@ -1203,6 +1230,23 @@ class AsyncUploadService:
                 ensure_case_study_declaration(
                     self.settings, file_name=item.originalName, size_bytes=item.sizeBytes, mime_type=item.mimeType,
                 )
+
+    @staticmethod
+    def _refuse_colliding_video_names(payload: InitiateUploadRequest) -> None:
+        """Parts of one session are stored under their own file names, so two
+        that sanitise to the same name would be one object. Refused up front,
+        naming the file, rather than silently overwriting a recording."""
+        seen: set[str] = set()
+        for item in payload.files:
+            if item.kind != UploadFileKind.VIDEO:
+                continue
+            stored_name = sanitize_file_name(item.originalName).casefold()
+            if stored_name in seen:
+                raise AppError(
+                    f"Two recordings have the same file name ({item.originalName}). Rename one so they can be told apart.",
+                    status_code=400,
+                )
+            seen.add(stored_name)
 
     async def _validate_committed_video(self, storage_ref: dict[str, Any]) -> None:
         # ffprobe needs a path. `materialize` is a no-op existence check on the
@@ -1232,8 +1276,22 @@ class AsyncUploadService:
         await asyncio.to_thread(ensure_pdf_file, path)
 
     @staticmethod
-    def _pending_file_meta(files: list[dict[str, Any]], kind: str) -> dict[str, Any] | None:
-        file_record = AsyncUploadService._file_by_kind(files, kind)
+    def _pending_session_files(upload_files: list[dict[str, Any]]) -> dict[str, Any]:
+        """``session.files`` while the upload is in transfer. A joined upload has
+        no single video yet: ``video`` stays empty and ``videoParts`` carries the
+        parts in join order, until the stitch job produces the joined video."""
+        videos = AsyncUploadService._video_records(upload_files)
+        case_study = AsyncUploadService._pending_file_meta(AsyncUploadService._file_by_kind(upload_files, "caseStudy"))
+        if len(videos) <= 1:
+            return {"video": AsyncUploadService._pending_file_meta(videos[0] if videos else {}), "caseStudy": case_study}
+        return {
+            "video": None,
+            "videoParts": [AsyncUploadService._pending_file_meta(record) for record in videos],
+            "caseStudy": case_study,
+        }
+
+    @staticmethod
+    def _pending_file_meta(file_record: dict[str, Any]) -> dict[str, Any] | None:
         if not file_record:
             return None
         return {
@@ -1251,6 +1309,11 @@ class AsyncUploadService:
             if str(file_record.get("kind")) == kind:
                 return file_record
         return {}
+
+    @staticmethod
+    def _video_records(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Every video record, in join order (upload order is the order given)."""
+        return [record for record in files if str(record.get("kind")) == UploadFileKind.VIDEO]
 
     @staticmethod
     def _first_file_id(upload: dict[str, Any]) -> str:
