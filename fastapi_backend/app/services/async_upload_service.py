@@ -14,6 +14,7 @@ from app.core.locks import KeyedLocks
 from app.core.tasks import BackgroundTaskRegistry
 from app.core.utils import parse_iso, utc_now_iso
 from app.domain.actors import PROVENANCE_KEY, Actor
+from app.domain.case_study import case_study_file_meta, committed_file_meta
 from app.domain.enums import MediaPreparationStatus, TaskType, UploadFileKind, UploadProbeStatus, UploadStatus, Workflow
 from app.domain.session_lifecycle import fail_session
 from app.domain.sessions import SessionStatus, empty_outputs
@@ -22,7 +23,7 @@ from app.repositories.corpus_repository import CorpusRepository
 from app.repositories.upload_repository import UploadRepository
 from app.repositories.video_repository import VideoRepository
 from app.schemas.uploads import CompleteUploadRequest, InitiateUploadRequest
-from app.services.artifact_service import ensure_pdf_file
+from app.services.artifact_service import ensure_case_study_declaration, ensure_pdf_file
 from app.services.event_service import EventService
 from app.services.job_queue_service import JobQueueService
 from app.services.rubric_asset_service import RubricAssetService
@@ -152,15 +153,10 @@ class AsyncUploadService:
             PROVENANCE_KEY: actor.to_provenance() if actor is not None else None,
             "status": SessionStatus.WAITING_FOR_UPLOAD,
             "workflow": payload.workflow,
-            # Long-workflow auto-crop method ("bells" | "person"); None defers
-            # to the server default at job execution time.
-            "segmentation": payload.segmentation if payload.workflow == Workflow.LONG else None,
-            # Resolved occupancy rule for the person detector (preset name plus
-            # the numbers it meant at upload time), or None to use its default.
-            "segmentationOptions": payload.resolved_segmentation_options(),
-            # Resolved horizontal region-of-interest for the person detector
-            # (preset-independent), or None to use the whole frame.
-            "regionFocusOptions": payload.resolved_region_focus_options(),
+            # Long-workflow auto-crop method, the resolved occupancy rule and
+            # region focus (None = the detector's own defaults); the same three
+            # keys a re-detect writes.
+            **payload.session_fields(),
             # Snapshot of the chosen transcription corpus (or None); inherited
             # by clip children so one pick covers every clip in the session.
             "corpus": corpus_snapshot,
@@ -440,6 +436,7 @@ class AsyncUploadService:
             current["files"] = upload["files"]
             upload = current
             video_file_record = self._file_by_kind(upload.get("files") or [], "video")
+            case_study_file_record = self._file_by_kind(upload.get("files") or [], "caseStudy")
             await self.videos.save(
                 session_id, video_ref,
                 original_name=str(video_file_record.get("originalName") or ""),
@@ -456,13 +453,17 @@ class AsyncUploadService:
                 "committedAt": upload["committedAt"],
             }
             committed_files = {
-                "video": self._committed_file_meta(upload, "video", video_ref),
-                "caseStudy": self._committed_file_meta(
-                    upload,
-                    "caseStudy",
-                    case_study_ref,
-                    case_study_asset,
-                    case_study_deduplicated,
+                "video": committed_file_meta(
+                    original_name=video_file_record.get("originalName"),
+                    safe_name=video_file_record.get("safeName"),
+                    storage_ref=video_ref,
+                ),
+                "caseStudy": case_study_file_meta(
+                    original_name=case_study_file_record.get("originalName"),
+                    safe_name=case_study_file_record.get("safeName"),
+                    storage_ref=case_study_ref,
+                    rubric_asset=case_study_asset,
+                    rubric_deduplicated=case_study_deduplicated,
                 ),
             }
 
@@ -958,15 +959,9 @@ class AsyncUploadService:
                 # resumable session of exactly this length. So an unbounded
                 # declaration is an unbounded write, and capping it here — the
                 # one place both backends agree on — is what bounds both.
-                if item.sizeBytes > self.settings.max_pdf_upload_bytes:
-                    raise AppError(
-                        f"caseStudy PDF exceeds the {self.settings.max_pdf_upload_mb} MB limit.",
-                        status_code=413,
-                    )
-                if extension != ".pdf":
-                    raise AppError("caseStudy must be a PDF file.", status_code=400)
-                if item.mimeType and item.mimeType != "application/pdf":
-                    raise AppError("caseStudy MIME type must be application/pdf.", status_code=400)
+                ensure_case_study_declaration(
+                    self.settings, file_name=item.originalName, size_bytes=item.sizeBytes, mime_type=item.mimeType,
+                )
 
     async def _validate_committed_video(self, storage_ref: dict[str, Any]) -> None:
         # ffprobe needs a path. `materialize` is a no-op existence check on the
@@ -994,34 +989,6 @@ class AsyncUploadService:
         # first point the stored bytes can be judged, and it runs before any
         # job is queued, so a non-PDF never reaches GPU transcription.
         await asyncio.to_thread(ensure_pdf_file, path)
-
-    def _committed_file_meta(
-        self,
-        upload: dict[str, Any],
-        kind: str,
-        storage_ref: dict[str, Any],
-        rubric_asset: dict[str, Any] | None = None,
-        rubric_deduplicated: bool = False,
-    ) -> dict[str, Any]:
-        file_record = self._file_by_kind(upload.get("files") or [], kind)
-        meta = {
-            "originalName": file_record.get("originalName"),
-            "fileName": file_record.get("safeName"),
-            "absolutePath": storage_ref.get("localPath"),
-            "sizeBytes": storage_ref.get("sizeBytes"),
-            "mimeType": storage_ref.get("mimeType"),
-            "storageRef": storage_ref,
-        }
-        # No playback URL here: for a signed one that would be a string with an
-        # expiry, persisted. SessionService.public_session resolves it from the
-        # storage ref each time the session is served.
-        if rubric_asset:
-            meta["rubricAssetId"] = rubric_asset["id"]
-            meta["rubricDeduplicated"] = rubric_deduplicated
-            meta["contentSha256"] = rubric_asset["contentSha256"]
-            if rubric_asset.get("publicUrl"):
-                meta["url"] = rubric_asset["publicUrl"]
-        return meta
 
     @staticmethod
     def _pending_file_meta(files: list[dict[str, Any]], kind: str) -> dict[str, Any] | None:

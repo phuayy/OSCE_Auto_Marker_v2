@@ -58,6 +58,7 @@ from app.services.pipeline_service import PipelineService
 from app.services.prompt_registry_service import PromptRegistryService
 from app.services.rubric_asset_service import RubricAssetService
 from app.services.rubric_service import RubricService
+from app.services.case_study_service import CaseStudyService
 from app.services.session_bulk_service import SessionBulkService
 from app.services.session_maintenance_service import SessionMaintenanceService
 from app.services.session_service import SessionService
@@ -106,6 +107,7 @@ class AppContainer:
     scoring: ScoringPipeline
     pipeline: PipelineService
     clips: ClipService
+    case_study: CaseStudyService
     notifications: NotificationService
     webhooks: WebhookRepository
     webhook_dispatcher: WebhookDispatcher
@@ -538,6 +540,7 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         scoring=scoring,
         pipeline=pipeline,
         clips=clips,
+        case_study=CaseStudyService(active_settings, sessions, jobs, storage, rubric_assets),
         notifications=notifications,
         webhooks=webhooks,
         webhook_dispatcher=webhook_dispatcher,

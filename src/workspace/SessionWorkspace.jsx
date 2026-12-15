@@ -13,7 +13,7 @@
 // sheets, the player and download handlers, and the three effects that are
 // meaningless with no player mounted.
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
+import { AnimatePresence, motion } from 'framer-motion';
 import { ensureStreamTicket, resolveMediaUrl } from '@/auth';
 import { ApiError, ERROR_KIND, apiJson } from '@/lib/apiFetch';
 import { describeMediaError } from '@/lib/mediaError';
@@ -25,6 +25,8 @@ import { describeProcessingStage, formatProcessingStageLabel } from '@/lib/proce
 import { describeCreator } from '@/lib/provenance';
 import { canMutateSession } from '@/lib/authz';
 import { rescoreAvailability } from '@/lib/rescoreAction';
+import { caseStudySwapAvailability, describeCaseStudySwapped } from '@/lib/caseStudySwap';
+import { formatWhen } from '@/lib/rubricApi';
 import { INTERMISSION_KIND } from '@/lib/manualTimeline.js';
 import { DRAFT_CLIP_REASON, isDraftClip } from '@/lib/clipSelection';
 import { formatMetricValue, formatRuntime, prettySpeaker } from '@/lib/format';
@@ -59,6 +61,7 @@ import {
   PlayCircle,
   RefreshCw,
   RotateCw,
+  ScanSearch,
   Scissors,
   Sparkles,
   Trash2,
@@ -70,6 +73,8 @@ import { sheetRubricVersionLabel } from '@/lib/rubricVersions';
 import CommunicationScoresTab from '@/workspace/CommunicationScoresTab.jsx';
 import ManualTimelineEditor from '@/workspace/ManualTimelineEditor.jsx';
 import StudentClipSplitterCard from '@/workspace/StudentClipSplitterCard.jsx';
+import RedetectPanel from '@/workspace/RedetectPanel.jsx';
+import CaseStudySwapDialog from '@/workspace/CaseStudySwapDialog.jsx';
 import {
   ContentSheetEmptyState,
   FeedbackBlock,
@@ -110,6 +115,7 @@ export default function SessionWorkspace({
   showCropWorkflow,
   clipEditsLocked,
   isPlanExportRunning,
+  isClipExportRunning,
   manualTimeline,
   clipSplitterSharedProps,
   currentModeLabel,
@@ -130,6 +136,8 @@ export default function SessionWorkspace({
   rerunClipAssessment,
   authUser,
   onRequestRescore,
+  onRedetectQueued,
+  onCaseStudyReplaced,
   deleteClipAssessment,
   openClipAssessmentView,
   deletingSessionId,
@@ -144,6 +152,12 @@ export default function SessionWorkspace({
   // a finished standard session or clip child, to whoever may change it.
   const mayMutate = canMutateSession(authUser, session);
   const rescoreOffered = mayMutate && rescoreAvailability(session).available;
+  // Replacing the case study before the session is marked: the same owner
+  // gate, plus the server's own rule (lib/caseStudySwap.js).
+  const caseStudySwapOffered = mayMutate && caseStudySwapAvailability(session).allowed;
+  const [isSwappingCaseStudy, setIsSwappingCaseStudy] = useState(false);
+  const [caseStudyNotice, setCaseStudyNotice] = useState('');
+  const caseStudyReplacedAt = formatWhen(session?.files?.caseStudy?.replacedAt);
   // The same, for a long recording's clips: any clip with a finished child.
   const rescoreClipsOffered =
     mayMutate &&
@@ -607,6 +621,14 @@ export default function SessionWorkspace({
                     <dd className="max-w-[16rem] truncate" title={session?.files?.caseStudy?.originalName || caseStudyFile?.name || ''}>
                       {session?.files?.caseStudy?.originalName || caseStudyFile?.name || '—'}
                     </dd>
+                    {caseStudyReplacedAt ? (
+                      <dd className="text-xs text-slate-500">Replaced {caseStudyReplacedAt}</dd>
+                    ) : null}
+                    {caseStudySwapOffered ? (
+                      <Button variant="outline" size="sm" onClick={() => setIsSwappingCaseStudy(true)}>
+                        Replace
+                      </Button>
+                    ) : null}
                   </div>
                   {creator ? (
                     <div className="flex items-baseline gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700">
@@ -623,6 +645,24 @@ export default function SessionWorkspace({
                     </dd>
                   </div>
                 </dl>
+                {caseStudyNotice ? (
+                  <p className="mt-3 text-sm text-emerald-700" role="status">
+                    {caseStudyNotice}
+                  </p>
+                ) : null}
+                <AnimatePresence>
+                  {isSwappingCaseStudy && (
+                    <CaseStudySwapDialog
+                      sessionId={session.id}
+                      onClose={() => setIsSwappingCaseStudy(false)}
+                      onDone={(updated) => {
+                        setIsSwappingCaseStudy(false);
+                        setCaseStudyNotice(describeCaseStudySwapped(updated));
+                        onCaseStudyReplaced(updated);
+                      }}
+                    />
+                  )}
+                </AnimatePresence>
                 {isClipAssessmentView || rescoreOffered ? (
                   <div className="mt-4 flex flex-wrap items-center gap-2">
                     {isClipAssessmentView ? (
@@ -813,7 +853,7 @@ export default function SessionWorkspace({
                           >
                             <TabsList
                               className={`grid h-auto w-full gap-1 rounded-2xl border border-slate-200/90 p-1.5 ${
-                                clipEditsLocked ? 'grid-cols-1' : 'grid-cols-2'
+                                clipEditsLocked ? 'grid-cols-2' : 'grid-cols-3'
                               }`}
                             >
                               {!clipEditsLocked ? (
@@ -831,6 +871,13 @@ export default function SessionWorkspace({
                               >
                                 <Sparkles className="h-4 w-4 shrink-0 opacity-90" />
                                 Auto-split
+                              </TabsTrigger>
+                              <TabsTrigger
+                                value="redetect"
+                                className="h-auto min-h-[2.75rem] justify-center gap-2 py-2.5 text-xs sm:text-sm"
+                              >
+                                <ScanSearch className="h-4 w-4 shrink-0 opacity-90" />
+                                Re-detect
                               </TabsTrigger>
                             </TabsList>
                             {!clipEditsLocked ? (
@@ -860,6 +907,15 @@ export default function SessionWorkspace({
                                     ? 'Clips exported. Adjust a clip’s crop to re-cut just that student.'
                                     : 'Detected boundaries from the bell / hybrid detector (clips are not generated yet)'
                                 }
+                              />
+                            </TabsContent>
+                            <TabsContent value="redetect" className="mt-4">
+                              <RedetectPanel
+                                session={session}
+                                videoUrl={currentVideoUrl}
+                                mayMutate={mayMutate}
+                                exportRunning={isClipExportRunning}
+                                onQueued={onRedetectQueued}
                               />
                             </TabsContent>
                           </Tabs>

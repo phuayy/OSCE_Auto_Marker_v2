@@ -12,6 +12,7 @@ from app.core.exceptions import AppError, SessionNameConflictError
 from app.core.locks import KeyedLocks
 from app.core.logging_utils import log_context
 from app.domain.actors import PROVENANCE_KEY, Actor, provenance_of
+from app.domain.case_study import case_study_for_child
 from app.domain.clip_summaries import aggregate_clip_summaries, build_clip_summary_row
 from app.domain.enums import (
     ClipExportPhase,
@@ -1273,16 +1274,7 @@ class ClipService:
                     "mimeType": "video/mp4",
                     "url": clip.get("url") or f"/media/clips/{session_id}/{clip_path.name}",
                 },
-                "caseStudy": {
-                    "originalName": case_study.get("originalName"),
-                    "fileName": case_study.get("fileName"),
-                    "absolutePath": case_study.get("absolutePath"),
-                    "sizeBytes": case_study.get("sizeBytes"),
-                    "mimeType": case_study.get("mimeType"),
-                    "rubricAssetId": case_study.get("rubricAssetId"),
-                    "rubricDeduplicated": case_study.get("rubricDeduplicated"),
-                    "contentSha256": case_study.get("contentSha256"),
-                },
+                "caseStudy": case_study_for_child(case_study),
             },
             "outputs": empty_outputs(),
             "error": None,
@@ -1394,6 +1386,7 @@ class ClipService:
             raise RuntimeError("Session maintenance is not configured; a finished clip child cannot be re-run.")
 
         clip_source = self._clip_source(clip)
+        parent_case_study = (parent_session.get("files") or {}).get("caseStudy") or {}
         video_meta = {
             "originalName": clip.get("fileName") or clip_path.name,
             "fileName": clip.get("fileName") or clip_path.name,
@@ -1407,7 +1400,10 @@ class ClipService:
             # Atomic with the retention purge's claim on this child's video:
             # repointing a claimed record would drop its ``purgedAt``.
             ensure_source_video_kept(current)
-            current.setdefault("files", {})["video"] = video_meta
+            files = current.setdefault("files", {})
+            files["video"] = video_meta
+            # A swap on the recording since the last run reaches this clip now.
+            files["caseStudy"] = case_study_for_child(parent_case_study)
             current["clipSource"] = clip_source
             return None
 

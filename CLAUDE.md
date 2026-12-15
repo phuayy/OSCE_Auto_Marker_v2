@@ -45,6 +45,8 @@ OSCE-AI-FYP/
 │   ├── workspace/              # The opened-session view — its own chunk, loaded by the click that opens a session
 │   │   ├── SessionWorkspace.jsx        # Chunk root: results model, player/download handlers, the whole subtree
 │   │   ├── ManualTimelineEditor.jsx    # Manual crop timeline (separators, labels, Export clips)
+│   │   ├── RedetectPanel.jsx           # "Re-detect" crop tab: detection settings form, inline confirm, POST /redetect
+│   │   ├── CaseStudySwapDialog.jsx     # Header "Replace" dialog: pick a PDF, PUT /case-study
 │   │   ├── CommunicationScoresTab.jsx  # Communication rubric tab
 │   │   ├── StudentClipSplitterCard.jsx # Auto-split clip list + per-clip trim
 │   │   └── primitives.jsx              # StatusRow / Metric / FeedbackBlock / ContentSheetEmptyState / IndicatorList
@@ -52,6 +54,7 @@ OSCE-AI-FYP/
 │   │   ├── upload/BatchUploadPanel.jsx # "Several recordings": multi-select/drop zone, per-row name/status/progress, Start / Cancel / Retry failed
 │   │   ├── AuthShell.jsx       # The dark pre-login frame + its fields/buttons; every pre-login screen composes it
 │   │   ├── AuthNewPasswordFields.jsx # "New password" + "Confirm" on that frame (invitation and reset screens)
+│   │   ├── DetectionSettingsFields.jsx # How a recording is split: method, occupancy preset, custom numbers, region focus; controlled over one detectionSettings value, shared by the upload form (and re-detection)
 │   │   ├── upload/UploadFilePreview.jsx # Upload form: player + verdict chip + warnings for the chosen recording, PDF check; reports why Start must be blocked (rejected recording, unusable PDF)
 │   │   ├── TargetPicker.jsx    # One provider+model choice; shared by every settings card that asks for one
 │   │   ├── PageHeader.jsx      # The sticky page bar every route shares (h1, Back, actions, theme toggle) + SkipToContent
@@ -62,6 +65,8 @@ OSCE-AI-FYP/
 │   │   └── ui/skeleton.jsx     # The one bone every skeleton is built from
 │   ├── lib/
 │   │   ├── nativePlayback.js   # Whether THIS browser decodes the original: `canPlayType(media.mimeType) === 'probably'` (pure; DOM only in the default adapter)
+│   │   ├── detectionSettings.js # The detection configuration value + every transition, request builder, hydrate-from-session and summary (pure)
+│   │   ├── useSegmentationCatalog.js # Fetches the occupancy-preset catalogue once per mount; non-fatal
 │   │   ├── uploadPreview.js    # What the upload form says about a chosen file: verdict (plays / will-convert / unknown / rejected), warnings, limits fetch (pure)
 │   │   ├── isoBmff.js          # Read-only MP4/MOV `moov` reader (duration, tracks, rotation, codecs); never throws (pure)
 │   │   ├── llmProviders.js     # Routing + marking-mode form logic (pure)
@@ -75,6 +80,8 @@ OSCE-AI-FYP/
 │   │   ├── uploadSubmission.js # submitUpload: initiate -> per-file transfer (one resume) -> complete, all dependencies injected, no module state (pure)
 │   │   ├── batchUpload.js      # Batch upload queue: planBatch / runBatch / resetFailed / summarizeBatch (pure, DI; reserves one allowance, 2 recordings at a time, waits out the in-flight 429)
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
+│   │   ├── redetectAction.js   # Re-detect: endpoint, request (= buildDetectionRequest), availability, notice (pure)
+│   │   ├── caseStudySwap.js    # Case-study swap: eligibility mirroring the server's rule, multipart form, confirmation (pure)
 │   │   ├── clipAssessments.js  # Clip -> its newest child session, run status, stale-cut flag (pure)
 │   │   ├── coalesce.js         # Single-flight wrapper: a burst of refresh triggers = one run + one catch-up (pure)
 │   │   ├── lookupTable.js      # lookupTable({...}): the null-prototype frozen table every key -> value table is built with (pure)
@@ -141,6 +148,7 @@ OSCE-AI-FYP/
 │       ├── domain/
 │       │   ├── users.py        # UserRole / UserStatus / ActionTokenPurpose, normalisers, password policy
 │       │   ├── browser_media.py # What a browser plays and which playback step a file needs (container + codecs; pure)
+│       │   ├── case_study.py   # files.caseStudy record builder (upload + swap), the copy a clip child carries, when a case study may be swapped (pure)
 │       │   ├── actors.py       # Actor (who a request acts as) + the createdBy provenance snapshot
 │       │   ├── access.py       # may_mutate / ensure_may_mutate — creator-or-admin gate on a provenance-bearing record
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
@@ -178,6 +186,7 @@ OSCE-AI-FYP/
 │       │   ├── session_service.py
 │       │   ├── session_bulk_service.py  # POST /api/sessions/bulk: action registry, per-item ownership + results
 │       │   ├── pipeline_service.py      # Orchestrates full assessment pipeline
+│       │   ├── case_study_service.py    # Swap a session's case-study PDF before it is marked (PUT /api/sessions/{id}/case-study)
 │       │   ├── clip_service.py          # Auto-crop, clip export planning/execution, clip assessment
 │       │   ├── async_upload_service.py  # Chunked multipart upload + assembly
 │       │   ├── upload_batches.py        # Per-account batch-upload allowances (one hourly-budget charge for N initiates)
@@ -303,6 +312,7 @@ AppContainer
  ├── scoring           ScoringPipeline(settings, runner, events, auth, rubrics, llm_settings)
  ├── pipeline          PipelineService(sessions, events, media, scoring, assessments)
  ├── clips             ClipService(sessions, events, media, pipeline, jobs)
+ ├── case_study        CaseStudyService(settings, sessions, jobs, storage, rubric_assets)
  ├── async_uploads     AsyncUploadService(settings, repo, sessions, storage, jobs, media, events, rubric_assets, videos)
  ├── users             UserRepository(orm_database)
  ├── user_directory    UserDirectory(users, changes) — what AuthService verifies every token against
@@ -513,7 +523,24 @@ worse than not offering it. Picking any other preset also snaps the region
 back to the full frame (a `useEffect` keyed on the same lock, not duplicated
 at every place the preset can change — the radio click and the catalogue's
 own fallback when a stored preset id no longer exists), so the state stays
-correct underneath even while the panel is unmounted.
+correct underneath even while the panel is unmounted. That rule now lives in
+`selectDetectionPreset` ([detectionSettings.js](src/lib/detectionSettings.js)),
+not in an effect, so every path that changes the preset applies it.
+
+**Re-detection is Re-run segmentation with new settings.** `POST
+/api/sessions/{id}/redetect` (202, owner-gated, one expensive-operation unit)
+takes `{segmentation, segmentationOptions?, regionFocusOptions?}` — the same
+`DetectionSettingsFields` model the upload's `initiate` inherits
+(`schemas/uploads.py`), so the "human" synonym, the JSON-string coercion and
+the resolved preset numbers are one rule; `session_fields()` is the single
+spelling of the three keys both doors write, and `bells` clears the option
+blocks. `SessionMaintenanceService.redetect_session` shares `rerun_session`'s
+body (`_rerun`) and writes those keys in the same `_admit` mutator that queues
+the run, so a refused request (409: not a long recording or a clip child, in
+flight, occupied by an export, video purged; 422: bad options) changes
+nothing, and the job's `segmentation` is the new value. Exported clips and clip
+children stay, exactly as with Re-run; the new split replaces the clip list
+when the job succeeds.
 
 1. Segmentation (`auto_crop` job): bell detector (`scripts/detect_bell_segments.py`) or
    person detector (RT-DETR) proposes ranges. `build_clip_drafts_from_ranges`
@@ -550,6 +577,29 @@ correct underneath even while the panel is unmounted.
    clip used to spend one unit each, so a 15-student recording queued 10 and got 429 for 5.
    A batch whose every clip was refused queued nothing and is not charged.
 5. Each clip assessment creates a **child** session (`parentSessionId` set), runs full pipeline.
+
+**The case study can be swapped until something is marked against it.**
+`PUT /api/sessions/{id}/case-study` (multipart field `caseStudy`, owner-gated, no
+expensive-operation charge — no compute) replaces `files.caseStudy` without
+uploading the recording again ([case_study_service.py](fastapi_backend/app/services/case_study_service.py)).
+One rule, `ensure_case_study_replaceable` in
+[domain/case_study.py](fastapi_backend/app/domain/case_study.py), refuses with 409 a
+clip child (its case study is its recording's), a session in flight, and one whose
+`outputs.scores` exists (those marks were made against the current PDF); the service
+asks it first, then `ensure_session_unoccupied` (an export job occupies the
+session), and the `sessions.update` mutator asks again on the fresh row. The PDF is
+streamed to a temp file in the staging area under `MAX_PDF_UPLOAD_MB` (413),
+judged by name and by bytes (`ensure_case_study_declaration` / `ensure_pdf_file`,
+shared with the upload), then stored by `ObjectStorage.store_object` under a
+**new** key (a random segment before the file name) and never over the old
+object, which may be a deduplicated rubric asset other sessions point at. It is
+registered through `RubricAssetService`; if the same PDF is already an asset the
+session points at that one and the redundant new object is deleted. The record
+is built by the same `case_study_file_meta` the upload uses, plus `replacedAt`.
+A clip child copies its recording's case study (`case_study_for_child`) both when
+it is created and when a finished child is re-assessed (`_resume_clip_child`), so a
+swap reaches every clip assessed afterwards; a child already marked keeps its marks
+until re-run.
 
 **A draft clip cannot be assessed.** `existing_file(meta)` in
 [domain/sessions.py](fastapi_backend/app/domain/sessions.py) is the one answer
@@ -1461,10 +1511,13 @@ running first on the way in and last on the way out):
    actually arriving are counted — a chunked body (no `Content-Length` at
    all) or one that understates itself is refused with 413 the moment it
    passes the limit, instead of being buffered without bound. The limit is
-   `MAX_REQUEST_BODY_MB` everywhere except `PUT /api/uploads/{id}/parts/{n}`,
-   the one route built to carry a multi-megabyte body, which is capped at
-   `UPLOAD_PART_SIZE_MB` instead (and `put_part` still checks the bytes it
-   stored). The overrun is raised as `RequestBodyTooLarge`, a
+   `MAX_REQUEST_BODY_MB` everywhere except the routes `main.py` names in the
+   middleware's per-route table (`RouteBodyLimit`: method + path pattern +
+   limit; a route missing from it gets the generic cap): `PUT
+   /api/uploads/{id}/parts/{n}`, capped at `UPLOAD_PART_SIZE_MB` (and
+   `put_part` still checks the bytes it stored), and `PUT
+   /api/sessions/{id}/case-study`, capped at `MAX_PDF_UPLOAD_MB` plus a named
+   multipart-envelope allowance (the service checks the file's own bytes). The overrun is raised as `RequestBodyTooLarge`, a
    `fastapi.HTTPException` subclass, because FastAPI turns any other
    exception raised while parsing a body into a 400; for the same reason
    `http_error` passes an `HTTPException` through unchanged rather than
@@ -2022,6 +2075,15 @@ results; successes leave the selection).
   (`lib/sessionStartAction.js` — "Start assessment" or "Split into clips",
   matching the server's own `_task_type_for` split), "Re-run" + "Open" for a
   failed one, "Open" when terminal.
+- Re-detect (`workspace/RedetectPanel.jsx`, third tab of a long recording's crop workflow) — the upload
+  form's `DetectionSettingsFields` seeded from `detectionSettingsFromSession`, `POST /sessions/{id}/redetect`
+  with `buildDetectionRequest`'s body. The queued run puts the session in flight, so the panel only calls
+  `onRedetectQueued`; the dashboard (`finishRedetect`) goes home, words the notice and refreshes the index,
+  the `finishRescore` pattern. Disabled for a non-owner or while any clip export runs.
+- Case-study swap (`workspace/CaseStudySwapDialog.jsx`, "Replace" in the header strip) —
+  `lib/caseStudySwap.js` mirrors the server's `ensure_case_study_replaceable` (clip child, in flight, already
+  marked) so the button is offered only when the `PUT /sessions/{id}/case-study` would be accepted; the
+  answer's session replaces the open one through the dashboard's `setSession` (no workspace refetch).
 - `describeProcessingStage(entry)` — maps list-projection fields to the card's
   human-readable stage + completion fraction.
 

@@ -67,10 +67,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Modal } from '@/components/ui/dialog';
 import { Progress } from '@/components/ui/progress';
 import { PageHeader } from '@/components/PageHeader.jsx';
-import RegionFocusPreview from '@/components/RegionFocusPreview.jsx';
+import DetectionSettingsFields from '@/components/DetectionSettingsFields.jsx';
 import UploadFilePreview from '@/components/upload/UploadFilePreview.jsx';
 import { previewFiles } from '@/lib/uploadPreview';
-import OccupancyPresetGlyph from '@/components/OccupancyPresetGlyph.jsx';
 import CorporaManager from './CorporaManager.jsx';
 import { NotificationBell, NotificationFeed } from '@/notifications.jsx';
 import { describeClipExportOutcome } from '@/lib/clipExportOutcome';
@@ -103,16 +102,17 @@ import { workspaceBelongsToUpload } from '@/lib/uploadCompletion';
 import { indexClipAssessments } from '@/lib/clipAssessments';
 import { describeRerunAction } from '@/lib/rerunAction';
 import { describeRescoreResult } from '@/lib/rescoreAction';
+import { REDETECT_QUEUED_NOTICE } from '@/lib/redetectAction';
 import { RescoreDialog } from '@/components/RescoreDialog.jsx';
 import { describeStartAction } from '@/lib/sessionStartAction';
 import {
-  buildRegionFocusOptions,
-  clampRegionRatio,
-  defaultRegionFocus,
-  describeRegionFocus,
-  isRegionFocusLocked,
-  toggleRegionSide,
-} from '@/lib/regionFocus';
+  applySegmentationCatalog,
+  buildDetectionRequest,
+  defaultDetectionSettings,
+  describeDetectionSettings,
+  NO_DETECTION_REQUEST,
+} from '@/lib/detectionSettings';
+import { useSegmentationCatalog } from '@/lib/useSegmentationCatalog';
 import {
   INTERMISSION_KIND,
   MIN_BOUNDARY_GAP_SECONDS,
@@ -193,43 +193,16 @@ export default function OSCEAiMarkerMockup({
   const [startBlockReason, setStartBlockReason] = useState(null);
   const [showWorkspace, setShowWorkspace] = useState(false);
   const [uploadFlow, setUploadFlow] = useState(Workflow.STANDARD);
-  // Long-workflow auto-crop method: 'bells' (audio bell detection) or
-  // 'person' (RT-DETR human detection). Sent with the upload; the backend
-  // worker reads it from the session when the auto_crop job runs.
-  const [segmentationMethod, setSegmentationMethod] = useState(SegmentationMethod.BELLS);
-  // Occupancy rule for human detection: which camera scenario this recording
-  // is. The catalogue (labels + the numbers each preset stands for) comes from
-  // the backend, so retuning a preset never needs a frontend release; only the
-  // *selection* lives here. 'custom' unlocks the three numbers directly.
-  const [segmentationPresets, setSegmentationPresets] = useState([]);
-  const [segmentationPreset, setSegmentationPreset] = useState('pair');
-  const [customOccupancy, setCustomOccupancy] = useState({
-    minPeople: 2,
-    minBoxHeightRatio: 0.4,
-    minSessionSeconds: 120,
-  });
-  // Horizontal region-of-interest: which side(s) of the frame the detector
-  // looks in. The backend treats this as independent of the occupancy rule
-  // above, but a predefined preset can pick a people count the enabled
-  // zone(s) can never satisfy (e.g. "pair" needs 2 people while one side
-  // alone only ever shows one) — that failure is silent: zero clips found
-  // degrades straight to bell detection with no error surfaced. The form
-  // sidesteps it entirely by only offering this panel under "Custom", where
-  // the operator is already reasoning about the numbers directly.
-  const [regionFocus, setRegionFocus] = useState(defaultRegionFocus());
-  // True whenever region focus is not the operator's to set — every preset
-  // except "Custom". Gates both whether the panel renders at all (below) and
-  // whether `regionFocus` gets reset to the full frame (the effect right
-  // after this), so the two can never disagree about what "locked" means.
-  // Kept in sync here rather than duplicated at each place `segmentationPreset`
-  // can change (the radio click, and the catalogue's own fallback when a
-  // stored preset id no longer exists).
-  const regionFocusLocked = isRegionFocusLocked(segmentationPreset);
+  // How a long recording is split (method, occupancy rule, region focus):
+  // one value, edited by DetectionSettingsFields and sent with the upload.
+  const [detectionSettings, setDetectionSettings] = useState(defaultDetectionSettings);
+  const { catalog: segmentationCatalog, presets: segmentationPresets } = useSegmentationCatalog();
+  const detectionSummary = describeDetectionSettings(detectionSettings, segmentationPresets);
   useEffect(() => {
-    if (regionFocusLocked) {
-      setRegionFocus(defaultRegionFocus());
+    if (segmentationCatalog) {
+      setDetectionSettings((previous) => applySegmentationCatalog(previous, segmentationCatalog));
     }
-  }, [regionFocusLocked]);
+  }, [segmentationCatalog]);
   // User-chosen name for the session about to be created, and the pre-flight
   // confirmation overlay shown before processing starts.
   const [sessionNameInput, setSessionNameInput] = useState('');
@@ -826,7 +799,6 @@ export default function OSCEAiMarkerMockup({
   useEffect(() => {
     refreshSessionIndex();
     refreshCorpora();
-    refreshSegmentationPresets();
     // Warm a stream ticket on mount so media tags use the short-lived ticket
     // rather than the long-lived bearer token in their URLs.
     ensureStreamTicket().catch((error) => setSessionIndexError(error.message));
@@ -954,67 +926,6 @@ export default function OSCEAiMarkerMockup({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasInFlightSessions]);
-
-  async function refreshSegmentationPresets() {
-    try {
-      const body = await apiJson('/api/settings/segmentation-presets', {
-        fallbackMessage: 'Failed to load segmentation presets.',
-      });
-      const presets = Array.isArray(body.presets) ? body.presets : [];
-      setSegmentationPresets(presets);
-      // Seed the custom form from the backend's own custom defaults so the
-      // numbers a user starts editing are the ones the server would have used.
-      const custom = presets.find((preset) => preset.id === (body.customPreset || 'custom'));
-      if (custom) {
-        setCustomOccupancy({
-          minPeople: custom.minPeople,
-          minBoxHeightRatio: custom.minBoxHeightRatio,
-          minSessionSeconds: custom.minSessionSeconds,
-        });
-      }
-      if (body.defaultPreset) {
-        setSegmentationPreset((previous) =>
-          presets.some((preset) => preset.id === previous) ? previous : body.defaultPreset
-        );
-      }
-      // Region focus is a separate block on the same response (preset-
-      // independent), so retuning its bounds is also a backend-only change.
-      if (body.regionFocus?.defaults) {
-        setRegionFocus(body.regionFocus.defaults);
-      }
-    } catch (presetLoadError) {
-      // Non-fatal: with no catalogue the picker is hidden and the backend
-      // applies its own default preset, which is the pre-preset behaviour.
-      console.warn('Could not load segmentation presets:', presetLoadError);
-    }
-  }
-
-  // The options object sent with an upload — null unless human detection is
-  // the chosen method, in which case the backend also validates it.
-  function buildSegmentationOptions() {
-    if (uploadFlow !== Workflow.LONG || segmentationMethod !== SegmentationMethod.PERSON) {
-      return null;
-    }
-    if (segmentationPreset !== 'custom') {
-      return { preset: segmentationPreset };
-    }
-    return {
-      preset: 'custom',
-      minPeople: Number(customOccupancy.minPeople),
-      minBoxHeightRatio: Number(customOccupancy.minBoxHeightRatio),
-      minSessionSeconds: Number(customOccupancy.minSessionSeconds),
-    };
-  }
-
-  // The region-of-interest object sent with an upload — null unless human
-  // detection is the chosen method, same gating as buildSegmentationOptions
-  // but a separate, preset-independent field.
-  function buildRegionFocusOptionsForUpload() {
-    return buildRegionFocusOptions(regionFocus, {
-      workflow: uploadFlow,
-      segmentationMethod,
-    });
-  }
 
   async function refreshCorpora() {
     try {
@@ -1284,6 +1195,14 @@ export default function OSCEAiMarkerMockup({
     refreshSessionIndex({ silent: true });
   }
 
+  // The server queued a re-detect: the recording is in flight, which the
+  // workspace cannot show, so hand back to the list where its card gauges it.
+  function finishRedetect() {
+    goHome();
+    setNotice(REDETECT_QUEUED_NOTICE);
+    refreshSessionIndex({ silent: true });
+  }
+
   function goHome() {
     workspaceLoadRef.current?.abort();
     setShowWorkspace(false);
@@ -1397,9 +1316,7 @@ export default function OSCEAiMarkerMockup({
     return {
       workflow: uploadFlow,
       autoProcess: true,
-      segmentation: uploadFlow === Workflow.LONG ? segmentationMethod : null,
-      segmentationOptions: buildSegmentationOptions(),
-      regionFocusOptions: buildRegionFocusOptionsForUpload(),
+      ...(uploadFlow === Workflow.LONG ? buildDetectionRequest(detectionSettings) : NO_DETECTION_REQUEST),
       corpusId: selectedCorpusId || null,
     };
   }
@@ -2374,230 +2291,12 @@ export default function OSCEAiMarkerMockup({
                 </div>
 
                 {uploadFlow === Workflow.LONG && (
-                  <div className="rounded-xl border border-slate-200 bg-white p-3">
-                    <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Auto-split method
-                    </div>
-                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Auto-split method">
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={segmentationMethod === SegmentationMethod.BELLS}
-                        onClick={() => setSegmentationMethod(SegmentationMethod.BELLS)}
-                        className={`flex items-start gap-2 rounded-lg border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 focus-visible:ring-offset-2 ${
-                          segmentationMethod === SegmentationMethod.BELLS
-                            ? 'border-violet-400 bg-violet-50 ring-2 ring-violet-200'
-                            : 'border-slate-200 bg-white hover:border-slate-300'
-                        }`}
-                      >
-                        <BellRing className="mt-0.5 h-4 w-4 shrink-0 text-violet-600" aria-hidden="true" />
-                        <span className="min-w-0">
-                          <span className="block text-sm font-medium text-slate-800">Bell detection</span>
-                          <span className="block text-xs text-slate-500">
-                            Splits at station bell sounds (audio). Best when bells are clearly audible.
-                          </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={segmentationMethod === SegmentationMethod.PERSON}
-                        onClick={() => setSegmentationMethod(SegmentationMethod.PERSON)}
-                        className={`flex items-start gap-2 rounded-lg border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 focus-visible:ring-offset-2 ${
-                          segmentationMethod === SegmentationMethod.PERSON
-                            ? 'border-violet-400 bg-violet-50 ring-2 ring-violet-200'
-                            : 'border-slate-200 bg-white hover:border-slate-300'
-                        }`}
-                      >
-                        <Users className="mt-0.5 h-4 w-4 shrink-0 text-violet-600" aria-hidden="true" />
-                        <span className="min-w-0">
-                          <span className="block text-sm font-medium text-slate-800">Human detection</span>
-                          <span className="block text-xs text-slate-500">
-                            AI vision (RT-DETR) splits when a student leaves the frame. Best when bells are unreliable.
-                          </span>
-                        </span>
-                      </button>
-                    </div>
-                    {segmentationMethod === SegmentationMethod.PERSON && segmentationPresets.length > 0 && (
-                      <div className="mt-3 border-t border-slate-100 pt-3">
-                        <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                          Who is on screen during a station
-                        </div>
-                        <p className="mb-2 text-[11px] text-slate-500">
-                          Pick the rule that matches this camera angle. A hand or shoulder at the edge
-                          of the frame is a person to the detector, so a one-student angle needs a
-                          different rule from a wide two-person shot.
-                        </p>
-                        <p className="mb-2 flex items-center gap-1.5 text-[11px] text-slate-400">
-                          <User className="h-3 w-3 shrink-0 text-violet-600" aria-hidden="true" />
-                          Solid figure counts
-                          <User className="h-3 w-3 shrink-0 text-slate-300" aria-hidden="true" />
-                          faint one at the edge is seen but ignored
-                        </p>
-                        <div className="grid grid-cols-1 gap-2" role="radiogroup" aria-label="Occupancy rule">
-                          {segmentationPresets.map((preset) => (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={segmentationPreset === preset.id}
-                              onClick={() => setSegmentationPreset(preset.id)}
-                              className={`flex items-center gap-3 rounded-lg border p-2.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500 focus-visible:ring-offset-2 ${
-                                segmentationPreset === preset.id
-                                  ? 'border-violet-400 bg-violet-50 ring-2 ring-violet-200'
-                                  : 'border-slate-200 bg-white hover:border-slate-300'
-                              }`}
-                            >
-                              <OccupancyPresetGlyph presetId={preset.id} />
-                              <span className="min-w-0 flex-1">
-                                <span className="flex items-center justify-between gap-2">
-                                  <span className="text-sm font-medium text-slate-800">{preset.label}</span>
-                                  {preset.id !== 'custom' && (
-                                    <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-500">
-                                      {preset.minPeople}+ on screen
-                                    </span>
-                                  )}
-                                </span>
-                                <span className="mt-0.5 block text-xs text-slate-500">{preset.description}</span>
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-
-                        {segmentationPreset === 'custom' && (
-                          <div className="mt-2 grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:grid-cols-3">
-                            <label className="block">
-                              <span className="block text-[11px] font-medium text-slate-600">People on screen</span>
-                              <input
-                                type="number"
-                                min={1}
-                                max={10}
-                                step={1}
-                                value={customOccupancy.minPeople}
-                                onChange={(event) =>
-                                  setCustomOccupancy((previous) => ({
-                                    ...previous,
-                                    minPeople: event.target.value,
-                                  }))
-                                }
-                                className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
-                              />
-                              <span className="mt-1 block text-[11px] text-slate-500">
-                                Minimum for a station to count as running.
-                              </span>
-                            </label>
-                            <label className="block">
-                              <span className="block text-[11px] font-medium text-slate-600">Min person height</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={0.95}
-                                step={0.05}
-                                value={customOccupancy.minBoxHeightRatio}
-                                onChange={(event) =>
-                                  setCustomOccupancy((previous) => ({
-                                    ...previous,
-                                    minBoxHeightRatio: event.target.value,
-                                  }))
-                                }
-                                className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
-                              />
-                              <span className="mt-1 block text-[11px] text-slate-500">
-                                Fraction of frame height. 0 counts every detection, limbs included.
-                              </span>
-                            </label>
-                            <label className="block">
-                              <span className="block text-[11px] font-medium text-slate-600">Min station length</span>
-                              <input
-                                type="number"
-                                min={0}
-                                max={3600}
-                                step={10}
-                                value={customOccupancy.minSessionSeconds}
-                                onChange={(event) =>
-                                  setCustomOccupancy((previous) => ({
-                                    ...previous,
-                                    minSessionSeconds: event.target.value,
-                                  }))
-                                }
-                                className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
-                              />
-                              <span className="mt-1 block text-[11px] text-slate-500">
-                                Seconds. Shorter detections are discarded as false starts.
-                              </span>
-                            </label>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                    {segmentationMethod === SegmentationMethod.PERSON && !regionFocusLocked && (
-                      <div className="mt-3 border-t border-slate-100 pt-3">
-                        <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                          Where to look in the frame
-                        </div>
-                        <p className="mb-2 text-[11px] text-slate-500">
-                          Restrict detection to one side of the frame when a third party — another
-                          examiner, a doorway — is half cut off at the other edge and would otherwise
-                          get counted as an occupant. Leave both at 100% to use the whole frame.
-                        </p>
-                        <RegionFocusPreview videoUrl={localVideoUrl} regionFocus={regionFocus} />
-                        <div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                          {[
-                            { side: 'left', label: 'Left side', enabledKey: 'leftEnabled', ratioKey: 'leftRatio' },
-                            { side: 'right', label: 'Right side', enabledKey: 'rightEnabled', ratioKey: 'rightRatio' },
-                          ].map(({ side, label, enabledKey, ratioKey }) => (
-                            <div
-                              key={side}
-                              className={`rounded-lg border p-2.5 transition ${
-                                regionFocus[enabledKey] ? 'border-violet-200 bg-violet-50/50' : 'border-slate-200 bg-white'
-                              }`}
-                            >
-                              <label className="flex items-center gap-2 text-sm font-medium text-slate-800">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(regionFocus[enabledKey])}
-                                  onChange={() => setRegionFocus((previous) => toggleRegionSide(previous, side))}
-                                  className="h-4 w-4 rounded border-slate-300 text-violet-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500"
-                                />
-                                {label}
-                              </label>
-                              <label className="mt-2 block">
-                                <span className="block text-[11px] text-slate-500">
-                                  Width of frame counted, measured from the {side} edge
-                                </span>
-                                <div className="mt-1 flex items-center gap-1">
-                                  <input
-                                    type="number"
-                                    min={5}
-                                    max={100}
-                                    step={5}
-                                    disabled={!regionFocus[enabledKey]}
-                                    value={Math.round(clampRegionRatio(regionFocus[ratioKey]) * 100)}
-                                    onChange={(event) =>
-                                      setRegionFocus((previous) => ({
-                                        ...previous,
-                                        [ratioKey]: Number(event.target.value) / 100,
-                                      }))
-                                    }
-                                    className="w-20 rounded-md border border-slate-300 px-2 py-1 text-sm disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
-                                  />
-                                  <span className="text-xs text-slate-500">%</span>
-                                </div>
-                              </label>
-                            </div>
-                          ))}
-                        </div>
-                        <p className="mt-2 text-[11px] text-slate-500">
-                          At least one side must stay on — the last enabled checkbox cannot be turned off.
-                        </p>
-                      </div>
-                    )}
-                    {segmentationMethod === SegmentationMethod.PERSON && (
-                      <p className="mt-2 text-[11px] text-slate-500">
-                        Falls back to bell detection automatically if the vision model is unavailable on the worker.
-                      </p>
-                    )}
-                  </div>
+                  <DetectionSettingsFields
+                    value={detectionSettings}
+                    onChange={setDetectionSettings}
+                    presets={segmentationPresets}
+                    videoUrl={localVideoUrl}
+                  />
                 )}
 
                 <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label="How many recordings">
@@ -2906,6 +2605,7 @@ export default function OSCEAiMarkerMockup({
               showCropWorkflow={showCropWorkflow}
               clipEditsLocked={clipEditsLocked}
               isPlanExportRunning={isPlanExportRunning}
+              isClipExportRunning={isClipExportRunning}
               currentModeLabel={currentModeLabel}
               manualTimeline={manualTimelineProps}
               clipSplitterSharedProps={clipSplitterSharedProps}
@@ -2926,6 +2626,8 @@ export default function OSCEAiMarkerMockup({
               rerunClipAssessment={rerunClipAssessment}
               authUser={authUser}
               onRequestRescore={setRescoreTarget}
+              onRedetectQueued={finishRedetect}
+              onCaseStudyReplaced={setSession}
               deleteClipAssessment={deleteClipAssessment}
               openClipAssessmentView={openClipAssessmentView}
               deletingSessionId={deletingSessionId}
@@ -2995,7 +2697,7 @@ export default function OSCEAiMarkerMockup({
                     </div>
                     {uploadFlow === Workflow.LONG && (
                       <div className="flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
-                        {segmentationMethod === SegmentationMethod.PERSON ? (
+                        {detectionSettings.method === SegmentationMethod.PERSON ? (
                           <Users className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
                         ) : (
                           <BellRing className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
@@ -3004,24 +2706,12 @@ export default function OSCEAiMarkerMockup({
                           <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
                             Auto-split method
                           </div>
-                          <div className="text-sm text-slate-800">
-                            {segmentationMethod === SegmentationMethod.PERSON
-                              ? 'Human detection (AI vision, RT-DETR)'
-                              : 'Bell detection (audio)'}
-                          </div>
-                          {segmentationMethod === SegmentationMethod.PERSON && (
-                            <div className="text-xs text-slate-500">
-                              {segmentationPreset === 'custom'
-                                ? `Custom rule — ${customOccupancy.minPeople}+ on screen, min height `
-                                  + `${customOccupancy.minBoxHeightRatio}, min ${customOccupancy.minSessionSeconds}s`
-                                : segmentationPresets.find((preset) => preset.id === segmentationPreset)?.label
-                                  || segmentationPreset}
-                            </div>
+                          <div className="text-sm text-slate-800">{detectionSummary.method}</div>
+                          {detectionSummary.rule && (
+                            <div className="text-xs text-slate-500">{detectionSummary.rule}</div>
                           )}
-                          {segmentationMethod === SegmentationMethod.PERSON && describeRegionFocus(regionFocus) && (
-                            <div className="text-xs text-slate-500">
-                              Region focus: {describeRegionFocus(regionFocus)}
-                            </div>
+                          {detectionSummary.region && (
+                            <div className="text-xs text-slate-500">Region focus: {detectionSummary.region}</div>
                           )}
                         </div>
                       </div>

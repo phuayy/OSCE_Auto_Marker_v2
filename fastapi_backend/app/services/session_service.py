@@ -441,6 +441,8 @@ class SessionService:
                     "rubricAssetId": case_study.get("rubricAssetId"),
                     "rubricDeduplicated": case_study.get("rubricDeduplicated"),
                     "contentSha256": case_study.get("contentSha256"),
+                    # Set when the case study was swapped after upload.
+                    "replacedAt": case_study.get("replacedAt"),
                     "storageRef": public_storage_ref(case_study),
                 }
                 if case_study
