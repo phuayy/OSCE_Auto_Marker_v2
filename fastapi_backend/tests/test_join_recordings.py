@@ -214,3 +214,12 @@ def test_a_quote_in_a_part_path_still_joins_by_copy(tmp_path: Path) -> None:
     parts[0].rename(quoted)
     joined, _ = join(tmp_path, [quoted, parts[1]])
     assert joined.method is StitchMethod.COPY
+
+
+@needs_ffmpeg
+def test_an_unreadable_part_is_named_as_the_person_named_it(tmp_path: Path) -> None:
+    broken = tmp_path / "joined-safe-name.mp4"
+    broken.write_bytes(b"not a video")
+    with pytest.raises(AppError) as failure:
+        asyncio.run(make_pipeline(tmp_path).probe_part_facts(broken, name="GX020123.MP4"))
+    assert failure.value.message.startswith("GX020123.MP4:")

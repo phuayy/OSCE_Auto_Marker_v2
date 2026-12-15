@@ -72,7 +72,7 @@ import { Progress } from '@/components/ui/progress';
 import { PageHeader } from '@/components/PageHeader.jsx';
 import DetectionSettingsFields from '@/components/DetectionSettingsFields.jsx';
 import UploadFilePreview from '@/components/upload/UploadFilePreview.jsx';
-import { fetchUploadLimits, previewFiles } from '@/lib/uploadPreview';
+import { describeStartReadiness, fetchUploadLimits, previewFiles } from '@/lib/uploadPreview';
 import { isDriveFile } from '@/lib/googleDrive';
 import CorporaManager from './CorporaManager.jsx';
 import { NotificationBell, NotificationFeed } from '@/notifications.jsx';
@@ -2430,7 +2430,7 @@ export default function OSCEAiMarkerMockup({
                     icon={<FileSpreadsheet className="h-5 w-5" />}
                     title="Case study"
                     subtitle={
-                      batchMode
+                      batchMode && !joinRecordings
                         ? 'PDF, shared by every recording below. The rubric is read from its closing checklist section'
                         : 'PDF. The rubric is read from its closing checklist section'
                     }
@@ -2475,35 +2475,30 @@ export default function OSCEAiMarkerMockup({
                   </div>
                 ) : (
                   <>
-                  {joining && <JoinedRecordingsPanel joined={joinedRecordings} locked={isUploading} />}
-                  <div className="flex flex-wrap items-center gap-3 pt-2">
-                    <Button
-                      size="lg"
-                      className="gap-2"
-                      onClick={requestStartAssessment}
-                      disabled={Boolean(startVideosBlockReason) || !caseStudyFile || Boolean(startBlockReason) || isUploading || isLoadingWorkspace}
-                    >
-                      <Wand2 className="h-4 w-4" aria-hidden="true" />
-                      {joining
-                        ? 'Join and start assessment'
-                        : uploadFlow === Workflow.LONG
-                        ? 'Upload and split into clips'
-                        : 'Upload and start assessment'}
-                    </Button>
-                    <span className="text-sm text-slate-500" role="status">
-                      {startBlockReason
-                        ? startBlockReason
-                        : startVideosBlockReason && joining
-                        ? startVideosBlockReason
-                        : !startVideosBlockReason && caseStudyFile
-                        ? joining
-                          ? 'Recordings and case study chosen. They are joined in this order, then marked.'
-                          : 'Both files chosen. Marking runs on this machine.'
-                        : joining
-                        ? 'Choose the case study PDF to start.'
-                        : 'Choose a recording and a case study PDF to start.'}
-                    </span>
-                  </div>
+                    {joining && <JoinedRecordingsPanel joined={joinedRecordings} locked={isUploading} />}
+                    <div className="flex flex-wrap items-center gap-3 pt-2">
+                      <Button
+                        size="lg"
+                        className="gap-2"
+                        onClick={requestStartAssessment}
+                        disabled={Boolean(startVideosBlockReason) || !caseStudyFile || Boolean(startBlockReason) || isUploading || isLoadingWorkspace}
+                      >
+                        <Wand2 className="h-4 w-4" aria-hidden="true" />
+                        {joining
+                          ? 'Join and start assessment'
+                          : uploadFlow === Workflow.LONG
+                          ? 'Upload and split into clips'
+                          : 'Upload and start assessment'}
+                      </Button>
+                      <span className="text-sm text-slate-500" role="status">
+                        {describeStartReadiness({
+                          blockReason: startBlockReason,
+                          videosBlockReason: startVideosBlockReason,
+                          hasCaseStudy: Boolean(caseStudyFile),
+                          joining,
+                        })}
+                      </span>
+                    </div>
                   </>
                 )}
 

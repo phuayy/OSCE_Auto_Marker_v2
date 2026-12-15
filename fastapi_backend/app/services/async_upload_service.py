@@ -17,7 +17,7 @@ from app.domain.actors import PROVENANCE_KEY, Actor
 from app.domain.case_study import case_study_file_meta, committed_file_meta
 from app.domain.communication_rubric_choice import SESSION_KEY
 from app.domain.drive_reference import parse_drive_reference
-from app.domain.enums import DriveImportStatus, UploadFileKind, UploadProbeStatus, UploadStatus
+from app.domain.enums import DriveImportStatus, TaskType, UploadFileKind, UploadProbeStatus, UploadStatus
 from app.domain.session_lifecycle import fail_session
 from app.domain.sessions import SessionStatus, empty_outputs, task_type_for_workflow
 from app.pipeline.media import MediaPipeline

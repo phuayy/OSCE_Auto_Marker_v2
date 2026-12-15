@@ -399,6 +399,24 @@ export function assessPdfFile({ file, limits = null, headerOk = null }) {
 }
 
 /**
+ * The line beside the single-session Start button: why it cannot start yet,
+ * or that it can. `blockReason` is the preview's own refusal (a rejected file,
+ * an unusable PDF) and wins; `videosBlockReason` is why the recordings are not
+ * ready (none chosen, or too few or too many to join).
+ */
+export function describeStartReadiness({ blockReason, videosBlockReason, hasCaseStudy, joining }) {
+  if (blockReason) return blockReason;
+  if (joining && videosBlockReason) return videosBlockReason;
+  if (!videosBlockReason && hasCaseStudy) {
+    return joining
+      ? 'Recordings and case study chosen. They are joined in this order, then marked.'
+      : 'Both files chosen. Marking runs on this machine.';
+  }
+  if (joining) return 'Choose the case study PDF to start.';
+  return 'Choose a recording and a case study PDF to start.';
+}
+
+/**
  * What the upload form hands its file preview. In batch mode the single-file
  * state (a recording that is not part of the batch) is left alone but not
  * shown: only the case study, which the batch shares, is judged.

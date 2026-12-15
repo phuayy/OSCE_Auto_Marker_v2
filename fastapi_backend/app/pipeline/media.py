@@ -793,16 +793,19 @@ class MediaPipeline:
     # Joining recordings
     # ------------------------------------------------------------------
 
-    async def probe_part_facts(self, path: Path) -> PartFacts:
+    async def probe_part_facts(self, path: Path, *, name: str | None = None) -> PartFacts:
         """What the join rule needs to know about one part, from a single ffprobe
-        run. The extradata hash is what tells two lookalike encodes apart."""
+        run. The extradata hash is what tells two lookalike encodes apart.
+        ``name`` is what the person called the file (the stored one is a safe
+        name), used wherever a reason or an error points at this part."""
+        name = name or path.name
         args = ["-v", "error", "-show_streams", "-show_format", "-show_data_hash", "sha256", "-of", "json", str(path)]
         try:
             result = await self.runner.run(self.settings.ffprobe_bin, args, "Part facts (ffprobe)")
             document = json.loads(str(result.stdout or "{}"))
         except (RuntimeError, json.JSONDecodeError) as error:
-            raise AppError(f"{path.name}: {describe_unreadable(str(error))}", status_code=422) from error
-        return part_facts_from_ffprobe(document if isinstance(document, dict) else {}, name=path.name, suffix=path.suffix)
+            raise AppError(f"{name}: {describe_unreadable(str(error))}", status_code=422) from error
+        return part_facts_from_ffprobe(document if isinstance(document, dict) else {}, name=name, suffix=path.suffix)
 
     async def join_recordings(
         self,

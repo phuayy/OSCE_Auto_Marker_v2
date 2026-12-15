@@ -132,13 +132,18 @@ def _extradata_hash(stream: Mapping[str, Any]) -> str:
 def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: str) -> PartFacts:
     """What one ffprobe run (``-show_streams -show_format -show_data_hash
     sha256``) says about a part. A file with no video stream is refused naming
-    the part: there is nothing to join it into."""
+    the part: there is nothing to join it into. So is one that does not say
+    how long it is: every later part's start, a silent part's generated sound
+    and the check on the joined length all depend on it."""
     streams = [stream for stream in document.get("streams") or [] if isinstance(stream, Mapping)]
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     if video is None:
         raise AppError(f"{name} has no video, so it cannot be joined with the other recordings.", status_code=422)
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     fmt = document.get("format") if isinstance(document.get("format"), Mapping) else {}
+    duration_seconds = _number(fmt.get("duration") or video.get("duration"), float)
+    if duration_seconds <= 0:
+        raise AppError(f"{name} does not say how long it is, so it cannot be joined.", status_code=422)
     return PartFacts(
         name=name,
         container=container_family(str(fmt.get("format_name") or ""), suffix),
@@ -162,7 +167,7 @@ def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: s
             channels=_number(audio.get("channels")),
             extradata_hash=_extradata_hash(audio),
         ),
-        duration_seconds=_number(fmt.get("duration") or video.get("duration"), float),
+        duration_seconds=duration_seconds,
     )
 
 

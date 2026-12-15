@@ -5,21 +5,11 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import sys
-import types
-from itertools import accumulate
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
-
-try:  # package A's module; a stand-in keeps this suite independent of it
-    import app.domain.stitching  # noqa: F401
-except ImportError:
-    _stand_in = types.ModuleType("app.domain.stitching")
-    _stand_in.join_offsets = lambda durations: [0.0, *accumulate(durations)][: len(durations)]
-    sys.modules["app.domain.stitching"] = _stand_in
 
 from app.core.config import Settings
 from app.core.exceptions import AppError, is_retryable_failure
@@ -94,9 +84,11 @@ class FakeMedia:
         self.joins = 0
         self.fail_with: Exception | None = None
         self.progress: list[float] = []
+        self.probed_names: list[str | None] = []
 
-    async def probe_part_facts(self, path: Path) -> Any:
-        return SimpleNamespace(name=path.name, duration_seconds=float(len(path.read_bytes())))
+    async def probe_part_facts(self, path: Path, *, name: str | None = None) -> Any:
+        self.probed_names.append(name)
+        return SimpleNamespace(name=name or path.name, duration_seconds=float(len(path.read_bytes())))
 
     async def join_recordings(self, parts, facts, output_dir, *, on_progress=None) -> Any:
         self.joins += 1
@@ -186,6 +178,8 @@ def test_joined_copy_becomes_the_sessions_video_and_hands_on(tmp_path) -> None:
         assert rig.videos.saved[0][0] == "s1"
         assert {j["taskType"] for j in rig.started} == {TaskType.PROCESS_SESSION, TaskType.PREPARE_MEDIA}
         assert not (rig.settings.paths.output_stitch_dir / sid).exists()
+        # Reasons and errors name a part as the person did, not by its safe name.
+        assert rig.media.probed_names == ["GX01.MP4", "GX02.MP4", "GX03.MP4"]
 
     run(scenario())
 

@@ -182,3 +182,13 @@ def test_facts_without_audio_or_video() -> None:
     with pytest.raises(AppError) as error:
         part_facts_from_ffprobe({"streams": [], "format": {}}, name="B.mov", suffix=".mov")
     assert error.value.status_code == 422 and "B.mov" in error.value.message
+
+
+def test_facts_fall_back_to_the_video_streams_length_and_refuse_an_unknown_one() -> None:
+    document = ffprobe_doc(duration="8.25")
+    document["format"].pop("duration")
+    assert part_facts_from_ffprobe(document, name="A.mkv", suffix=".mkv").duration_seconds == 8.25
+    document["streams"][0].pop("duration")
+    with pytest.raises(AppError) as failure:
+        part_facts_from_ffprobe(document, name="A.mkv", suffix=".mkv")
+    assert failure.value.status_code == 422 and "A.mkv" in failure.value.message

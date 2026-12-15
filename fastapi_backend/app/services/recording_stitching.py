@@ -126,9 +126,13 @@ class RecordingStitcher:
         parts = list(files.get("videoParts") or [])
         if (files.get("video") or {}).get("stitch"):
             # The join is already the session's video; only (b) and the
-            # hand-off are left (see the module docstring).
+            # hand-off are left (see the module docstring). With (b) done too,
+            # nothing is: successors a crash left queued but unstarted are
+            # dispatched by the queue's own recovery, and queuing them again
+            # here would rerun a session they have already finished.
             if parts:
-                await self._release_parts(session_id, parts, await self._queue_follow_on(session, payload))
+                await self._release_parts(session_id, parts)
+                await self._start(await self._queue_follow_on(session, payload))
             return
         if not parts:
             raise AppError(NO_RECORDINGS_MESSAGE, status_code=422)
@@ -143,7 +147,13 @@ class RecordingStitcher:
             await asyncio.to_thread(shutil.rmtree, work_dir, True)
         # Outside the try: the step is completed by now, and a failure here is
         # a retry that finishes the cleanup, not a failed join.
-        await self._release_parts(session_id, parts, follow_on)
+        await self._release_parts(session_id, parts)
+        await self._start(follow_on)
+
+    async def _start(self, follow_on: FollowOnJobs) -> None:
+        """Successors start only once both writes are durable."""
+        for job in follow_on.to_start:
+            await self.jobs.start_job(job)
 
     async def _join_and_adopt(
         self, session: dict[str, Any], payload: dict[str, Any], parts: list[dict[str, Any]], work_dir: Path,
@@ -154,7 +164,10 @@ class RecordingStitcher:
             session_id, _step_mutator(StepStatus.RUNNING, metadata={"partCount": len(parts)})
         )
         paths = [await self._materialize(index, part) for index, part in enumerate(parts, start=1)]
-        facts = [await self.media.probe_part_facts(path) for path in paths]
+        facts = [
+            await self.media.probe_part_facts(path, name=part.get("originalName") or None)
+            for path, part in zip(paths, parts, strict=True)
+        ]
 
         # A leftover from a run a hard kill interrupted is never adopted.
         await asyncio.to_thread(shutil.rmtree, work_dir, True)
@@ -248,10 +261,8 @@ class RecordingStitcher:
 
         return mutate
 
-    async def _release_parts(
-        self, session_id: str, parts: list[dict[str, Any]], follow_on: FollowOnJobs
-    ) -> None:
-        """The part objects, then (b) ``files.videoParts``, then the successors."""
+    async def _release_parts(self, session_id: str, parts: list[dict[str, Any]]) -> None:
+        """The part objects, then (b) ``files.videoParts``."""
         for part in parts:
             if part.get("storageRef"):
                 await self.storage.delete_committed_object(part["storageRef"])
@@ -264,8 +275,6 @@ class RecordingStitcher:
             return None
 
         await self.sessions.update(session_id, drop_parts)
-        for job in follow_on.to_start:
-            await self.jobs.start_job(job)
 
     async def _mark_step_failed(self, session_id: str, error: Exception) -> None:
         try:
