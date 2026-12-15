@@ -65,6 +65,13 @@ const DEFAULT_SEGMENTATION_LABEL = 'Detecting student boundaries';
 // one (writing the clip list and flipping the status is still to come).
 const SEGMENTATION_SPAN = [PROCESSING_FLOOR, 0.95];
 
+// Joining several uploaded recordings runs as its own job before the
+// workflow's, so its own 0-100% sits between `queued` and the processing
+// floor: the bar never drops when the next job starts, and a finished join
+// (which stays in `steps`) is simply not a step this gauge credits.
+const STITCH_SPAN = [QUEUED_FRACTION, PROCESSING_FLOOR];
+const STITCH_LABEL = 'Joining recordings';
+
 function placeInSpan([floor, ceiling], share) {
   return floor + (ceiling - floor) * share;
 }
@@ -146,6 +153,19 @@ function stageFromSteps(steps) {
   return { label, fraction, stepPercent: null };
 }
 
+// The join's stage while its step is running, else null. Evidence only: a
+// running join that has reported nothing sits at the start of its span.
+function stitchStage(steps) {
+  const state = steps?.[PipelineStep.STITCHING];
+  if (String(state?.status || '').toLowerCase() !== StepStatus.RUNNING) return null;
+  const percent = normalizePercent(state?.progress);
+  return {
+    label: STITCH_LABEL,
+    fraction: placeInSpan(STITCH_SPAN, (percent ?? 0) / 100),
+    stepPercent: percent === null ? null : Math.round(percent),
+  };
+}
+
 // Human-readable stage + completion fraction for an in-flight session. Returns
 // null for a session that is not in flight, which is the caller's signal to
 // render nothing.
@@ -160,6 +180,8 @@ export function describeProcessingStage(entry) {
   if (status !== SessionStatus.PROCESSING) {
     return null;
   }
+  const joining = stitchStage(entry?.steps);
+  if (joining) return joining;
   if (entry?.workflow === Workflow.LONG) {
     const segmentationStep = canonicalStepId(entry?.currentStep);
     const label = SEGMENTATION_STEPS.get(segmentationStep) || DEFAULT_SEGMENTATION_LABEL;
