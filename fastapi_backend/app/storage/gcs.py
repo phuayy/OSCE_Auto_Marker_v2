@@ -38,6 +38,8 @@ from app.core.exceptions import AppError
 from app.core.utils import atomic_replace, sanitize_file_name
 from app.domain.enums import UploadStatus
 from app.storage.base import (
+    IngestProgress,
+    OpenSource,
     source_is_purged,
     PreparedUploadFile,
     build_object_key,
@@ -204,6 +206,56 @@ class GcsObjectStorageService:
             "PUT the file at the `uploadUrl` returned by /api/uploads/initiate.",
             status_code=409,
         )
+
+    async def ingest_file(
+        self,
+        upload: dict[str, Any],
+        file_record: dict[str, Any],
+        open_source: OpenSource,
+        on_progress: IngestProgress,
+    ) -> None:
+        """Stream the source into the object at the file's own key.
+
+        The browser's resumable session for this key is simply never used.
+        The object is finalised only when exactly the declared bytes arrived:
+        a source that ends early or runs long leaves the writer unclosed, so no
+        object is created and ``verify_received`` refuses the upload as it
+        would an unfinished browser transfer. Always starts from byte 0 (an
+        unfinalised object cannot be read back to resume from).
+        """
+        key = self._safe_key(str(file_record.get("key") or ""))
+        expected = int(file_record.get("sizeBytes") or 0)
+        blob = await self._blob(key)
+        writer = await asyncio.to_thread(
+            blob.open,
+            "wb",
+            content_type=file_record.get("mimeType") or "application/octet-stream",
+            chunk_size=max(self.settings.upload_part_size_bytes // (256 * 1024), 1) * 256 * 1024,
+        )
+        written = 0
+        reported = 0
+        async for chunk in open_source(0):
+            written += len(chunk)
+            if written > expected:
+                raise AppError(
+                    f"The source of the {file_record.get('kind')} is larger than its declared {expected} bytes.",
+                    status_code=409,
+                )
+            await asyncio.to_thread(writer.write, chunk)
+            if written - reported >= self.settings.upload_part_size_bytes:
+                reported = written
+                file_record["uploadedBytes"] = written
+                file_record["status"] = UploadStatus.UPLOADING
+                await on_progress(file_record)
+        if written != expected:
+            raise AppError(
+                f"The source of the {file_record.get('kind')} ended early: the file was not fully received.",
+                status_code=502,
+            )
+        await asyncio.to_thread(writer.close)
+        file_record["uploadedBytes"] = written
+        file_record["status"] = UploadStatus.UPLOADING
+        await on_progress(file_record)
 
     async def verify_received(self, upload: dict[str, Any], file_record: dict[str, Any]) -> None:
         """Confirm the bucket actually holds what the browser says it sent.

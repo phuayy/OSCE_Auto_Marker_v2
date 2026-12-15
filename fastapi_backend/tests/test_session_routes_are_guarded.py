@@ -7,9 +7,10 @@ require_job_owner and require_upload_owner (app/api/dependencies.py), applied
 as a route dependency so a handler added to one of these routers without
 remembering the gate fails this test instead of shipping unprotected. Reads
 (GET) are deliberately excluded — every marker may still see every session —
-and three POST routes are explicit, commented exceptions: /api/uploads/initiate
+and four POST routes are explicit, commented exceptions: /api/uploads/initiate
 creates the record the other routes gate (nothing yet to own),
-/api/uploads/batches opens an allowance for the caller's own account, and
+/api/uploads/batches opens an allowance for the caller's own account,
+/api/uploads/drive/resolve only reads Google Drive metadata, and
 /api/sessions/bulk names its sessions in the body, so its gate runs per item
 inside SessionBulkService (proved in test_session_bulk_actions.py).
 """
@@ -30,12 +31,16 @@ _OWNERSHIP_GATES = (require_session_owner, require_job_owner, require_upload_own
 # - initiate creates the record every other route in this module guards; there
 #   is no owner yet to check.
 # - batches opens an allowance scoped to the caller's own account id.
+# - drive/resolve only reads Google Drive metadata with the caller's own
+#   Google token; it touches no record here (POST only to keep the token out
+#   of the URL).
 # - bulk has no {session_id} path parameter for a dependency to read; each id
 #   in the body is checked with `ensure_may_mutate` before its action runs, and
 #   a refusal is that item's result (403) while the rest continue.
 _ALLOWLIST = {
     ("POST", "/api/uploads/initiate"),
     ("POST", "/api/uploads/batches"),
+    ("POST", "/api/uploads/drive/resolve"),
     ("POST", "/api/sessions/bulk"),
 }
 

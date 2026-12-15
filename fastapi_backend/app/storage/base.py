@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal, Protocol, runtime_checkable
 
 
@@ -75,6 +76,15 @@ class PreparedUploadFile:
         return payload
 
 
+# Opens the bytes of a file from a byte offset on: how a server-side fetch (a
+# Google Drive import) hands a backend the file it is filling.
+OpenSource = Callable[[int], AsyncIterator[bytes]]
+# Called after each durable step of a server-side fill with the file record as
+# it now stands, so the caller can persist the ledger and report progress (or
+# raise to stop the fill: the upload was aborted meanwhile).
+IngestProgress = Callable[[dict[str, Any]], Awaitable[None]]
+
+
 @runtime_checkable
 class ObjectStorage(Protocol):
     """What the upload, job and pipeline layers require of a storage backend."""
@@ -109,6 +119,22 @@ class ObjectStorage(Protocol):
         self, upload: dict[str, Any], file_id: str, part_number: int, body: bytes
     ) -> dict[str, Any]:
         """Accept one chunk relayed through this API."""
+
+    async def ingest_file(
+        self,
+        upload: dict[str, Any],
+        file_record: dict[str, Any],
+        open_source: OpenSource,
+        on_progress: IngestProgress,
+    ) -> None:
+        """Fill one upload file with bytes this server fetched itself.
+
+        The same end state a browser transfer reaches, so ``verify_received``
+        and ``complete_file`` judge it exactly as they would. The backend picks
+        where to start (``open_source(offset)``): one that relays parts resumes
+        after the parts it already holds. Must refuse a source longer or
+        shorter than the file's declared size.
+        """
 
     async def verify_received(self, upload: dict[str, Any], file_record: dict[str, Any]) -> None:
         """The lightweight pre-commit check ``complete`` runs under the upload lock.
@@ -244,7 +270,9 @@ def mark_file_committed(
 
 
 __all__ = [
+    "IngestProgress",
     "ObjectStorage",
+    "OpenSource",
     "PreparedUploadFile",
     "SourceFileKind",
     "build_object_key",

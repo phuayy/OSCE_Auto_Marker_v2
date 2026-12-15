@@ -12,6 +12,7 @@ from app.domain.enums import (
     ClipExportScope,
     ClipExportStatus,
     ClipKind,
+    DriveImportStatus,
     MediaPreparationStage,
     MediaPreparationStatus,
     OutputKey,
@@ -45,7 +46,7 @@ def render() -> str:
         MediaPreparationStatus, MediaPreparationStage, PlaybackStep, UploadProbeStatus, UploadProbeWarning,
         JobStatus, TaskType, Workflow, SegmentationMethod, ClipKind, UploadFileKind, OutputKey,
         MarkingMode, TieBreak, UserRole, UserStatus, ScoreDisplay, ScoringBranch, RescoreCode,
-        RubricVersionStatus, RubricChangeKind,
+        RubricVersionStatus, RubricChangeKind, DriveImportStatus,
     ):
         values = {item.name: item.value for item in enum}
         definitions.append(

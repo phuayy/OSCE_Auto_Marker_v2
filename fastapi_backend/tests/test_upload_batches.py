@@ -189,6 +189,7 @@ def test_limits_come_from_settings_and_the_service(tmp_path):
         "videoExtensions": sorted(VIDEO_EXTENSIONS),
         "maxConcurrentUploads": 4,
         "maxBatchSize": 50,
+        "googleDrive": {"enabled": False},
     }
     assert client.get("/api/uploads/limits").status_code == 401
 

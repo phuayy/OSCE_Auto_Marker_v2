@@ -22,6 +22,8 @@ from app.core.exceptions import AppError
 from app.core.utils import atomic_replace, sanitize_file_name, utc_now_iso
 from app.domain.enums import UploadStatus
 from app.storage.base import (
+    IngestProgress,
+    OpenSource,
     source_is_purged,
     PreparedUploadFile,
     build_object_key,
@@ -196,6 +198,56 @@ class LocalObjectStorageService:
             "sha256": digest,
             "uploadedBytes": file_record["uploadedBytes"],
         }
+
+    async def ingest_file(
+        self,
+        upload: dict[str, Any],
+        file_record: dict[str, Any],
+        open_source: OpenSource,
+        on_progress: IngestProgress,
+    ) -> None:
+        """Slice the source into the file's own part plan and store each part
+        through ``put_part``, so the ledger is the one a browser would leave.
+        Resumes after the run of parts already recorded from part 1; any part
+        past a gap is rewritten."""
+        plan = PartPlan.of(file_record, self.settings.upload_part_size_bytes)
+        recorded = {int(part.get("partNumber") or 0) for part in file_record.get("parts") or []}
+        next_part = 1
+        while next_part in recorded and next_part <= plan.part_count:
+            next_part += 1
+        if next_part > plan.part_count:
+            return
+        working = {**upload, "files": [file_record]}
+        file_id = str(file_record["fileId"])
+        too_large = AppError(
+            f"The source of the {file_record.get('kind')} is larger than its declared {plan.size_bytes} bytes.",
+            status_code=409,
+        )
+
+        async def store(body: bytes) -> None:
+            nonlocal next_part
+            await self.put_part(working, file_id, next_part, body)
+            await on_progress(file_record)
+            next_part += 1
+
+        # The last part is held back until the source ends, so a source longer
+        # than declared never leaves a ledger that looks complete.
+        buffer = bytearray()
+        async for chunk in open_source((next_part - 1) * plan.part_size_bytes):
+            buffer.extend(chunk)
+            while next_part < plan.part_count and len(buffer) >= plan.part_size_bytes:
+                body = bytes(buffer[: plan.part_size_bytes])
+                del buffer[: plan.part_size_bytes]
+                await store(body)
+            if next_part == plan.part_count and len(buffer) > (plan.length_of(next_part) or 0):
+                raise too_large
+        if next_part == plan.part_count and len(buffer) == plan.length_of(next_part):
+            await store(bytes(buffer))
+            return
+        raise AppError(
+            f"The source of the {file_record.get('kind')} ended early: the file was not fully received.",
+            status_code=502,
+        )
 
     async def complete_file(self, upload: dict[str, Any], file_record: dict[str, Any]) -> dict[str, Any]:
         if file_record.get("status") == UploadStatus.COMMITTED and file_record.get("storageRef"):
