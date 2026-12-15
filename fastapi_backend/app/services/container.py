@@ -473,7 +473,7 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         preprocessor=preprocessor,
         preferences=preferences,
         transcription=transcription,
-        stitcher=RecordingStitcher(active_settings, sessions, storage, media, videos, jobs),
+        stitcher=RecordingStitcher(active_settings, sessions, storage, media, videos, jobs, orm_database),
     )
     # Built before ClipService because a repeat assessment of a clip re-runs
     # the child session that already exists rather than creating a second one,

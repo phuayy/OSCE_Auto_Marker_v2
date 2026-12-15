@@ -123,7 +123,9 @@ class Rig:
         self.storage = FakeStorage(tmp_path / "objects")
         self.videos = FakeVideos()
         self.media = media or FakeMedia()
-        self.stitcher = RecordingStitcher(self.settings, self.sessions, self.storage, self.media, self.videos, self.jobs)
+        self.stitcher = RecordingStitcher(
+            self.settings, self.sessions, self.storage, self.media, self.videos, self.jobs, self.jobs.repository.database
+        )
         self.stitch_job: dict[str, Any] = {}
 
     async def session(self, *, workflow: str = "standard", contents=(b"aaa", b"bb", b"c")) -> str:
@@ -264,6 +266,54 @@ def test_a_crash_between_the_two_writes_only_finishes_the_cleanup(tmp_path) -> N
         assert sorted(j["taskType"] for j in rig.started) == [TaskType.PREPARE_MEDIA, TaskType.PROCESS_SESSION]
         jobs = await rig.jobs.repository.list_for_session("s1")
         assert sorted(j["taskType"] for j in jobs).count(TaskType.PROCESS_SESSION) == 1
+
+    run(scenario())
+
+
+def test_a_retry_never_requeues_a_successor_that_already_ran(tmp_path) -> None:
+    """After a crash between the writes, a restart's recovery may run the
+    successors before the join's retry: the retry starts only what is still
+    queued, and a finished run is not queued again."""
+
+    async def scenario() -> None:
+        rig = Rig(tmp_path)
+        sid = await rig.session()
+        rig.storage.fail_delete = True
+        with pytest.raises(OSError):
+            await rig.stitcher.stitch_session(sid, {"autoProcess": True})
+        jobs = {j["taskType"]: j for j in await rig.jobs.repository.list_for_session("s1")}
+        claim = await rig.jobs.repository.claim_queued(jobs[TaskType.PROCESS_SESSION]["id"], "w1")
+        await rig.jobs.repository.mark_succeeded(jobs[TaskType.PROCESS_SESSION]["id"], lease=claim.lease)
+
+        rig.storage.fail_delete = False
+        await rig.stitcher.stitch_session(sid, {"autoProcess": True})
+
+        assert [j["taskType"] for j in rig.started] == [TaskType.PREPARE_MEDIA]
+        after = {j["taskType"]: j for j in await rig.jobs.repository.list_for_session("s1")}
+        assert after[TaskType.PROCESS_SESSION]["status"] == "succeeded"
+
+    run(scenario())
+
+
+def test_a_joined_video_the_session_never_recorded_is_deleted(tmp_path) -> None:
+    """If (a) cannot land — the session was deleted during the join, another
+    job occupies it — nothing would ever point at the stored join, so it goes."""
+
+    async def scenario() -> None:
+        rig = Rig(tmp_path)
+        sid = await rig.session()
+
+        async def refuse(*_args, **_kwargs):
+            raise AppError("Another job is running on this session.", status_code=409)
+
+        rig.stitcher._queue_follow_on = refuse  # type: ignore[method-assign]
+        with pytest.raises(AppError):
+            await rig.stitcher.stitch_session(sid, {})
+
+        assert rig.storage.deleted == ["s1-video-joined.mp4"]
+        row = rig.row()
+        assert row["files"]["video"] is None and len(row["files"]["videoParts"]) == 3
+        assert row["pipeline"]["steps"]["stitching"]["status"] == "failed"
 
     run(scenario())
 

@@ -56,8 +56,20 @@ test('ids continue past the highest one after a removal', () => {
   const two = removePart(three, 'part-2');
   const { items } = addParts([file('d.mp4', MB, 9)], limits, two);
   assert.deepEqual(items.map((i) => i.id), ['part-1', 'part-3', 'part-4']);
-  const afterTail = addParts([file('e.mp4', MB, 10)], limits, removePart(items, 'part-4')).items;
-  assert.equal(afterTail.at(-1).id, 'part-4');
+});
+
+test('a caller that passes nextSerial back never sees an id reused for another file', () => {
+  // The dashboard keys each part's container details by id; reusing a removed
+  // tail's id would hand its duration and codec to the next file dropped.
+  const first = addParts([file('a.mp4', MB, 1), file('b.mp4', MB, 2)], limits);
+  assert.equal(first.nextSerial, 3);
+  const withoutTail = removePart(first.items, 'part-2');
+  const second = addParts([file('c.mp4', MB, 3)], limits, withoutTail, { nextSerial: first.nextSerial });
+  assert.deepEqual(second.items.map((i) => i.id), ['part-1', 'part-3']);
+  assert.equal(second.nextSerial, 4);
+  // A rejected file takes no id.
+  const third = addParts([file('c.mp4', MB, 3)], limits, second.items, { nextSerial: second.nextSerial });
+  assert.equal(third.nextSerial, 4);
 });
 
 test('no files, or null, adds nothing', () => {

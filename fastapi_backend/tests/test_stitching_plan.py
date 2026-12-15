@@ -130,6 +130,19 @@ def test_target_is_even_the_fastest_rate_and_capped() -> None:
     assert (plan.target.width, plan.target.height, plan.target.frame_rate) == (642, 362, 60.0)
 
 
+def test_target_is_scaled_down_to_the_height_bound_and_never_up() -> None:
+    gopro = part("B.mp4", video=replace(VIDEO, width=5312, height=2988, extradata_hash="x"))
+    plan = plan_stitch([part(), gopro], max_height=720)
+    assert (plan.target.width, plan.target.height) == (1280, 720)
+    assert plan_stitch([part(), gopro], max_height=0).target.height == 2988
+    small = part("B.mp4", video=replace(VIDEO, width=640, height=360, extradata_hash="x"))
+    assert (plan_stitch([part(video=replace(VIDEO, width=640, height=360)), small], max_height=720).target.height) == 360
+    # An odd scaled width is made even.
+    upright = part("B.mp4", video=replace(VIDEO, width=1080, height=1920, extradata_hash="x"))
+    target = plan_stitch([part(video=replace(VIDEO, width=1080, height=1920)), upright], max_height=721).target
+    assert target.width % 2 == 0 and target.height % 2 == 0
+
+
 def test_target_frame_rate_defaults_to_30_when_unknown() -> None:
     unknown = replace(VIDEO, frame_rate="0/0", extradata_hash="x")
     assert plan_stitch([part(video=unknown), part("B.mp4", video=replace(unknown, width=640))]).target.frame_rate == 30.0

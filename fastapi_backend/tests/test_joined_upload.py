@@ -10,12 +10,15 @@ test lets assembly dispatch.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 
 import pytest
 from pydantic import ValidationError
+from sqlalchemy import update
 
 from app.core.exceptions import AppError
 from app.core.rate_limit import FixedWindowRateLimiter
+from app.database.models import SessionRecord
 from app.domain.actors import Actor
 from app.domain.enums import TaskType, UploadStatus
 from app.domain.stitching import MAX_STITCH_PARTS
@@ -24,7 +27,7 @@ from app.schemas.uploads import CompleteUploadRequest, InitiateUploadRequest
 from app.services.container import create_container
 from tests.fixtures.local_upload import PDF, committed_files, settled, stub_ffprobe
 from tests.test_routes import build_test_client
-from tests.test_session_maintenance import _init, _settings
+from tests.test_session_maintenance import _init, _settings, _settings_with_retention
 
 PARTS = [b"a" * 40, b"b" * 25, b"c" * 33]
 
@@ -326,6 +329,108 @@ def test_deleting_a_joined_session_removes_every_part_object(tmp_path) -> None:
         await container.session_maintenance.delete_session(session_id)
         # The case study is a shared rubric asset and stays.
         assert [p.name for p in committed_files(container)] == ["case.pdf"]
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
+async def _failed_join(container) -> str:
+    """An assembled joined upload whose stitch job then failed for good."""
+    upload_id, session_id = await _joined_upload(container)
+    await container.async_uploads.complete(upload_id, CompleteUploadRequest())
+    await settled(container, session_id)
+    (stitch,) = await container.jobs.repository.list_for_session(session_id)
+    claim = await container.jobs.repository.claim_queued(stitch["id"], "w1")
+    await container.jobs.repository.mark_failed(stitch["id"], "Part 2 is not a video.", lease=claim.lease)
+
+    def fail(current):
+        current["status"] = "failed"
+        current["error"] = "Part 2 is not a video."
+
+    await container.sessions.update(session_id, fail)
+    return session_id
+
+
+async def _age(container, session_id: str) -> None:
+    async with container.orm_database.unit_of_work() as db:
+        await db.execute(
+            update(SessionRecord).where(SessionRecord.id == session_id).values(created_at=datetime(2020, 1, 1))
+        )
+
+
+def test_a_failed_join_can_be_re_run(tmp_path) -> None:
+    async def _run() -> None:
+        container = await _container(tmp_path)
+        session_id = await _failed_join(container)
+
+        async def no_dispatch(_job):
+            return None
+
+        container.jobs._dispatch = no_dispatch  # the join itself is tested elsewhere
+        await container.session_maintenance.rerun_session(session_id)
+
+        assert (await container.sessions.read(session_id))["status"] == "queued"
+        jobs = await container.jobs.repository.list_for_session(session_id)
+        active = [j for j in jobs if j["status"] == "queued"]
+        assert [j["taskType"] for j in active] == [TaskType.STITCH_RECORDING]
+        assert active[0]["payload"]["autoProcess"] is True
+        assert active[0]["payload"]["uploadId"]
+        # The parts are what the join reads; a re-run never deletes them.
+        assert len(committed_files(container)) == 4
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_retention_purges_the_parts_of_a_join_that_never_finished(tmp_path) -> None:
+    async def _run() -> None:
+        container = create_container(_settings_with_retention(tmp_path, retention_days=30))
+        await _init(container)
+        stub_ffprobe(container)
+
+        async def no_dispatch(_job):
+            return None
+
+        container.jobs.start_job = no_dispatch
+        session_id = await _failed_join(container)
+
+        await _age(container, session_id)
+
+        assert await container.session_maintenance.run_video_retention_sweep() == 1
+        assert [p.name for p in committed_files(container)] == ["case.pdf"]
+        files = (await container.sessions.read(session_id))["files"]
+        assert "videoParts" not in files and files["videoPartsPurgedAt"]
+        # Nothing is left to join, so a re-run is refused rather than queued.
+        with pytest.raises(AppError):
+            await container.session_maintenance.rerun_session(session_id)
+        assert await container.session_maintenance.run_video_retention_sweep() == 0
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_retention_leaves_the_parts_of_a_join_still_waiting_to_run(tmp_path) -> None:
+    async def _run() -> None:
+        container = create_container(_settings_with_retention(tmp_path, retention_days=30))
+        await _init(container)
+        stub_ffprobe(container)
+
+        async def no_dispatch(_job):
+            return None
+
+        container.jobs.start_job = no_dispatch
+        upload_id, session_id = await _joined_upload(container)
+        await container.async_uploads.complete(upload_id, CompleteUploadRequest())
+        await settled(container, session_id)
+
+        def settle(current):
+            current["status"] = "failed"  # the record no longer says in flight; the job row still does
+
+        await container.sessions.update(session_id, settle)
+        await _age(container, session_id)
+
+        assert await container.session_maintenance.run_video_retention_sweep() == 0
+        assert len(committed_files(container)) == 4
         await container.shutdown()
 
     asyncio.run(_run())

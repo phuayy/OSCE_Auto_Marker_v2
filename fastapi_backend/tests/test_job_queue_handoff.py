@@ -89,21 +89,81 @@ def test_the_exception_covers_only_the_named_task_type(tmp_path) -> None:
     asyncio.run(scenario())
 
 
-def test_a_finished_job_the_session_no_longer_points_at_is_not_mirrored(tmp_path) -> None:
+JOINED = {"files": {"video": {"fileName": "joined.mp4", "stitch": {"method": "copy"}}}}
+
+
+@pytest.mark.parametrize("status", ["queued", "running", "succeeded", "cancelled"])
+def test_once_handed_on_the_stitch_job_never_takes_the_session_back(tmp_path, status) -> None:
+    """A retry, or a manual rerun, of a join that is already the session's video
+    must not pull the session (status or job record) back from its successor."""
+
     async def scenario() -> None:
         service, sessions = _service(tmp_path)
         await service.repository.initialize()
-        sessions.rows["s1"] = {"id": "s1", "status": "queued"}
+        sessions.rows["s1"] = {"id": "s1", "status": "queued", **copy.deepcopy(JOINED)}
         stitch = await service.enqueue("s1", TaskType.STITCH_RECORDING, {}, auto_start=False)
         successor = await service.enqueue(
             "s1", TaskType.PROCESS_SESSION, {}, auto_start=False, handoff_from=TaskType.STITCH_RECORDING
         )
-        # The handler's write: the successor's record replaces the stitch job's.
         sessions.rows["s1"]["job"] = service.public_job(successor)
 
-        await service._sync_session_job({**stitch, "status": "succeeded"})
+        await service._sync_session_job({**stitch, "status": status})
 
         assert sessions.rows["s1"]["job"]["id"] == successor["id"]
+        assert sessions.rows["s1"]["status"] == "queued"
+
+    asyncio.run(scenario())
+
+
+def test_handed_on_without_a_successor_keeps_only_its_own_record_current(tmp_path) -> None:
+    """``autoProcess`` off: the stitch job stays ``session.job``, and its rerun
+    refreshes that record without moving an ``uploaded`` session in flight."""
+
+    async def scenario() -> None:
+        service, sessions = _service(tmp_path)
+        await service.repository.initialize()
+        sessions.rows["s1"] = {"id": "s1", "status": "uploaded", **copy.deepcopy(JOINED)}
+        stitch = await service.enqueue("s1", TaskType.STITCH_RECORDING, {}, auto_start=False)
+        sessions.rows["s1"]["job"] = service.public_job(stitch)
+
+        for status in ("running", "succeeded"):
+            await service._sync_session_job({**stitch, "status": status})
+            assert sessions.rows["s1"]["job"]["status"] == status
+            assert sessions.rows["s1"]["status"] == "uploaded"
+
+    asyncio.run(scenario())
+
+
+def test_a_failure_after_the_hand_off_does_not_fail_the_session(tmp_path) -> None:
+    async def scenario() -> None:
+        service, sessions = _service(tmp_path)
+        sessions.rows["s1"] = {"id": "s1", "status": "queued", **copy.deepcopy(JOINED)}
+        error = AppError("bucket unreachable", status_code=503)
+
+        await service._fail_session("s1", error, "bucket unreachable", task_type=TaskType.STITCH_RECORDING)
+        assert sessions.rows["s1"]["status"] == "queued"
+
+        # Before the hand-off the join's failure is the session's.
+        sessions.rows["s1"]["files"] = {"video": None, "videoParts": [{"fileName": "a.mp4"}]}
+        await service._fail_session("s1", error, "bucket unreachable", task_type=TaskType.STITCH_RECORDING)
+        assert sessions.rows["s1"]["status"] == "failed"
+
+    asyncio.run(scenario())
+
+
+def test_a_cancelled_job_the_session_no_longer_points_at_is_not_mirrored(tmp_path) -> None:
+    async def scenario() -> None:
+        service, sessions = _service(tmp_path)
+        await service.repository.initialize()
+        sessions.rows["s1"] = {"id": "s1", "status": "queued"}
+        older = await service.enqueue("s1", TaskType.PROCESS_SESSION, {}, auto_start=False)
+        await service.repository.mark_cancelled(older["id"], "cancelled")
+        newer = await service.enqueue("s1", TaskType.PROCESS_SESSION, {}, auto_start=False)
+        sessions.rows["s1"]["job"] = service.public_job(newer)
+
+        await service._sync_session_job({**older, "status": "cancelled"})
+
+        assert sessions.rows["s1"]["job"]["id"] == newer["id"]
         assert sessions.rows["s1"]["status"] == "queued"
 
     asyncio.run(scenario())

@@ -232,27 +232,31 @@ def _differences(first: PartFacts, part: PartFacts) -> list[str]:
     return differences
 
 
-def reencode_target(parts: Sequence[PartFacts]) -> ReencodeTarget:
+def reencode_target(parts: Sequence[PartFacts], *, max_height: int = 0) -> ReencodeTarget:
     """The frame every part is fitted into: the largest display frame by area
-    (nothing is cropped, smaller parts are padded), even because the encoder
-    needs it, at the fastest part's frame rate."""
-    biggest = max((part.video.display_size for part in parts), key=lambda size: size[0] * size[1])
+    (nothing is cropped, smaller parts are padded), scaled down to
+    ``max_height`` when it is taller (0 = no bound; never scaled up), even
+    because the encoder needs it, at the fastest part's frame rate."""
+    width, height = max((part.video.display_size for part in parts), key=lambda size: size[0] * size[1])
+    if 0 < max_height < height:
+        width, height = round(width * max_height / height), max_height
     rates = [rate for part in parts if (rate := frame_rate_value(part.video.frame_rate))]
     return ReencodeTarget(
-        width=biggest[0] + biggest[0] % 2,
-        height=biggest[1] + biggest[1] % 2,
+        width=width + width % 2,
+        height=height + height % 2,
         frame_rate=min(max(rates), MAX_TARGET_FRAME_RATE) if rates else DEFAULT_TARGET_FRAME_RATE,
     )
 
 
-def plan_stitch(parts: Sequence[PartFacts]) -> StitchPlan:
+def plan_stitch(parts: Sequence[PartFacts], *, max_height: int = 0) -> StitchPlan:
     """Copy when every part decodes with the first part's header and its
     container can be copied; otherwise re-encode, with the reasons in words.
 
     A set of parts that are all silent is joined like any other (a copy has no
     audio to map, a re-encode writes a video-only file); sound in only some of
     them is a difference, because the output cannot have a track that starts
-    halfway through.
+    halfway through. ``max_height`` bounds a re-encode's frame (see
+    ``reencode_target``).
     """
     if len(parts) < 2:
         raise ValueError("Joining needs at least two parts.")
@@ -264,7 +268,7 @@ def plan_stitch(parts: Sequence[PartFacts]) -> StitchPlan:
         reasons.append(f"Part 1 ({first.name}) is in a file type that cannot be joined without re-encoding.")
     if not reasons:
         return StitchPlan(StitchMethod.COPY, (), None)
-    return StitchPlan(StitchMethod.REENCODE, tuple(dict.fromkeys(reasons)), reencode_target(parts))
+    return StitchPlan(StitchMethod.REENCODE, tuple(dict.fromkeys(reasons)), reencode_target(parts, max_height=max_height))
 
 
 def join_offsets(durations: Sequence[float]) -> list[float]:

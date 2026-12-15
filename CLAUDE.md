@@ -85,7 +85,7 @@ OSCE-AI-FYP/
 │   │   ├── googleDrive.js      # Drive link parser (twin of domain/drive_reference.py), Drive file -> upload file, resolve helper (pure)
 │   │   ├── googleAuth.js       # Google sign-in token cache (pure) + GIS / Drive Picker loaders (DOM)
 │   │   ├── batchUpload.js      # Batch upload queue: planBatch / runBatch / resetFailed / summarizeBatch (pure, DI; reserves one allowance, 2 recordings at a time, waits out the in-flight 429)
-│   │   ├── joinedRecordings.js # Ordered parts of a joined upload: add / move / remove, the part cap, why Start is blocked (pure)
+│   │   ├── joinedRecordings.js # Ordered parts of a joined upload: add / move / remove (ids never reused), the part cap, why Start is blocked (pure)
 │   │   ├── useJoinedRecordings.js # React binding for that list, so the form keeps the order the user chose
 │   │   ├── stitchSummary.js    # files.video.stitch -> the workspace note's lines (pure)
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
@@ -847,34 +847,52 @@ without audio, the HDR tone-map and the sample-timed audio filter where
 `browser_media` already applies them, and the playback encoder
 (`EncoderSelector`) with 2 s keyframes and `faststart` — so the result is
 browser-playable and `prepare_media` reports it `direct` rather than making a
-second copy. `plan_stitch` records *why* it re-encodes (`reasons`), shown in the
-workspace. Either way the joined length must match the sum of the parts
-(`joined_duration_problem`); a copy that fails it falls through to the
-re-encode, and a re-encode that fails it is a non-retryable 422. A part with no
-readable length is refused before anything runs.
+second copy. The frame is bounded by `PLAYBACK_COPY_MAX_HEIGHT` (scaled down,
+never up), and a re-encode on a GPU encoder that fails is made again with
+libx264, the browser-copy ladder's rule. `plan_stitch` records *why* it
+re-encodes (`reasons`), shown in the workspace. Either way the joined length
+must match the sum of the parts (`joined_duration_problem`); a copy that fails
+it falls through to the re-encode, and a libx264 re-encode that fails it is a
+non-retryable 422. A part with no readable length is refused before anything
+runs.
 
-**The hand-off is two writes, and each is safe to repeat.** The first publishes
-the joined object (`store_object`), sets `files.video` with its `stitch`
-record (`method`, `reasons`, `parts[]` with each part's original name, offset
-and length; exposed by `public_session`, read by `lib/stitchSummary.js`), and
-queues the successors through `queue_follow_on_jobs`
-([ingest_followon.py](fastapi_backend/app/services/ingest_followon.py), the same
-helper upload assembly uses), moving `session.job` to the workflow's job in the
-same write. The part objects are deleted next, then `files.videoParts` is
-removed, and only then are the successors started. A retry that finds the
-video already joined only finishes what is left (deletes the remaining parts
-and starts the successors it queued); with the parts already gone it does
-nothing. It never re-queues, because the queue's own recovery dispatches a queued
-successor and requeuing a finished one would re-run the session. Two queue
+**The hand-off is two writes, and each is safe to repeat.** (a) is one
+transaction: the `source_videos` row, the successors queued through
+`queue_follow_on_jobs` ([ingest_followon.py](fastapi_backend/app/services/ingest_followon.py),
+the same helper upload assembly uses), and the session write that sets
+`files.video` with its `stitch` record (`method`, `reasons`, `parts[]` with
+each part's original name, offset and length; exposed by `public_session`, read
+by `lib/stitchSummary.js`) and moves `session.job` to the workflow's job. So no
+successor ever waits in the queue for a video the session does not have, and a
+joined object that (a) did not record (the session deleted during the join, a
+cancel) is deleted at once rather than left with nothing pointing at it. The
+part objects are deleted next, then (b) removes `files.videoParts`, and only
+then are the successors started. A retry that finds the video already joined
+only finishes what is left — deletes the remaining parts and starts the
+successors still `queued` in the job rows — and never queues again, because a
+successor the queue's own recovery already ran would be requeued and run twice.
+
+**Once handed on, the join no longer speaks for the session.**
+`JobTaskSpec.handed_on` (`join_recorded`: `files.video.stitch` is set) makes
+the queue mirror nothing of a `stitch_recording` job onto `session.status`
+after the hand-off, refresh `session.job` only while it is still the session's
+job (with `autoProcess` off it is), and never fail the session for it. Without
+that, a retry of the clean-up, or a manual rerun of the finished job, flipped
+the session back to `processing` with nothing left to move it. Two more queue
 rules make a job able to enqueue its own successor: `enqueue(...,
 handoff_from=TaskType.STITCH_RECORDING)` excuses the running stitch job from
-`ensure_session_unoccupied`, and `_sync_session_job` does not mirror a
-succeeded job the session no longer points at (as it already did for a
-cancelled one), so the stitch job finishing cannot overwrite the successor's
-`session.job`. Re-run of a session whose parts were never joined re-runs the
-join (`_task_type_for`); deleting it deletes the parts. `STITCHING` is the
-first entry of `PIPELINE_STEP_ORDER`, and the card's gauge reads "Joining
-recordings" on its own span between `queued` and the workflow's first step.
+`ensure_session_unoccupied`, and nothing else is excused.
+
+A session whose join failed is re-run as the join (`awaiting_join` in
+[domain/sessions.py](fastapi_backend/app/domain/sessions.py): parts, no video;
+`_task_type_for` and `_ready_to_start` read it), with `autoProcess` on.
+Deleting it deletes the parts. The video-retention sweep purges them too
+(`_purge_unjoined_parts`): it checks the job rows, claims the parts with
+`files.videoPartsPurgedAt` in a write that refuses a session in use (from then
+on `awaiting_join` is false, so no join can be queued), deletes the objects and
+drops the records. `STITCHING` is the first entry of `PIPELINE_STEP_ORDER`, and
+the card's gauge reads "Joining recordings" on its own span between `queued`
+and the workflow's first step.
 
 **Many recordings: limits and batches.** `GET /api/uploads/limits` (any signed-in
 user) publishes what the server will accept — `maxVideoBytes`, `maxPdfBytes`,

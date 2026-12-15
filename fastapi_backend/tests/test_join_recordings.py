@@ -16,7 +16,7 @@ from app.core.config import Settings
 from app.core.exceptions import AppError, is_retryable_failure
 from app.core.process import CommandRunner
 from app.core.resources import ResourceLease
-from app.domain.enums import StitchMethod
+from app.domain.enums import PlaybackEncoder, StitchMethod
 from app.pipeline.media import COPY_JOIN_FAILED_REASON, JOIN_FAILED_MESSAGE, MediaPipeline
 
 needs_ffmpeg = pytest.mark.skipif(
@@ -41,8 +41,9 @@ def make_part(path: Path, *, size: str = "320x240", rate: int = 25, codec: str =
     return path
 
 
-def make_pipeline(tmp_path: Path) -> MediaPipeline:
-    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", playback_encoder="libx264")
+def make_pipeline(tmp_path: Path, **settings_overrides: Any) -> MediaPipeline:
+    settings = Settings(root_dir=tmp_path, backend_root=tmp_path, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
+                        playback_encoder="libx264", **settings_overrides)
     return MediaPipeline(settings, CommandRunner(cwd=tmp_path), events=None, auth=None, gpu=ResourceLease.unbounded())  # type: ignore[arg-type]
 
 
@@ -223,3 +224,40 @@ def test_an_unreadable_part_is_named_as_the_person_named_it(tmp_path: Path) -> N
     with pytest.raises(AppError) as failure:
         asyncio.run(make_pipeline(tmp_path).probe_part_facts(broken, name="GX020123.MP4"))
     assert failure.value.message.startswith("GX020123.MP4:")
+
+
+def test_a_gpu_encoder_that_fails_is_retried_with_libx264(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NVENC refuses frames past its size limit (and fails on a bad driver);
+    that costs an attempt, as in the browser-copy ladder, not the join."""
+    a = make_part(tmp_path / "a.mp4")
+    b = make_part(tmp_path / "b.mp4", size="640x360")
+    media = make_pipeline(tmp_path)
+    tried: list[str] = []
+    original = MediaPipeline._join_by_reencode
+
+    async def nvenc_then_real(self: MediaPipeline, parts, facts, output_dir, plan, encoder, *rest):
+        tried.append(str(encoder))
+        if encoder is PlaybackEncoder.H264_NVENC:
+            raise RuntimeError("simulated: frame dimension exceeds the encoder's limit")
+        return await original(self, parts, facts, output_dir, plan, encoder, *rest)
+
+    async def resolve() -> PlaybackEncoder:
+        return PlaybackEncoder.H264_NVENC
+
+    monkeypatch.setattr(MediaPipeline, "_join_by_reencode", nvenc_then_real)
+    monkeypatch.setattr(media.encoders, "resolve", resolve)
+    facts = [asyncio.run(media.probe_part_facts(part)) for part in (a, b)]
+    joined = asyncio.run(media.join_recordings([a, b], facts, tmp_path / "out"))
+
+    assert tried == [PlaybackEncoder.H264_NVENC, PlaybackEncoder.LIBX264]
+    assert joined.method is StitchMethod.REENCODE and joined.path.is_file()
+
+
+def test_a_reencode_is_bounded_by_the_playback_height(tmp_path: Path) -> None:
+    a = make_part(tmp_path / "a.mp4", size="320x240")
+    b = make_part(tmp_path / "b.mp4", size="1280x720")
+    media = make_pipeline(tmp_path, playback_copy_max_height=360)
+    facts = [asyncio.run(media.probe_part_facts(part)) for part in (a, b)]
+    joined = asyncio.run(media.join_recordings([a, b], facts, tmp_path / "out"))
+    video = next(s for s in probe(joined.path)["streams"] if s["codec_type"] == "video")
+    assert (video["width"], video["height"]) == (640, 360)

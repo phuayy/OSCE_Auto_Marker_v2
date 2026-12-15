@@ -38,6 +38,7 @@ from app.services.job_tasks import (
     queue_owns_session_status,
     session_busy_message,
     task_abandon,
+    task_handed_on,
     task_lane,
 )
 from app.services.media_preparation import CANCELLED_MESSAGE, INTERRUPTED_MESSAGE
@@ -913,7 +914,7 @@ class JobQueueService:
             await self._sync_session_job(failed)
             error = AppError(message, status_code=500, retryable=False)
             if queue_owns_session_status(exhausted_type):
-                await self._fail_session(exhausted_session, error, message)
+                await self._fail_session(exhausted_session, error, message, task_type=exhausted_type)
             else:
                 await self._abandon_task_record(exhausted_session, exhausted_type, message)
             if raise_on_error:
@@ -1047,7 +1048,7 @@ class JobQueueService:
             )
             await self._sync_session_job(failed)
             if queue_owns_session_status(task_type):
-                await self._fail_session(session_id, error, message)
+                await self._fail_session(session_id, error, message, task_type=task_type)
             if raise_on_error:
                 raise FinalJobFailure(message) from error
             return JobRunResult(job=failed, error=error)
@@ -1174,13 +1175,36 @@ class JobQueueService:
             except Exception:
                 logger.exception("Stale-job reaper scan failed; will retry on the next interval.")
 
-    async def _fail_session(self, session_id: str, error: Exception, message: str) -> None:
-        """Put a session into its terminal failed state for a failed job."""
+    async def _fail_session(
+        self, session_id: str, error: Exception, message: str, *, task_type: str | None = None
+    ) -> None:
+        """Put a session into its terminal failed state for a failed job.
+
+        Not when ``task_type`` already handed the session on (``JobTaskSpec.handed_on``):
+        its successors own the session, and one of them may be queued. A read
+        is enough to judge that, because handing on is one-way — once the
+        session says so, no later write makes it untrue.
+        """
+        if task_type is not None and await self._has_handed_on(session_id, task_type):
+            logger.warning(
+                "Job %s of session %s failed after handing the session on; the session is left to its successors: %s",
+                task_type,
+                session_id,
+                message,
+                extra=log_context(session_id, "job_failure"),
+            )
+            return
         if self.pipeline is not None:
             await self.pipeline.mark_session_failed(session_id, error)
             return
         await self.sessions.update(session_id, lambda session: fail_session(session, message))
         await self.events.publish(session_id, "status", {"code": JobStatus.FAILED, "message": message})
+
+    async def _has_handed_on(self, session_id: str, task_type: str) -> bool:
+        try:
+            return task_handed_on(task_type, await self.sessions.read(session_id))
+        except FileNotFoundError:
+            return False
 
     async def _sync_session_job(self, job: dict[str, Any]) -> None:
         """Mirror the job row onto its session — through ``update``, because the
@@ -1204,14 +1228,17 @@ class JobQueueService:
 
         def mutate(session: dict[str, Any]) -> Any:
             current_job_id = (session.get("job") or {}).get("id")
-            if job_status in {JobStatus.CANCELLED, JobStatus.SUCCEEDED} and current_job_id not in (
-                None,
-                public_job["id"],
-            ):
+            if task_handed_on(task_type, session):
+                # The job handed the session on (``stitch_recording``): its
+                # retry or rerun only keeps its own record current, and never
+                # moves the status its successors own.
+                if current_job_id != public_job["id"]:
+                    return False
+                session["job"] = public_job
+                return None
+            if job_status == JobStatus.CANCELLED and current_job_id not in (None, public_job["id"]):
                 # A newer run owns the session now; the old job's cancellation
-                # must neither displace its record nor end it, and a job that
-                # handed its session on (``stitch_recording``) finishing after
-                # its successor was recorded must not take the record back.
+                # must neither displace its record nor end it.
                 return False
             session["job"] = public_job
             if not owns_status:

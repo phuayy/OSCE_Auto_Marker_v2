@@ -23,6 +23,9 @@ export function useJoinedRecordings({ enabled }) {
   // read for the summary and the advisory; a part it cannot read has no entry.
   const [infos, setInfos] = useState({});
   const requested = useRef(new Set());
+  // Ids are never reused within the hook's life: `infos` and `requested` are
+  // keyed by them, and a removed part's details must not reach a new file.
+  const nextSerial = useRef(1);
 
   useEffect(() => {
     if (!enabled || limits) return undefined;
@@ -47,7 +50,8 @@ export function useJoinedRecordings({ enabled }) {
 
   const addFiles = useCallback(
     (files) => {
-      const planned = addParts(files, limits, items);
+      const planned = addParts(files, limits, items, { nextSerial: nextSerial.current });
+      nextSerial.current = planned.nextSerial;
       setItems(planned.items);
       setRejected(planned.rejected);
     },

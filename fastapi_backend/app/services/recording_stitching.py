@@ -12,15 +12,18 @@ the joined file.
 
 **Two writes, so a crash is only ever finished, never joined again.**
 
-* (a) one mutator makes the joined video the session's own — ``files.video``
-  with its ``stitch`` record, the step completed, the status and ``job`` of the
-  hand-off. From then on ``files.video.stitch`` says the join is done.
+* (a) one transaction queues the successors and makes the joined video the
+  session's own — ``files.video`` with its ``stitch`` record, the step
+  completed, the status and ``job`` of the hand-off. Either all of it lands or
+  none does: successors never wait in the queue for a video the session does
+  not have yet, and a joined object (a) did not record is deleted at once.
 * the part objects are deleted, then (b) ``files.videoParts`` is removed.
 
 A retry that finds ``files.video.stitch`` therefore only finishes the cleanup
-and the hand-off (the successors are queued by ``enqueue``, which is idempotent)
-and never re-joins. The successors are started last, after both writes, as the
-upload's assembly does.
+and starts the successors (a) queued, and never joins or queues again. The
+successors are started last, after both writes, as the upload's assembly does.
+From (a) on the queue no longer speaks for this job on the session
+(``JobTaskSpec.handed_on``), so its retries cannot take the session back.
 """
 
 from __future__ import annotations
@@ -38,9 +41,12 @@ from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
+from app.database.orm import OrmDatabase
 from app.domain.case_study import committed_file_meta
 from app.domain.enums import PipelineStep, StepStatus, TaskType
+from app.domain.jobs import JobStatus
 from app.domain.session_lifecycle import record_progress, set_step_state
+from app.domain.sessions import join_recorded, task_type_for_workflow
 from app.domain.stitching import join_offsets
 from app.pipeline.media import MediaPipeline
 from app.repositories.video_repository import VideoRepository
@@ -112,8 +118,10 @@ class RecordingStitcher:
         media: MediaPipeline,
         videos: VideoRepository,
         jobs: JobQueueService,
+        database: OrmDatabase,
     ) -> None:
         self.settings = settings
+        self.database = database
         self.sessions = sessions
         self.storage = storage
         self.media = media
@@ -124,15 +132,13 @@ class RecordingStitcher:
         session = await self.sessions.read(session_id)
         files = session.get("files") or {}
         parts = list(files.get("videoParts") or [])
-        if (files.get("video") or {}).get("stitch"):
-            # The join is already the session's video; only (b) and the
-            # hand-off are left (see the module docstring). With (b) done too,
-            # nothing is: successors a crash left queued but unstarted are
-            # dispatched by the queue's own recovery, and queuing them again
-            # here would rerun a session they have already finished.
+        if join_recorded(session):
+            # The join is already the session's video and (a) queued its
+            # successors; only (b) and starting them are left. With (b) done
+            # too, nothing is: the successors were started after it.
             if parts:
                 await self._release_parts(session_id, parts)
-                await self._start(await self._queue_follow_on(session, payload))
+                await self._start_queued_successors(session)
             return
         if not parts:
             raise AppError(NO_RECORDINGS_MESSAGE, status_code=422)
@@ -148,12 +154,17 @@ class RecordingStitcher:
         # Outside the try: the step is completed by now, and a failure here is
         # a retry that finishes the cleanup, not a failed join.
         await self._release_parts(session_id, parts)
-        await self._start(follow_on)
-
-    async def _start(self, follow_on: FollowOnJobs) -> None:
-        """Successors start only once both writes are durable."""
         for job in follow_on.to_start:
             await self.jobs.start_job(job)
+
+    async def _start_queued_successors(self, session: dict[str, Any]) -> None:
+        """Start the jobs (a) queued and nobody has started yet. Read from the
+        job rows rather than queued again: a successor that already ran must
+        not be requeued, which would run the session a second time."""
+        successors = {TaskType.PREPARE_MEDIA, task_type_for_workflow(session.get("workflow"))}
+        for job in await self.jobs.list_jobs(str(session["id"])):
+            if job.get("taskType") in successors and job.get("status") == JobStatus.QUEUED:
+                await self.jobs.start_job(job)
 
     async def _join_and_adopt(
         self, session: dict[str, Any], payload: dict[str, Any], parts: list[dict[str, Any]], work_dir: Path,
@@ -176,20 +187,8 @@ class RecordingStitcher:
             paths, facts, work_dir, on_progress=self._progress_writer(session_id)
         )
 
-        safe_name = f"joined{joined.path.suffix}"
-        original_name = f"{Path(str(parts[0].get('originalName') or 'recording')).stem} (joined){joined.path.suffix}"
-        ref = await self.storage.store_object(
-            session_id=session_id,
-            kind="video",
-            safe_name=safe_name,
-            source_path=joined.path,
-            mime_type=mimetypes.guess_type(safe_name)[0] or "application/octet-stream",
-        )
-        await self.videos.save(session_id, ref, original_name=original_name, safe_name=safe_name)
-
         offsets = join_offsets([fact.duration_seconds for fact in facts])
-        video = committed_file_meta(original_name=original_name, safe_name=safe_name, storage_ref=ref)
-        video["stitch"] = {
+        stitch = {
             "method": joined.method,
             "reasons": list(joined.reasons),
             "stitchedAt": utc_now_iso(),
@@ -203,14 +202,46 @@ class RecordingStitcher:
                 for part, fact, offset in zip(parts, facts, offsets, strict=True)
             ],
         }
-        follow_on = await self._queue_follow_on(session, payload)
-        await self.sessions.update(
-            session_id,
-            self._adopt_joined_video(
-                video, follow_on, {"method": joined.method, "partCount": len(parts)},
-            ),
+        safe_name = f"joined{joined.path.suffix}"
+        original_name = f"{Path(str(parts[0].get('originalName') or 'recording')).stem} (joined){joined.path.suffix}"
+        ref = await self.storage.store_object(
+            session_id=session_id,
+            kind="video",
+            safe_name=safe_name,
+            source_path=joined.path,
+            mime_type=mimetypes.guess_type(safe_name)[0] or "application/octet-stream",
         )
+        video = committed_file_meta(original_name=original_name, safe_name=safe_name, storage_ref=ref)
+        video["stitch"] = stitch
+        try:
+            # (a): the successors and the session's new video, in one transaction.
+            async with self.database.unit_of_work():
+                await self.videos.save(session_id, ref, original_name=original_name, safe_name=safe_name)
+                follow_on = await self._queue_follow_on(session, payload)
+                await self.sessions.update(
+                    session_id,
+                    self._adopt_joined_video(
+                        video, follow_on, {"method": joined.method, "partCount": len(parts)},
+                    ),
+                )
+        except BaseException:
+            # Nothing records the object (a) would have adopted (a session
+            # deleted meanwhile, a cancel, a lost write), so nothing else would
+            # ever delete it.
+            await self._discard_unrecorded(session_id, ref)
+            raise
         return follow_on
+
+    async def _discard_unrecorded(self, session_id: str, ref: dict[str, Any]) -> None:
+        try:
+            await self.storage.delete_committed_object(ref)
+        except Exception:
+            logger.warning(
+                "Could not delete the joined video of session %s that was never recorded on it.",
+                session_id,
+                exc_info=True,
+                extra=log_context(session_id, PipelineStep.STITCHING),
+            )
 
     async def _materialize(self, position: int, part: dict[str, Any]) -> Path:
         name = part.get("originalName") or part.get("fileName") or f"part {position}"
@@ -269,7 +300,7 @@ class RecordingStitcher:
 
         def drop_parts(current: dict[str, Any]) -> Any:
             files = current.get("files") or {}
-            if not (files.get("video") or {}).get("stitch") or "videoParts" not in files:
+            if not join_recorded(current) or "videoParts" not in files:
                 return False
             del files["videoParts"]
             return None

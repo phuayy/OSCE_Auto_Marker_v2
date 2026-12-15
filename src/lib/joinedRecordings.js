@@ -25,14 +25,20 @@ export function maxStitchParts(limits) {
  * together are put in natural file-name order (`part2` before `part10`, which
  * is how a camera numbers its splits) after the parts already in the list, so
  * a second drop never reshuffles what the user has arranged. Returns
- * `{ items, rejected }`, `rejected` being `{ name, reason }` for an
+ * `{ items, rejected, nextSerial }`, `rejected` being `{ name, reason }` for an
  * unacceptable recording or one already in the list.
+ *
+ * Ids are `part-<serial>`, numbered from `nextSerial` (default: past the
+ * highest id in the list). A caller that keeps anything by id across edits
+ * passes back the `nextSerial` it was given, so an id is never reused for a
+ * different file after a part is removed.
  */
-export function addParts(files, limits, existing = []) {
+export function addParts(files, limits, existing = [], { nextSerial } = {}) {
   const items = [...existing];
   const rejected = [];
-  // Past the highest id in the list, not its length: parts can be removed.
-  let serial = items.reduce((highest, item) => Math.max(highest, Number(/^part-(\d+)$/.exec(item.id)?.[1]) || 0), 0);
+  let serial =
+    nextSerial ??
+    items.reduce((highest, item) => Math.max(highest, Number(/^part-(\d+)$/.exec(item.id)?.[1]) || 0), 0) + 1;
   const ordered = Array.from(files || []).sort((a, b) => byFileName.compare(a.name, b.name));
   for (const file of ordered) {
     const problem =
@@ -41,10 +47,10 @@ export function addParts(files, limits, existing = []) {
       rejected.push({ name: file.name, reason: problem });
       continue;
     }
-    serial += 1;
     items.push({ id: `part-${serial}`, file });
+    serial += 1;
   }
-  return { items, rejected };
+  return { items, rejected, nextSerial: serial };
 }
 
 /** The list with the part at `fromIndex` moved to `toIndex`; the same list when that changes nothing. */

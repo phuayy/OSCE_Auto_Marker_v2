@@ -820,12 +820,16 @@ class MediaPipeline:
         A copy join is tried when the rule allows it and is checked against the
         parts' summed length before it is published; one that fails, for any
         reason, falls through to the re-encode with that said in the reasons,
-        the way the browser-copy ladder falls through its rungs. A re-encode that
-        fails is a plain, non-retryable refusal: the same parts fail the same way.
+        the way the browser-copy ladder falls through its rungs. The re-encode is
+        bounded by ``PLAYBACK_COPY_MAX_HEIGHT`` like any browser copy, and one on
+        a GPU encoder that fails is made again with libx264; a libx264 re-encode
+        that fails is a plain, non-retryable refusal: the same parts fail the
+        same way.
         Cancellation is never retried. ``on_progress`` hears the fraction of the
         summed length written so far (0-0.99) by each attempt.
         """
-        plan = plan_stitch(facts)
+        max_height = max(0, int(self.settings.playback_copy_max_height or 0))
+        plan = plan_stitch(facts, max_height=max_height)
         expected = sum(part.duration_seconds for part in facts)
         handler = progress_output_handler(expected, on_progress) if on_progress is not None else None
         verify = functools.partial(self._verify_joined_length, expected, len(parts))
@@ -835,9 +839,22 @@ class MediaPipeline:
                 return JoinedRecording(path, StitchMethod.COPY, ())
             except Exception:
                 logger.warning("Joining %d recordings by copy failed; re-encoding them.", len(parts), exc_info=True)
-                plan = StitchPlan(StitchMethod.REENCODE, (COPY_JOIN_FAILED_REASON,), reencode_target(facts))
+                plan = StitchPlan(
+                    StitchMethod.REENCODE, (COPY_JOIN_FAILED_REASON,), reencode_target(facts, max_height=max_height)
+                )
+        # The browser-copy ladder's rule: a GPU encoder that fails (a frame
+        # past its size limit, a driver fault) costs an attempt, not the join.
+        encoder = await self.encoders.resolve()
+        if encoder is not PlaybackEncoder.LIBX264:
+            try:
+                path = await self._join_by_reencode(parts, facts, output_dir, plan, encoder, handler, verify)
+                return JoinedRecording(path, StitchMethod.REENCODE, plan.reasons)
+            except Exception:
+                logger.warning("Re-encoding the join with %s failed; trying libx264.", encoder, exc_info=True)
         try:
-            path = await self._join_by_reencode(parts, facts, output_dir, plan, handler, verify)
+            path = await self._join_by_reencode(
+                parts, facts, output_dir, plan, PlaybackEncoder.LIBX264, handler, verify
+            )
         except Exception as error:
             logger.exception("Re-encoding %d recordings into one failed.", len(parts))
             raise AppError(JOIN_FAILED_MESSAGE, status_code=422) from error
@@ -881,6 +898,7 @@ class MediaPipeline:
         facts: list[PartFacts],
         output_dir: Path,
         plan: StitchPlan,
+        encoder: PlaybackEncoder,
         handler: OutputCallback | None,
         verify: Callable[[Path], Awaitable[None]],
     ) -> Path:
@@ -888,7 +906,6 @@ class MediaPipeline:
         encoded as a browser-playable MP4 so no second copy is needed."""
         assert plan.target is not None
         output_path = output_dir / "joined.mp4"
-        encoder = await self.encoders.resolve()
         tone_map = any(part.video.color_transfer in HDR_TRANSFERS for part in facts) and await self.encoders.tone_mapping_available()
         graph, outputs = _join_filter_graph(facts, plan.target, tone_map=tone_map)
         inputs = [arg for part in parts for arg in ("-i", str(part))]
