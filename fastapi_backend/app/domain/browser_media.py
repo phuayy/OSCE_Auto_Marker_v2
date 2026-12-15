@@ -104,6 +104,23 @@ def container_family(format_name: str, suffix: str) -> str:
     return names[0]
 
 
+def stream_rotation(video: Mapping[str, Any]) -> int:
+    """A video stream's display rotation in degrees (0-359), from the ``rotate``
+    tag or the display matrix; 0 when it names none. The tag is free text in some
+    containers, so anything that is not a number reads as no rotation."""
+    sources = [(video.get("tags") or {}).get("rotate")] + [
+        side.get("rotation") for side in video.get("side_data_list") or [] if isinstance(side, dict)
+    ]
+    for value in sources:
+        try:
+            degrees = int(float(value)) % 360
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if degrees:
+            return degrees
+    return 0
+
+
 def describe_unreadable(detail: str) -> str:
     """Why ffprobe could not read a file, in words for the person at the player.
     A phone that died mid-recording leaves an MP4 whose index (``moov``) was
