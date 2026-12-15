@@ -218,7 +218,7 @@ jobs:
       # keeps the two from drifting apart).
       - name: Build release assets
         run: |
-          uv run --no-project --with alembic==1.19.1 --with SQLAlchemy==2.0.50 \
+          uv run --no-project --with alembic==1.20.0 --with SQLAlchemy==2.0.50 \
             python scripts/ci/build_release.py \
             --dist dist \
             --out release-assets \
