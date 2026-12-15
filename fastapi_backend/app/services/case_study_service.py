@@ -22,7 +22,6 @@ from uuid import uuid4
 from fastapi import UploadFile
 
 from app.core.config import Settings
-from app.core.exceptions import AppError
 from app.core.utils import sanitize_file_name, utc_now_iso
 from app.domain.case_study import case_study_file_meta, ensure_case_study_replaceable
 from app.services.artifact_service import case_study_too_large, ensure_case_study_declaration, ensure_pdf_file

@@ -16,7 +16,6 @@ import pytest
 
 from app.domain.case_study import case_study_for_child, ensure_case_study_replaceable
 from app.core.exceptions import AppError
-from app.services.container import create_container
 from app.storage import GcsObjectStorageService, LocalObjectStorageService
 from tests.test_clip_assess_idempotent import _build, _children
 from tests.test_gcs_upload_lifecycle import FakeBlob, FakeBucket
