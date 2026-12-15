@@ -434,3 +434,42 @@ test('a long-workflow split never moves the bar back', () => {
   ]);
   assertNeverMovesBack('long, bell', [{ status: 'queued' }, long(), long({ currentStep: 'bell_detection' })]);
 });
+
+test('a running join reads "Joining recordings" on its own span below the processing floor', () => {
+  const steps = (progress) => ({ stitching: { status: 'running', progress } });
+  const start = describeProcessingStage(processing({ steps: steps(null) }));
+  assert.equal(start.label, 'Joining recordings');
+  assert.equal(start.stepPercent, null);
+  assertClose(start.fraction, 0.1, 'no reading sits at the queued mark');
+  const half = describeProcessingStage(processing({ steps: steps(50) }));
+  assertClose(half.fraction, 0.125);
+  assert.equal(formatProcessingStageLabel(half), 'Joining recordings · 50%');
+  const done = describeProcessingStage(processing({ steps: steps(100) }));
+  assertClose(done.fraction, PROCESSING_FLOOR, 'the end of the join meets the processing floor');
+});
+
+test('a running join wins over a long workflow gauge', () => {
+  const stage = describeProcessingStage(
+    processing({ workflow: 'long', currentStep: 'stitching', stepProgress: 40, steps: { stitching: { status: 'running', progress: 40 } } }),
+  );
+  assert.equal(stage.label, 'Joining recordings');
+  assertClose(stage.fraction, 0.12);
+});
+
+test('a finished join does not distort the pipeline or segmentation gauges', () => {
+  const stitching = { status: 'completed', progress: 100 };
+  const withJoin = describeProcessingStage(
+    processing({ steps: { stitching, transcription: { status: 'running', progress: 50 } } }),
+  );
+  const without = describeProcessingStage(processing({ steps: { transcription: { status: 'running', progress: 50 } } }));
+  assert.deepEqual(withJoin, without);
+  const long = describeProcessingStage(
+    processing({ workflow: 'long', currentStep: 'person_detection', stepProgress: 50, steps: { stitching } }),
+  );
+  assert.equal(long.label, 'Detecting student boundaries');
+  assertClose(long.fraction, 0.15 + 0.8 * 0.5);
+});
+
+test('a failed join is not in flight and shows nothing special', () => {
+  assert.equal(describeProcessingStage({ status: 'failed', steps: { stitching: { status: 'failed' } } }), null);
+});
