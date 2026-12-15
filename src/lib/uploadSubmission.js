@@ -146,8 +146,18 @@ export async function submitUpload({
   initiateHeaders,
   wait = defaultWait,
 }) {
-  const { video, caseStudy } = files;
-  const fromDrive = isDriveFile(video);
+  const { videos, caseStudy } = files;
+  if (!Array.isArray(videos) || videos.length === 0) {
+    throw new Error('Choose at least one recording to upload.');
+  }
+  // A Drive file is fetched by the server straight into one upload slot; the
+  // join of several parts is a browser-side transfer of local files.
+  const fromDrive = videos.some(isDriveFile);
+  if (fromDrive && videos.length > 1) {
+    throw new Error('A Google Drive recording cannot be joined with others.');
+  }
+  const [video] = videos;
+  const totalBytes = videos.reduce((sum, item) => sum + item.size, 0) + caseStudy.size;
   const initiateBody = await api.apiJson('/api/uploads/initiate', {
     method: 'POST',
     headers: initiateHeaders,
@@ -155,14 +165,15 @@ export async function submitUpload({
     json: {
       ...request,
       files: [
-        {
+        // The order of the video entries is the order they are joined in.
+        ...videos.map((item) => ({
           kind: 'video',
-          originalName: video.name,
-          mimeType: video.type || 'video/mp4',
-          sizeBytes: video.size,
+          originalName: item.name,
+          mimeType: item.type || 'video/mp4',
+          sizeBytes: item.size,
           // Drive's own checksum: assembly then verifies the bytes end to end.
-          ...(fromDrive && video.sha256 ? { sha256: video.sha256 } : {}),
-        },
+          ...(fromDrive && item.sha256 ? { sha256: item.sha256 } : {}),
+        })),
         {
           kind: 'caseStudy',
           originalName: caseStudy.name,
@@ -181,24 +192,27 @@ export async function submitUpload({
   const { uploadId } = initiateBody;
 
   const filePlans = initiateBody.fileUploads || [];
-  const videoPlan = filePlans.find((item) => item.kind === 'video');
+  // One plan per file in the order they were sent, so the n-th video plan is
+  // the n-th recording.
+  const videoPlans = filePlans.filter((item) => item.kind === 'video');
   const caseStudyPlan = filePlans.find((item) => item.kind === 'caseStudy');
-  if (!videoPlan || !caseStudyPlan) {
+  if (videoPlans.length !== videos.length || !caseStudyPlan) {
     throw new Error('Async upload initiation did not return both file upload plans.');
   }
 
   // The session now exists server-side (status `waiting_for_upload`), so it can
   // carry the transfer's progress on its own card. Open the track before the
   // first byte, then let the caller pull the session into its list right away.
-  tracker.begin(sessionId, video.size + caseStudy.size, { uploadId });
+  tracker.begin(sessionId, totalBytes, { uploadId });
   onSessionCreated?.(session);
 
-  // Both files are one transfer as far as the user is concerned, so progress is
-  // reported against their combined size rather than restarting at 0% for the
-  // second file.
+  // Every file is one transfer as far as the user is concerned, so progress is
+  // reported against their combined size rather than restarting at 0% for each.
   let bytesFromCompletedFiles = 0;
   const onProgress = (uploadedBytes, _totalBytes, plan) => {
-    const label = plan.kind === 'caseStudy' ? 'case study' : 'video';
+    const position = videoPlans.indexOf(plan) + 1;
+    const label =
+      plan.kind === 'caseStudy' ? 'case study' : videos.length > 1 ? `recording ${position} of ${videos.length}` : 'video';
     tracker.reportProgress(sessionId, bytesFromCompletedFiles + uploadedBytes, label);
   };
   const shared = { uploadId, sessionId, tracker, api, transports, concurrency, onProgress };
@@ -211,7 +225,7 @@ export async function submitUpload({
       uploadId,
       sessionId,
       file: video,
-      plan: videoPlan,
+      plan: videoPlans[0],
       bytesBefore: caseStudy.size,
       api,
       tracker,
@@ -222,8 +236,10 @@ export async function submitUpload({
     return { sessionId, uploadId, session };
   }
 
-  await sendFileWithResume({ ...shared, file: video, plan: videoPlan });
-  bytesFromCompletedFiles += video.size;
+  for (const [index, file] of videos.entries()) {
+    await sendFileWithResume({ ...shared, file, plan: videoPlans[index] });
+    bytesFromCompletedFiles += file.size;
+  }
   await sendFileWithResume({ ...shared, file: caseStudy, plan: caseStudyPlan });
 
   tracker.setPhase(sessionId, UPLOAD_PHASE.FINALIZING);

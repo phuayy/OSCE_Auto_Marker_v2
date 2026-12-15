@@ -62,7 +62,7 @@ function harness({ strategy, initiate, transferImpl, completeError, statusBody }
 const run = (h, extra = {}) =>
   submitUpload({
     request: { workflow: 'standard', autoProcess: true },
-    files: { video, caseStudy },
+    files: { videos: [video], caseStudy },
     tracker: h.tracker,
     api: h.api,
     transports: h.transports,
@@ -228,7 +228,7 @@ test('concurrent submissions keep their own sessions, bytes and results', async 
         fileUploads: plans(),
       },
     });
-    return { h, files: { video: { name: `${id}.mp4`, size }, caseStudy: { name: 'c.pdf', size: 10 } } };
+    return { h, files: { videos: [{ name: `${id}.mp4`, size }], caseStudy: { name: 'c.pdf', size: 10 } } };
   };
   const a = mk('A', 200);
   const b = mk('B', 300);
@@ -257,4 +257,90 @@ test('initiateHeaders reach the initiate call only', async () => {
   await run(h, { initiateHeaders: { 'X-Upload-Batch': 'b1' } });
   assert.deepEqual(seen['/api/uploads/initiate'], { 'X-Upload-Batch': 'b1' });
   assert.equal(seen['/api/uploads/u1/complete'], undefined);
+});
+
+// Joined upload: several videos in the join order, then the case study.
+const parts = [
+  { name: 'p1.mp4', type: '', size: 100 },
+  { name: 'p2.mp4', type: '', size: 60 },
+  { name: 'p3.mp4', type: '', size: 40 },
+];
+
+function joinPlans() {
+  const extra = { strategy: 'local_multipart', partUrlTemplate: '/api/uploads/u1/parts/{partNumber}', partSizeBytes: 50 };
+  return [
+    ...parts.map((_, i) => ({ kind: 'video', fileId: `fv${i + 1}`, ...extra })),
+    { kind: 'caseStudy', fileId: 'fc', ...extra },
+  ];
+}
+
+const runJoined = (h) =>
+  submitUpload({
+    request: { workflow: 'standard', autoProcess: true },
+    files: { videos: parts, caseStudy },
+    tracker: h.tracker,
+    api: h.api,
+    transports: h.transports,
+  });
+
+test('several videos: one initiate entry each in order, sent in order, then the case study', async () => {
+  const h = harness({ initiate: { uploadId: 'u1', session: { id: 's1' }, fileUploads: joinPlans() } });
+  let body;
+  const original = h.api.apiJson;
+  h.api.apiJson = async (url, options) => {
+    if (url === '/api/uploads/initiate') body = options.json;
+    return original(url, options);
+  };
+  await runJoined(h);
+  assert.deepEqual(
+    body.files.map((f) => [f.kind, f.originalName]),
+    [['video', 'p1.mp4'], ['video', 'p2.mp4'], ['video', 'p3.mp4'], ['caseStudy', 'c.pdf']],
+  );
+  assert.deepEqual(h.transfers.map((t) => t.file.name), ['p1.mp4', 'p2.mp4', 'p3.mp4', 'c.pdf']);
+});
+
+test('several videos: progress runs against the combined size, labelled by position', async () => {
+  const h = harness({ initiate: { uploadId: 'u1', session: { id: 's1' }, fileUploads: joinPlans() } });
+  await runJoined(h);
+  assert.deepEqual(h.calls.find((c) => c[0] === 'begin'), ['begin', 's1', 240, { uploadId: 'u1' }]);
+  const progress = h.calls.filter((c) => c[0] === 'progress').map((c) => [c[2], c[3]]);
+  assert.deepEqual(progress.filter(([, label]) => label.startsWith('recording')), [
+    [50, 'recording 1 of 3'],
+    [100, 'recording 1 of 3'],
+    [130, 'recording 2 of 3'],
+    [160, 'recording 2 of 3'],
+    [180, 'recording 3 of 3'],
+    [200, 'recording 3 of 3'],
+  ]);
+  assert.equal(progress.at(-1)[0], 240);
+});
+
+test('initiate that returns too few video plans fails before anything is tracked', async () => {
+  const h = harness({ initiate: { uploadId: 'u1', session: { id: 's1' }, fileUploads: plans() } });
+  await assert.rejects(runJoined(h), /upload plans/);
+  assert.equal(h.calls.some((c) => c[0] === 'begin'), false);
+});
+
+test('a Drive file beside other recordings is a programming error, thrown before any request', async () => {
+  const h = harness();
+  await assert.rejects(
+    submitUpload({
+      request: {},
+      files: { videos: [{ ...parts[0], drive: { fileId: 'd1' } }, parts[1]], caseStudy },
+      tracker: h.tracker,
+      api: h.api,
+      transports: h.transports,
+    }),
+    /cannot be joined/,
+  );
+  assert.equal(h.calls.length, 0);
+});
+
+test('no video at all is refused before any request', async () => {
+  const h = harness();
+  await assert.rejects(
+    submitUpload({ request: {}, files: { videos: [], caseStudy }, tracker: h.tracker, api: h.api, transports: h.transports }),
+    /at least one recording/,
+  );
+  assert.equal(h.calls.length, 0);
 });

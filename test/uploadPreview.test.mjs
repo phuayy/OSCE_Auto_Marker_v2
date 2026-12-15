@@ -257,8 +257,8 @@ test('normalizeUploadLimits trusts only well-formed fields', () => {
   assert.equal(normalizeUploadLimits(null), null);
   assert.equal(normalizeUploadLimits('x'), null);
   assert.deepEqual(
-    normalizeUploadLimits({ maxVideoBytes: 5, maxPdfBytes: -1, videoExtensions: ['MP4', '.mov', 3, ''], maxConcurrentUploads: 2.5, maxBatchSize: 10 }),
-    { maxVideoBytes: 5, maxPdfBytes: null, videoExtensions: ['.mp4', '.mov'], maxConcurrentUploads: null, maxBatchSize: 10, googleDrive: null },
+    normalizeUploadLimits({ maxVideoBytes: 5, maxPdfBytes: -1, videoExtensions: ['MP4', '.mov', 3, ''], maxConcurrentUploads: 2.5, maxBatchSize: 10, maxStitchParts: 20 }),
+    { maxVideoBytes: 5, maxPdfBytes: null, videoExtensions: ['.mp4', '.mov'], maxConcurrentUploads: null, maxBatchSize: 10, maxStitchParts: 20, googleDrive: null },
   );
   assert.equal(normalizeUploadLimits({}).videoExtensions, null);
 });
