@@ -53,6 +53,17 @@ the script does, for anyone setting it up by hand or debugging it.
 
 Settings that are not secret are saved to `gs://<project>-osce-deploy/config.env`, so a run from another computer finds them. Secrets (first admin password, gate cookie key, HuggingFace token) are in Secret Manager. `AUTH_SECRET`, `CREDENTIAL_ENCRYPTION_KEY` and the database password are generated on the VM once, in `/var/lib/osce-marker/secrets.env`, and never leave it. Put your own `.env` overrides in `/var/lib/osce-marker/extra.env`: they are appended last and survive updates. `setup.sh --update` ships the current commit; the VM applies it on its next start. `setup.sh --no-gate` builds everything except the start page and its Google sign-in client: the VM is created and started as usual, and once it has switched itself off you start it with `gcloud compute instances start osce-marker --zone <zone>`. Run setup again without the flag to add the start page.
 
+### The optional Canary-Qwen engine (`--canary`)
+
+WhisperX is installed by default. Canary-Qwen needs NVIDIA NeMo, which is its own uv group (`canary` in `pyproject.toml`) because it is a large install that only a deployment choosing that engine needs. Until it is installed, Settings → Transcription says "The NeMo toolkit is not installed in the backend environment." Do not install it by hand on the VM: a `uv sync` is exact, so the next update's `uv sync --frozen --no-dev` removes it again, and runs fall back to WhisperX (the transcription step then records `fallbackFrom`).
+
+```bash
+bash deploy/gcp/setup.sh --update --canary     # existing deployment
+bash deploy/gcp/setup.sh --canary              # or on a first setup
+```
+
+The choice is saved as `UV_GROUPS=canary` in `config.env` and sent to the VM as the `osce-uv-groups` metadata. Every later run and `--update` keeps it, and `--no-canary` removes it. The VM passes `--group canary` to every `uv sync` it runs (install, update and rollback). It records the groups beside the installed bundle in `/var/lib/osce-marker/installed-uv-groups`, so changing them reinstalls even when the code has not changed. Once installed, choose Canary-Qwen in Settings → Transcription. On a T4, set its Parameter precision to `float16` (see [Running on a T4](#running-on-a-t4)). The weights (about 5 GB) are downloaded on the first Canary run, or at boot once Canary is the selected engine. The model load needs about 12 GB of free RAM, which both machine profiles have.
+
 ## What counts as "in use"
 
 Implemented in `fastapi_backend/app/services/idle_shutdown_service.py` and

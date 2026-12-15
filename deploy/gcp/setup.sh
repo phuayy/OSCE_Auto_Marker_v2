@@ -31,6 +31,10 @@
 #                    is still created and started; once it switches itself
 #                    off, start it with: gcloud compute instances start ...
 #                    Run setup again without this flag to add the start page.
+#   --canary         Also install the optional Canary-Qwen transcription engine
+#                    (the "canary" uv group: NeMo, a few GB). Remembered: every
+#                    later run and --update keeps it until --no-canary.
+#   --no-canary      Stop installing it (WhisperX stays available either way)
 #   -h, --help
 
 set -Eeuo pipefail
@@ -42,7 +46,7 @@ source "$HERE/setup/common.sh"
 
 trap 'die "an unexpected error on line $LINENO. Fix what the message above says and run the same command again: finished steps are skipped."' ERR
 
-ARG_PROJECT="" ARG_REGION="" ARG_DOMAIN="" UPDATE_ONLY=0 NO_GATE=0
+ARG_PROJECT="" ARG_REGION="" ARG_DOMAIN="" UPDATE_ONLY=0 NO_GATE=0 ARG_CANARY=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project) ARG_PROJECT="$2"; shift 2 ;;
@@ -51,7 +55,9 @@ while [[ $# -gt 0 ]]; do
     --yes|-y)  export OSCE_ASSUME_YES=1; shift ;;
     --update)  UPDATE_ONLY=1; shift ;;
     --no-gate) NO_GATE=1; shift ;;
-    -h|--help) sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --canary)  ARG_CANARY=1; shift ;;
+    --no-canary) ARG_CANARY=0; shift ;;
+    -h|--help) awk 'NR > 1 && !/^#/ {exit} NR > 1' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "Unknown option $1 (see --help)" ;;
   esac
 done
@@ -440,7 +446,18 @@ choose_image() {
 vm_metadata() {
   local hf=""
   if secret_exists "$OSCE_SECRET_HF"; then hf="$OSCE_SECRET_HF"; fi
-  printf '%s' "enable-guest-attributes=TRUE,install-nvidia-driver=True,osce-bundle=$BUNDLE_URI,osce-domain=$(app_domain),osce-database=$DATABASE,osce-idle-minutes=$IDLE_MINUTES,osce-admin-email=$ADMIN_EMAIL,osce-admin-secret=$OSCE_SECRET_ADMIN,osce-hf-secret=$hf"
+  printf '%s' "enable-guest-attributes=TRUE,install-nvidia-driver=True,osce-bundle=$BUNDLE_URI,osce-domain=$(app_domain),osce-database=$DATABASE,osce-idle-minutes=$IDLE_MINUTES,osce-admin-email=$ADMIN_EMAIL,osce-admin-secret=$OSCE_SECRET_ADMIN,osce-hf-secret=$hf,osce-uv-groups=${UV_GROUPS:-}"
+}
+
+# --canary / --no-canary win over the saved setting, which is otherwise kept.
+apply_engine_flags() {
+  case "$ARG_CANARY" in
+    1) UV_GROUPS="canary" ;;
+    0) UV_GROUPS="" ;;
+  esac
+  if [[ -n "${UV_GROUPS:-}" ]]; then
+    ok "Optional Python groups installed on the VM: $UV_GROUPS"
+  fi
 }
 
 create_vm() {
@@ -662,10 +679,12 @@ main() {
   # Arguments win over saved settings.
   PROJECT="${ARG_PROJECT:-$PROJECT}"
   INSTANCE="${INSTANCE:-$OSCE_INSTANCE_DEFAULT}"
+  apply_engine_flags
 
   if [[ "$UPDATE_ONLY" == 1 ]]; then
     [[ -n "${ZONE:-}" ]] || die "No earlier setup found in $PROJECT; run without --update first."
     STATIC_IP="$(gc compute addresses describe "$OSCE_ADDRESS" --region "$REGION" --format='value(address)')"
+    config_save
     upload_bundle
     ensure_vm
     wait_for_install
