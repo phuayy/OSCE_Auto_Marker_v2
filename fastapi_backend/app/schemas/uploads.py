@@ -312,6 +312,28 @@ class CompleteUploadRequest(BaseModel):
     autoProcess: bool | None = None
 
 
+class DriveImportRequest(BaseModel):
+    """Fill one upload file from Google Drive instead of sending its bytes.
+
+    ``accessToken`` is the user's own short-lived Google OAuth token, held in
+    memory for the download and never stored. Omitted, the server's
+    ``GOOGLE_DRIVE_API_KEY`` is used, which reads only files shared with
+    "anyone with the link". ``complete`` asks the server to complete the
+    upload itself once the file has arrived, so the browser need not stay open.
+    """
+
+    driveFileId: str = Field(pattern=r"^[A-Za-z0-9_-]{10,200}$")
+    accessToken: str | None = Field(default=None, max_length=4096)
+    complete: bool = True
+
+
+class DriveResolveRequest(BaseModel):
+    """A pasted Drive link (file or folder) or a bare id, to describe before importing."""
+
+    reference: str = Field(min_length=1, max_length=2048)
+    accessToken: str | None = Field(default=None, max_length=4096)
+
+
 class OpenUploadBatchRequest(BaseModel):
     # Strict: "5" or 5.0 is a client bug, not a count. The upper bound is a
     # setting, so the service enforces it.

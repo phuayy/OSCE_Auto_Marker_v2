@@ -43,6 +43,7 @@ import {
 import { activeUploadTrack, useUploadTracker } from '@/lib/uploadTracking';
 import { useBatchUpload } from '@/lib/useBatchUpload';
 import { BatchUploadPanel } from '@/components/upload/BatchUploadPanel.jsx';
+import { DriveImportPanel } from '@/components/upload/DriveImportPanel.jsx';
 import UploadProbeNotice from '@/components/upload/UploadProbeNotice.jsx';
 import {
   BarChart3,
@@ -69,7 +70,8 @@ import { Progress } from '@/components/ui/progress';
 import { PageHeader } from '@/components/PageHeader.jsx';
 import DetectionSettingsFields from '@/components/DetectionSettingsFields.jsx';
 import UploadFilePreview from '@/components/upload/UploadFilePreview.jsx';
-import { previewFiles } from '@/lib/uploadPreview';
+import { fetchUploadLimits, previewFiles } from '@/lib/uploadPreview';
+import { isDriveFile } from '@/lib/googleDrive';
 import CorporaManager from './CorporaManager.jsx';
 import { NotificationBell, NotificationFeed } from '@/notifications.jsx';
 import { describeClipExportOutcome } from '@/lib/clipExportOutcome';
@@ -276,6 +278,9 @@ export default function OSCEAiMarkerMockup({
   // keeps its own per-item session ids and never touches
   // `activeUploadSessionIdRef`, which belongs to the single-file flow.
   const [batchMode, setBatchMode] = useState(false);
+  // Google Drive import's browser config, or null when the server does not
+  // offer it (the same cached limits answer the upload checks read).
+  const [driveConfig, setDriveConfig] = useState(null);
   const batchUpload = useBatchUpload({
     enabled: batchMode,
     caseStudy: caseStudyFile,
@@ -777,7 +782,18 @@ export default function OSCEAiMarkerMockup({
   }, [clipExportJustFinished, hasClipFiles]);
 
   useEffect(() => {
-    if (!videoFile) {
+    let cancelled = false;
+    fetchUploadLimits(apiJson).then((limits) => {
+      if (!cancelled) setDriveConfig(limits?.googleDrive ?? null);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    // A Drive recording has no bytes in this browser to preview.
+    if (!videoFile || isDriveFile(videoFile)) {
       setLocalVideoUrl(null);
       return undefined;
     }
@@ -2355,7 +2371,7 @@ export default function OSCEAiMarkerMockup({
                       icon={<Video className="h-5 w-5" />}
                       title={uploadFlow === Workflow.LONG ? 'Long station recording' : 'Station recording'}
                       subtitle={uploadFlow === Workflow.LONG ? 'MP4, MOV or MKV — usually 5 minutes or longer' : 'MP4, MOV or MKV'}
-                      fileName={videoFile?.name || null}
+                      fileName={videoFile ? (isDriveFile(videoFile) ? `${videoFile.name} (Google Drive)` : videoFile.name) : null}
                       onPick={() => videoInputRef.current?.click()}
                     />
                   )}
@@ -2388,6 +2404,14 @@ export default function OSCEAiMarkerMockup({
                   accept=".pdf,application/pdf"
                   onChange={(event) => setCaseStudyFile(event.target.files?.[0] || null)}
                 />
+
+                {!batchMode && driveConfig ? (
+                  <DriveImportPanel
+                    config={driveConfig}
+                    disabled={isUploading}
+                    onChoose={([file]) => setVideoFile(file)}
+                  />
+                ) : null}
 
                 <UploadFilePreview
                   {...previewFiles({ batchMode, videoFile, videoUrl: localVideoUrl, caseStudyFile })}

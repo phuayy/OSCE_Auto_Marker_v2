@@ -461,6 +461,25 @@ class Settings:
     # and the scorers are all path-based, so every remote source is materialised
     # here once and reused across jobs and retries.
     gcs_cache_root_override: str = os.getenv("GCS_CACHE_ROOT", "").strip()
+    # --- Google Drive import ------------------------------------------------
+    # Lets a marker fill an upload's video from Google Drive: the server
+    # downloads it, so the user's own upload speed is out of the path. Off by
+    # default; see docs/google-drive-import.md for the Google Cloud setup.
+    google_drive_import_enabled: bool = read_bool_env("GOOGLE_DRIVE_IMPORT_ENABLED", False)
+    # Browser-side: the OAuth client the sign-in popup uses, and the Picker's
+    # API key and app id (the Cloud project number). Public by nature.
+    google_oauth_client_id: str = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
+    google_picker_api_key: str = os.getenv("GOOGLE_PICKER_API_KEY", "").strip()
+    google_cloud_project_number: str = os.getenv("GOOGLE_CLOUD_PROJECT_NUMBER", "").strip()
+    # The scope the browser asks for. drive.readonly lets a pasted folder link
+    # list its recordings; drive.file limits the app to files picked in the
+    # Picker (no folder listing) but needs no Google verification.
+    google_drive_oauth_scope: str = (
+        os.getenv("GOOGLE_DRIVE_OAUTH_SCOPE", "").strip() or "https://www.googleapis.com/auth/drive.readonly"
+    )
+    # Server-side, optional: reads files shared with "anyone with the link"
+    # when the browser sends no token.
+    google_drive_api_key: str = os.getenv("GOOGLE_DRIVE_API_KEY", "").strip()
     upload_part_size_mb: int = read_int_env("UPLOAD_PART_SIZE_MB", 8)
     upload_session_ttl_hours: int = read_int_env("UPLOAD_SESSION_TTL_HOURS", 24)
     job_queue_backend: str = os.getenv("JOB_QUEUE_BACKEND", "local").strip().lower() or "local"

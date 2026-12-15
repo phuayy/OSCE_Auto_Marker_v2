@@ -202,4 +202,10 @@ export const RubricChangeKind = Object.freeze({
   "RESTORE": "restore"
 });
 
+export const DriveImportStatus = Object.freeze({
+  "RUNNING": "running",
+  "SUCCEEDED": "succeeded",
+  "FAILED": "failed"
+});
+
 export const IN_FLIGHT_STATUSES = new Set(["assembling", "processing", "queued"]);

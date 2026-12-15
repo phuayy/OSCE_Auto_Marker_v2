@@ -52,6 +52,7 @@ OSCE-AI-FYP/
 │   │   ├── StudentClipSplitterCard.jsx # Auto-split clip list + per-clip trim
 │   │   └── primitives.jsx              # StatusRow / Metric / FeedbackBlock / ContentSheetEmptyState / IndicatorList
 │   ├── components/
+│   │   ├── upload/DriveImportPanel.jsx # "Or import from Google Drive": paste a file/folder link or browse the Picker; single form and batch list
 │   │   ├── upload/BatchUploadPanel.jsx # "Several recordings": multi-select/drop zone, per-row name/status/progress, Start / Cancel / Retry failed
 │   │   ├── AuthShell.jsx       # The dark pre-login frame + its fields/buttons; every pre-login screen composes it
 │   │   ├── AuthNewPasswordFields.jsx # "New password" + "Confirm" on that frame (invitation and reset screens)
@@ -78,7 +79,9 @@ OSCE-AI-FYP/
 │   │   ├── format.js           # formatRuntime / prettySpeaker / evidence-timestamp parsing (pure)
 │   │   ├── download.js         # downloadBlob + the CSV encoder behind the score sheet (pure)
 │   │   ├── anchors.js          # DOM ids the dashboard scrolls to and the workspace renders
-│   │   ├── uploadSubmission.js # submitUpload: initiate -> per-file transfer (one resume) -> complete, all dependencies injected, no module state (pure)
+│   │   ├── uploadSubmission.js # submitUpload: initiate -> per-file transfer (one resume) -> complete, all dependencies injected, no module state (pure); a Drive video is imported by the server instead
+│   │   ├── googleDrive.js      # Drive link parser (twin of domain/drive_reference.py), Drive file -> upload file, resolve helper (pure)
+│   │   ├── googleAuth.js       # Google sign-in token cache (pure) + GIS / Drive Picker loaders (DOM)
 │   │   ├── batchUpload.js      # Batch upload queue: planBatch / runBatch / resetFailed / summarizeBatch (pure, DI; reserves one allowance, 2 recordings at a time, waits out the in-flight 429)
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
 │   │   ├── redetectAction.js   # Re-detect: endpoint, request (= buildDetectionRequest), availability, notice (pure)
@@ -194,7 +197,8 @@ OSCE-AI-FYP/
 │       │   ├── communication_rubric_choice_service.py # Pin a session's communication rubric version before it is marked (PUT /api/sessions/{id}/communication-rubric)
 │       │   ├── case_study_service.py    # Swap a session's case-study PDF before it is marked (PUT /api/sessions/{id}/case-study)
 │       │   ├── clip_service.py          # Auto-crop, clip export planning/execution, clip assessment
-│       │   ├── async_upload_service.py  # Chunked multipart upload + assembly
+│       │   ├── async_upload_service.py  # Chunked multipart upload + assembly; server-side Google Drive import
+│       │   ├── google_drive.py          # Drive API v3 client: one fixed host, the user's token, typed errors
 │       │   ├── upload_batches.py        # Per-account batch-upload allowances (one hourly-budget charge for N initiates)
 │       │   ├── job_queue_service.py     # Local asyncio + Hatchet dispatch
 │       │   ├── job_tasks.py             # Job task-type registry (handler + status ownership)
@@ -783,6 +787,26 @@ committed, because on GCS it deletes the objects by key, which after a commit
 are the session's source files. `delete_committed_object(storageRef)` removes
 one committed source (GCS: generation-scoped; `NotFound` counts as done), and
 is what retention and session deletion call. A *retryable* assembly failure keeps a direct upload's committed objects (on GCS the object is the only copy, and `POST /complete` again is the documented retry); they are discarded only when the failure is final, or the failed upload is aborted or expires. A relayed upload's objects are rebuilt from the kept parts, so they are discarded on any failure. Session state: `waiting_for_upload -> assembling -> uploaded -> queued -> processing -> completed`.
+
+**Importing from Google Drive.** With `GOOGLE_DRIVE_IMPORT_ENABLED`, the
+form and the batch list offer "Or import from Google Drive" (paste a file or
+folder link, or browse Google's Picker; the user signs in to Google in a
+popup). The upload is reserved as usual with the video declared at Drive's own
+size and SHA-256, the browser sends only the PDF, and `POST
+/api/uploads/{id}/files/{fileId}/import {driveFileId, accessToken, complete}`
+(202, owner-gated) has the server stream the file from the Drive API through
+`ObjectStorage.ingest_file` — the part ledger on `local` (resuming after the
+parts already stored), the object key on `gcs` — and complete the upload
+itself. Everything after that is an ordinary upload. `files[].import` on the
+upload record says `running` / `succeeded` / `failed` (`DriveImportStatus`);
+startup marks a `running` one failed (`recover_interrupted_imports`). The
+server never fetches the pasted link: `domain/drive_reference.py` reads the id
+out of it (twin: `lib/googleDrive.js`, both pinned to
+`test/fixtures/drive_references.json`) and `services/google_drive.py` calls only
+`www.googleapis.com/drive/v3` (redirects only to `*.googleusercontent.com`).
+The user's token is never stored, and a Drive refusal is never a 401 (that
+signs the user out here). `POST /api/uploads/drive/resolve` describes a link's
+file(s) before import. Setup and scopes: [docs/google-drive-import.md](docs/google-drive-import.md).
 
 **Many recordings: limits and batches.** `GET /api/uploads/limits` (any signed-in
 user) publishes what the server will accept — `maxVideoBytes`, `maxPdfBytes`,
@@ -2315,6 +2339,8 @@ server twin of `csvCell`. Only content and communication results are exported
 | `STORAGE_BACKEND` | `local` | `local` (parts through the API) or `gcs` (direct-to-bucket resumable uploads) |
 | `OBJECT_STORAGE_ROOT` | `storage/objects` | Local backend only: where committed objects live. Served verbatim by the `/media/source` mount |
 | `OBJECT_STORAGE_STAGING_ROOT` | `storage/objects_staging` | Local backend only: where an upload's parts are assembled while still in flight. Deliberately **not** under `OBJECT_STORAGE_ROOT` — that whole tree is public via `/media/source`, and a part on its way there is not something a stream ticket should be able to fetch |
+| `GOOGLE_DRIVE_IMPORT_ENABLED` / `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_PICKER_API_KEY` / `GOOGLE_CLOUD_PROJECT_NUMBER` | `false` / — / — / — | Server-side import of a recording from Google Drive (see **Upload Flow**). The three ids are public by design and reach the browser through `GET /api/uploads/limits` (`googleDrive`); turning it on also adds Google's sign-in and Picker origins to the CSP |
+| `GOOGLE_DRIVE_OAUTH_SCOPE` / `GOOGLE_DRIVE_API_KEY` | `drive.readonly` / — | The scope the browser asks for (`drive.readonly` lists a pasted folder but is a Google *restricted* scope; `drive.file` reaches picked files only), and an optional server key for "anyone with the link" files |
 | `GCS_BUCKET` | — | Required when `STORAGE_BACKEND=gcs`; the factory refuses to start without it |
 | `GCS_UPLOAD_ORIGIN` | — | Origin allowed to PUT at the resumable session URI (browser CORS) |
 | `GCS_CACHE_ROOT` | `storage/cache/objects` | Worker-local cache of materialised bucket objects |

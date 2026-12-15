@@ -12,6 +12,8 @@
 // as it was, and the caller — which learns the session id through
 // `onSessionCreated` — marks it with `tracker.fail`.
 import { ApiError, ERROR_KIND } from './apiFetch.js';
+import { DriveImportStatus, UploadStatus } from './enums.js';
+import { isDriveFile } from './googleDrive.js';
 import { DEFAULT_PART_CONCURRENCY } from './partUpload.js';
 import { UPLOAD_PHASE } from './uploadTracking.js';
 
@@ -82,6 +84,44 @@ async function sendFileWithResume({ uploadId, sessionId, tracker, ...transfer })
   }
 }
 
+// How often the server's own progress is read while it fetches from Drive.
+export const DRIVE_IMPORT_POLL_MS = 2000;
+
+const defaultWait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Have the server fetch the video from Google Drive and complete the upload
+ * itself, then follow its progress (`files[].uploadedBytes`, `files[].import`)
+ * until the upload is assembling. The browser can close at any point after
+ * the import was accepted: the server finishes on its own.
+ */
+async function importFromDrive({ uploadId, sessionId, file, plan, bytesBefore, api, tracker, wait }) {
+  tracker.note(sessionId, 'Google Drive is sending the video straight to the server.');
+  const accessToken = await file.drive.getAccessToken();
+  await api.apiJson(`/api/uploads/${uploadId}/files/${plan.fileId}/import`, {
+    method: 'POST',
+    json: { driveFileId: file.drive.fileId, accessToken, complete: true },
+    idempotent: true,
+    fallbackMessage: 'Could not start the Google Drive import.',
+  });
+  for (;;) {
+    const { upload } = await api.apiJson(`/api/uploads/${uploadId}`, {
+      fallbackMessage: 'Could not read the Google Drive import progress.',
+    });
+    const record = (upload?.files || []).find((item) => item.fileId === plan.fileId) || {};
+    const state = record.import?.status;
+    if (state === DriveImportStatus.FAILED) {
+      throw new Error(record.import?.error || 'The import from Google Drive failed.');
+    }
+    if (upload?.status === UploadStatus.FAILED || upload?.status === UploadStatus.ABORTED || upload?.status === UploadStatus.EXPIRED) {
+      throw new Error(upload.error || 'The upload could not be completed.');
+    }
+    if (upload?.status === UploadStatus.ASSEMBLING || upload?.status === UploadStatus.COMMITTED) return;
+    tracker.reportProgress(sessionId, bytesBefore + Number(record.uploadedBytes || 0), 'video from Google Drive');
+    await wait(DRIVE_IMPORT_POLL_MS);
+  }
+}
+
 /**
  * Run one upload from reservation to commit.
  *
@@ -104,8 +144,10 @@ export async function submitUpload({
   onSessionCreated,
   concurrency = DEFAULT_PART_CONCURRENCY,
   initiateHeaders,
+  wait = defaultWait,
 }) {
   const { video, caseStudy } = files;
+  const fromDrive = isDriveFile(video);
   const initiateBody = await api.apiJson('/api/uploads/initiate', {
     method: 'POST',
     headers: initiateHeaders,
@@ -118,6 +160,8 @@ export async function submitUpload({
           originalName: video.name,
           mimeType: video.type || 'video/mp4',
           sizeBytes: video.size,
+          // Drive's own checksum: assembly then verifies the bytes end to end.
+          ...(fromDrive && video.sha256 ? { sha256: video.sha256 } : {}),
         },
         {
           kind: 'caseStudy',
@@ -158,6 +202,25 @@ export async function submitUpload({
     tracker.reportProgress(sessionId, bytesFromCompletedFiles + uploadedBytes, label);
   };
   const shared = { uploadId, sessionId, tracker, api, transports, concurrency, onProgress };
+
+  if (fromDrive) {
+    // The case study first: the server completes the upload the moment the
+    // video lands, and `complete` needs every file present.
+    await sendFileWithResume({ ...shared, file: caseStudy, plan: caseStudyPlan });
+    await importFromDrive({
+      uploadId,
+      sessionId,
+      file: video,
+      plan: videoPlan,
+      bytesBefore: caseStudy.size,
+      api,
+      tracker,
+      wait,
+    });
+    tracker.setPhase(sessionId, UPLOAD_PHASE.DONE);
+    tracker.forget(sessionId);
+    return { sessionId, uploadId, session };
+  }
 
   await sendFileWithResume({ ...shared, file: video, plan: videoPlan });
   bytesFromCompletedFiles += video.size;

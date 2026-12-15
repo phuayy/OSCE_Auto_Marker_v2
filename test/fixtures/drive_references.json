@@ -1,0 +1,25 @@
+{
+  "_comment": "What a pasted Google Drive link names. Read by fastapi_backend/tests/test_google_drive_reference.py and test/googleDrive.test.mjs, so the server's parser (app/domain/drive_reference.py) and the browser's (src/lib/googleDrive.js) cannot drift.",
+  "valid": [
+    {"text": "https://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz_-012/view?usp=sharing", "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz_-012", "kind": "file"},
+    {"text": "https://drive.google.com/file/u/1/d/1AbCdEfGhIjKlMnOpQrStUvWxYz_-012/view", "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz_-012", "kind": "file"},
+    {"text": "https://drive.google.com/open?id=1AbCdEfGhIjKlMnOpQrStUvWxYz_-012", "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz_-012", "kind": "file"},
+    {"text": "https://drive.google.com/uc?id=1AbCdEfGhIjKlMnOpQrStUvWxYz_-012&export=download", "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz_-012", "kind": "file"},
+    {"text": "https://docs.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz_-012/edit", "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz_-012", "kind": "file"},
+    {"text": "https://drive.google.com/drive/folders/1nvP7EfJ_O-CM44Pz6VhcyDpNVwnrR9hQ", "id": "1nvP7EfJ_O-CM44Pz6VhcyDpNVwnrR9hQ", "kind": "folder"},
+    {"text": "https://drive.google.com/drive/u/0/folders/1nvP7EfJ_O-CM44Pz6VhcyDpNVwnrR9hQ?usp=sharing", "id": "1nvP7EfJ_O-CM44Pz6VhcyDpNVwnrR9hQ", "kind": "folder"},
+    {"text": "https://drive.google.com/folderview?id=1nvP7EfJ_O-CM44Pz6VhcyDpNVwnrR9hQ", "id": "1nvP7EfJ_O-CM44Pz6VhcyDpNVwnrR9hQ", "kind": "folder"},
+    {"text": "  1AbCdEfGhIjKlMnOpQrStUvWxYz_-012  ", "id": "1AbCdEfGhIjKlMnOpQrStUvWxYz_-012", "kind": "unknown"}
+  ],
+  "invalid": [
+    "",
+    "https://example.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view",
+    "https://drive.google.com.evil.example/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view",
+    "http://drive.google.com/file/d/1AbCdEfGhIjKlMnOpQrStUvWxYz/view",
+    "http://169.254.169.254/latest/meta-data",
+    "https://drive.google.com/drive/my-drive",
+    "https://drive.google.com/file/d/short/view",
+    "file:///etc/passwd",
+    "not a link at all"
+  ]
+}

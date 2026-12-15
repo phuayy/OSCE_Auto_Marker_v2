@@ -16,22 +16,25 @@ from app.core.utils import parse_iso, utc_now_iso
 from app.domain.actors import PROVENANCE_KEY, Actor
 from app.domain.case_study import case_study_file_meta, committed_file_meta
 from app.domain.communication_rubric_choice import SESSION_KEY
-from app.domain.enums import MediaPreparationStatus, TaskType, UploadFileKind, UploadProbeStatus, UploadStatus, Workflow
+from app.domain.drive_reference import parse_drive_reference
+from app.domain.enums import DriveImportStatus, MediaPreparationStatus, TaskType, UploadFileKind, UploadProbeStatus, UploadStatus, Workflow
 from app.domain.session_lifecycle import fail_session
 from app.domain.sessions import SessionStatus, empty_outputs
 from app.pipeline.media import MediaPipeline
 from app.repositories.corpus_repository import CorpusRepository
 from app.repositories.upload_repository import UploadRepository
 from app.repositories.video_repository import VideoRepository
-from app.schemas.uploads import CompleteUploadRequest, InitiateUploadRequest
+from app.schemas.uploads import CompleteUploadRequest, DriveImportRequest, InitiateUploadRequest
 from app.services.artifact_service import ensure_case_study_declaration, ensure_pdf_file
 from app.services.event_service import EventService
+from app.services.google_drive import DriveFile, GoogleDriveClient
 from app.services.job_queue_service import JobQueueService
 from app.services.rubric_asset_service import RubricAssetService
 from app.services.rubric_service import RubricService, RubricVersionNotFound
 from app.services.session_service import SessionService
 from app.services.upload_probe import HEAD_MAX_BYTES, ProbeVerdict, UploadHeadProber, facts_from_media
 from app.storage import ObjectStorage
+from app.storage.base import find_upload_file
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +61,7 @@ class AsyncUploadService:
         rubric_assets: RubricAssetService,
         videos: VideoRepository,
         corpora: CorpusRepository | None = None,
+        drive: GoogleDriveClient | None = None,
         rubrics: RubricService | None = None,
     ) -> None:
         self.settings = settings
@@ -80,6 +84,11 @@ class AsyncUploadService:
         # cannot garbage-collect them mid-execution (see BackgroundTaskRegistry).
         self._background_tasks = BackgroundTaskRegistry()
         self._head_prober = UploadHeadProber(media)
+        # None when Google Drive import is off; every Drive route then 404s.
+        self.drive = drive
+        # The import task running for each (upload, file), so a second request
+        # for the same file joins it rather than racing it.
+        self._imports: dict[tuple[str, str], asyncio.Task[Any]] = {}
 
     async def initiate(self, payload: InitiateUploadRequest, *, actor: Actor | None = None) -> dict[str, Any]:
         if actor is not None:
@@ -266,6 +275,207 @@ class AsyncUploadService:
             },
         )
         return {"part": part, "upload": self.public_upload(upload)}
+
+    # ------------------------------------------------------------------
+    # Google Drive import: the server fetches one file's bytes itself
+    # ------------------------------------------------------------------
+
+    _IMPORTABLE_UPLOAD_STATES = frozenset({UploadStatus.INITIATED, UploadStatus.UPLOADING})
+
+    def _require_drive(self) -> GoogleDriveClient:
+        if self.drive is None:
+            raise AppError("Google Drive import is not enabled on this server.", status_code=404)
+        return self.drive
+
+    def drive_file_problem(self, item: DriveFile) -> str | None:
+        """Why this Drive file cannot be imported as a recording, or None."""
+        if item.is_folder:
+            return "This is a folder."
+        if item.is_native_google_document:
+            return "Google Docs, Sheets and Slides files have no video to import."
+        if Path(item.name).suffix.lower() not in VIDEO_EXTENSIONS:
+            return "Not a video file (MP4, MOV, MKV, WEBM, M4V or AVI)."
+        if not item.size_bytes:
+            return "Google Drive did not report a size for this file."
+        if item.size_bytes > self.settings.max_video_upload_bytes:
+            return f"Larger than the {self.settings.max_video_upload_mb} MB limit."
+        return None
+
+    def _describe_drive_file(self, item: DriveFile) -> dict[str, Any]:
+        problem = self.drive_file_problem(item)
+        return {
+            "driveFileId": item.id,
+            "name": item.name,
+            "mimeType": item.mime_type,
+            "sizeBytes": item.size_bytes,
+            "sha256": item.sha256,
+            "acceptable": problem is None,
+            "reason": problem,
+        }
+
+    async def resolve_drive(self, reference: str, *, access_token: str | None = None) -> dict[str, Any]:
+        """What a pasted Drive link names: one file, or the files of a folder,
+        each with whether it can be imported."""
+        drive = self._require_drive()
+        try:
+            parsed = parse_drive_reference(reference)
+        except ValueError as error:
+            raise AppError(str(error), status_code=400) from error
+        item = await drive.get_file(parsed.id, access_token=access_token)
+        if not item.is_folder:
+            return {"folder": None, "files": [self._describe_drive_file(item)]}
+        children = await drive.list_folder(item.id, access_token=access_token)
+        return {
+            "folder": {"id": item.id, "name": item.name},
+            "files": [self._describe_drive_file(child) for child in children if not child.is_folder],
+        }
+
+    async def start_import(self, upload_id: str, file_id: str, request: DriveImportRequest) -> dict[str, Any]:
+        """Check the Drive file against what the upload declared, record the
+        import and start it in the background. Idempotent while it runs."""
+        drive = self._require_drive()
+        key = (upload_id, file_id)
+        upload = await self.repository.read(upload_id)
+        record = find_upload_file(upload, file_id)
+        self._assert_importable(upload, record)
+        running = self._imports.get(key)
+        if running is not None and not running.done():
+            return {"upload": self.public_upload(upload)}
+
+        item = await drive.get_file(request.driveFileId, access_token=request.accessToken)
+        problem = self.drive_file_problem(item) if record.get("kind") == "video" else None
+        if problem:
+            raise AppError(problem, status_code=422)
+        if item.size_bytes != int(record.get("sizeBytes") or 0):
+            raise AppError(
+                "That Google Drive file is not the one this upload was started for (its size differs).",
+                status_code=409,
+            )
+
+        def record_start(current: dict[str, Any]) -> None:
+            find_upload_file(current, file_id)["import"] = {
+                "source": "google_drive",
+                "driveFileId": item.id,
+                "status": DriveImportStatus.RUNNING,
+                "startedAt": utc_now_iso(),
+                "error": None,
+            }
+
+        upload = await self._mutate_upload(upload_id, file_id, record_start)
+        self._imports[key] = self._background_tasks.spawn(
+            self._run_import(upload_id, file_id, item.id, request.accessToken, request.complete),
+            name=f"drive-import:{upload_id}:{file_id}",
+        )
+        return {"upload": self.public_upload(upload)}
+
+    def _assert_importable(self, upload: dict[str, Any], record: dict[str, Any]) -> None:
+        self._assert_not_expired(upload)
+        if upload.get("status") not in self._IMPORTABLE_UPLOAD_STATES:
+            raise AppError("Upload is not accepting files.", status_code=409)
+        if record.get("status") in {UploadStatus.COMMITTED, UploadStatus.ABORTED}:
+            raise AppError("File upload is already finalized.", status_code=409)
+
+    async def _mutate_upload(self, upload_id: str, file_id: str, mutate) -> dict[str, Any]:
+        """Read, check, change and write the upload under its lock — the same
+        lock browser parts take, so an import never overwrites a PDF part's
+        ledger entry or the other way round."""
+        async with self._upload_locks.hold(upload_id), self.repository.locked(upload_id):
+            upload = await self.repository.read(upload_id)
+            self._assert_importable(upload, find_upload_file(upload, file_id))
+            mutate(upload)
+            await self.repository.write(upload)
+        return upload
+
+    async def _run_import(
+        self, upload_id: str, file_id: str, drive_file_id: str, access_token: str | None, complete: bool
+    ) -> None:
+        drive = self._require_drive()
+        try:
+            upload = await self.repository.read(upload_id)
+            record = find_upload_file(upload, file_id)
+
+            async def on_progress(updated: dict[str, Any]) -> None:
+                def merge(current: dict[str, Any]) -> None:
+                    target = find_upload_file(current, file_id)
+                    for field in ("parts", "uploadedBytes", "status"):
+                        if field in updated:
+                            target[field] = updated[field]
+                    current["status"] = UploadStatus.UPLOADING
+
+                merged = await self._mutate_upload(upload_id, file_id, merge)
+                await self._sync_pending_session_upload(merged, file_id=file_id)
+
+            await self.storage.ingest_file(
+                upload,
+                record,
+                lambda offset: drive.stream(drive_file_id, access_token=access_token, offset=offset),
+                on_progress,
+            )
+            await self._finish_import(upload_id, file_id, DriveImportStatus.SUCCEEDED, None)
+            if complete:
+                await self.complete(upload_id, CompleteUploadRequest())
+        except Exception as error:
+            message = error.message if isinstance(error, AppError) else "The import from Google Drive failed."
+            if not isinstance(error, AppError):
+                logger.exception("Drive import failed: upload=%s file=%s", upload_id, file_id)
+            await self._finish_import(upload_id, file_id, DriveImportStatus.FAILED, message)
+            await self._discard_if_abandoned(upload_id)
+        finally:
+            self._imports.pop((upload_id, file_id), None)
+
+    async def _finish_import(self, upload_id: str, file_id: str, status: DriveImportStatus, error: str | None) -> None:
+        """Record how the import ended. Unlike progress, this lands whatever
+        state the upload is in (an abort is exactly when it must say "failed")."""
+        try:
+            async with self._upload_locks.hold(upload_id), self.repository.locked(upload_id):
+                upload = await self.repository.read(upload_id)
+                entry = find_upload_file(upload, file_id).get("import")
+                if not isinstance(entry, dict):
+                    return
+                entry["status"] = status
+                entry["error"] = error
+                entry["endedAt"] = utc_now_iso()
+                await self.repository.write(upload)
+        except Exception:
+            logger.warning("Could not record the end of a Drive import: %s", upload_id, exc_info=True)
+
+    async def _discard_if_abandoned(self, upload_id: str) -> None:
+        """An import stopped by an abort may have written one more part after
+        the abort cleared staging; clear it again."""
+        try:
+            upload = await self.repository.read(upload_id)
+            if upload.get("status") in {UploadStatus.ABORTED, UploadStatus.EXPIRED}:
+                await self.storage.abort_upload(upload)
+        except Exception:
+            logger.warning("Could not clean up after a stopped Drive import: %s", upload_id, exc_info=True)
+
+    async def drain_imports(self) -> None:
+        """Wait for every running import (tests; shutdown)."""
+        while self._imports:
+            await asyncio.gather(*list(self._imports.values()), return_exceptions=True)
+
+    async def recover_interrupted_imports(self) -> None:
+        """An import still ``running`` at boot was cut short by the restart:
+        its task, and the user's token with it, died with the old process.
+        Say so, so the browser offers the import again (it resumes from the
+        parts already stored)."""
+        for candidate in await self.repository.read_all():
+            if not any(self._import_running(record) for record in candidate.get("files") or []):
+                continue
+            upload_id = str(candidate["id"])
+            async with self._upload_locks.hold(upload_id), self.repository.locked(upload_id):
+                upload = await self.repository.read(upload_id)
+                for record in upload.get("files") or []:
+                    if self._import_running(record):
+                        record["import"]["status"] = DriveImportStatus.FAILED
+                        record["import"]["error"] = "Interrupted by a server restart. Import it again to continue."
+                        record["import"]["endedAt"] = utc_now_iso()
+                await self.repository.write(upload)
+
+    @staticmethod
+    def _import_running(record: dict[str, Any]) -> bool:
+        entry = record.get("import")
+        return isinstance(entry, dict) and entry.get("status") == DriveImportStatus.RUNNING
 
     async def status(self, upload_id: str) -> dict[str, Any]:
         upload = await self.repository.read(upload_id)
@@ -890,6 +1100,7 @@ class AsyncUploadService:
                     "sizeBytes": item.get("sizeBytes"),
                     "uploadedBytes": item.get("uploadedBytes") or 0,
                     "status": item.get("status"),
+                    "import": self._public_import(item.get("import")),
                     "parts": [
                         {
                             "partNumber": part.get("partNumber"),
@@ -912,6 +1123,19 @@ class AsyncUploadService:
             "committedAt": upload.get("committedAt"),
             "files": files,
             "jobId": upload.get("jobId"),
+        }
+
+    @staticmethod
+    def _public_import(entry: Any) -> dict[str, Any] | None:
+        if not isinstance(entry, dict):
+            return None
+        return {
+            "source": entry.get("source"),
+            "driveFileId": entry.get("driveFileId"),
+            "status": entry.get("status"),
+            "error": entry.get("error"),
+            "startedAt": entry.get("startedAt"),
+            "endedAt": entry.get("endedAt"),
         }
 
     async def _sync_pending_session_upload(self, upload: dict[str, Any], *, file_id: str | None = None) -> None:

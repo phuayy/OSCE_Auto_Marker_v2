@@ -76,7 +76,11 @@ export async function caseStudyProblem(file, limits) {
   return refusal ? refusal.message : null;
 }
 
-const sameFile = (a, b) => a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
+// A Drive file is named by its Drive id; a local one by name, size and date.
+const sameFile = (a, b) =>
+  a.drive || b.drive
+    ? a.drive?.fileId === b.drive?.fileId
+    : a.name === b.name && a.size === b.size && a.lastModified === b.lastModified;
 
 /**
  * Turn picked files into queue items, appended to `existing` ones.

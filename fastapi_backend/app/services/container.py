@@ -24,6 +24,7 @@ from app.pipeline.transcription.registry import EngineDependencies
 from app.pipeline.scoring import ScoringPipeline
 from app.repositories.app_settings_repository import AppSettingsRepository
 from app.repositories.user_settings_repository import UserSettingsRepository
+from app.services.google_drive import GoogleDriveClient
 from app.services.custom_provider_service import CustomProviderService
 from app.services.llm_settings_service import LLMSettingsService
 from app.services.preferences_service import PreferencesService
@@ -262,6 +263,9 @@ class AppContainer:
             # pinned at waiting_for_upload) once their TTL has elapsed. Frees
             # leaked bytes and clears dead session cards.
             await self.async_uploads.recover_expired_uploads()
+            # A Drive import's task (and the user's token) died with the old
+            # process; mark it failed so the browser offers it again.
+            await self.async_uploads.recover_interrupted_imports()
         await self.jobs.startup(dispatch_queued=dispatch_queued_jobs, recover_interrupted=recover_interrupted_jobs)
         if api and self.settings.session_video_retention_days > 0:
             # One sweep at boot regardless of the periodic interval below, so a
@@ -510,6 +514,11 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         rubric_assets,
         videos,
         corpora=corpora,
+        drive=(
+            GoogleDriveClient(api_key=active_settings.google_drive_api_key)
+            if active_settings.google_drive_import_enabled
+            else None
+        ),
         rubrics=rubrics,
     )
     activity = ActivityTracker()

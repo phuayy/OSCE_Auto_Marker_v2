@@ -55,6 +55,36 @@ DEFAULT_CONTENT_SECURITY_POLICY = "; ".join(
 )
 
 
+# Google Drive import (GOOGLE_DRIVE_IMPORT_ENABLED) opens Google's own sign-in
+# popup and Drive Picker from the page: their scripts, the Picker's iframe,
+# the API calls those scripts make and the thumbnails the Picker shows. Only
+# added when the feature is on; every other directive is the default's.
+GOOGLE_DRIVE_CSP_SOURCES = {
+    "script-src": ["https://apis.google.com", "https://accounts.google.com"],
+    "style-src": ["https://accounts.google.com"],
+    "frame-src": [
+        "'self'",
+        "https://docs.google.com",
+        "https://drive.google.com",
+        "https://accounts.google.com",
+        "https://content.googleapis.com",
+    ],
+    "connect-src": ["https://www.googleapis.com", "https://content.googleapis.com", "https://accounts.google.com"],
+    "img-src": ["https://*.googleusercontent.com", "https://ssl.gstatic.com", "https://www.gstatic.com"],
+}
+
+
+def _with_sources(policy: str, extra: dict[str, list[str]]) -> str:
+    directives: dict[str, list[str]] = {}
+    for directive in policy.split(";"):
+        name, *values = directive.strip().split()
+        directives[name] = values
+    for name, sources in extra.items():
+        values = directives.setdefault(name, [])
+        values.extend(source for source in sources if source not in values)
+    return "; ".join(" ".join([name, *values]) for name, values in directives.items())
+
+
 def build_content_security_policy(settings: Settings) -> str:
     """The CSP to send, honouring an operator override.
 
@@ -62,7 +92,11 @@ def build_content_security_policy(settings: Settings) -> str:
     legitimately needs a third-party origin (a font CDN, an embed) — a config
     change rather than a code change.
     """
-    return settings.content_security_policy_override or DEFAULT_CONTENT_SECURITY_POLICY
+    if settings.content_security_policy_override:
+        return settings.content_security_policy_override
+    if settings.google_drive_import_enabled:
+        return _with_sources(DEFAULT_CONTENT_SECURITY_POLICY, GOOGLE_DRIVE_CSP_SOURCES)
+    return DEFAULT_CONTENT_SECURITY_POLICY
 
 
 def apply_security_headers(headers: object, settings: Settings) -> None:

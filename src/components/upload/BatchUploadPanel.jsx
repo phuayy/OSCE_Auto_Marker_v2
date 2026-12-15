@@ -6,6 +6,7 @@ import { Progress } from '@/components/ui/progress';
 import { ITEM_STATUS } from '@/lib/batchUpload';
 import { formatFileSize } from '@/lib/uploadPreview';
 import UploadProbeNotice from '@/components/upload/UploadProbeNotice.jsx';
+import { DriveImportPanel } from '@/components/upload/DriveImportPanel.jsx';
 import { lookupTable } from '@/lib/lookupTable';
 
 const STATUS_LABEL = lookupTable({
@@ -125,6 +126,9 @@ export function BatchUploadPanel({ batch, caseStudy }) {
           {accept ? ` (${accept})` : ''}
         </span>
       </button>
+      {limits.googleDrive ? (
+        <DriveImportPanel config={limits.googleDrive} multiple disabled={running} onChoose={batch.addFiles} />
+      ) : null}
       <input
         ref={inputRef}
         type="file"

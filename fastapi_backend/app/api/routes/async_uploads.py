@@ -11,7 +11,13 @@ from app.api.dependencies import (
 )
 from app.api.errors import http_error
 from app.core.exceptions import AppError
-from app.schemas.uploads import CompleteUploadRequest, InitiateUploadRequest, OpenUploadBatchRequest
+from app.schemas.uploads import (
+    CompleteUploadRequest,
+    DriveImportRequest,
+    DriveResolveRequest,
+    InitiateUploadRequest,
+    OpenUploadBatchRequest,
+)
 from app.services.async_upload_service import VIDEO_EXTENSIONS
 from app.services.container import AppContainer
 
@@ -31,7 +37,37 @@ async def get_upload_limits(container: AppContainer = Depends(get_container)) ->
         "videoExtensions": sorted(VIDEO_EXTENSIONS),
         "maxConcurrentUploads": max(1, settings.max_concurrent_uploads_per_user),
         "maxBatchSize": max(2, settings.max_upload_batch_size),
+        "googleDrive": _google_drive_config(container),
     }
+
+
+def _google_drive_config(container: AppContainer) -> dict[str, object]:
+    """What the browser needs to sign in to Google and open the Picker. All of
+    it is public by design (an OAuth client id, a referrer-restricted browser
+    key, a project number); the server's own Drive key is never sent."""
+    settings = container.settings
+    if container.async_uploads.drive is None:
+        return {"enabled": False}
+    return {
+        "enabled": True,
+        "clientId": settings.google_oauth_client_id or None,
+        "pickerApiKey": settings.google_picker_api_key or None,
+        "appId": settings.google_cloud_project_number or None,
+        "scope": settings.google_drive_oauth_scope,
+    }
+
+
+@router.post("/drive/resolve")
+async def resolve_drive_reference(
+    payload: DriveResolveRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Describe the file a pasted Drive link names, or the files of a folder,
+    with whether each can be imported. Reads metadata only."""
+    try:
+        return await container.async_uploads.resolve_drive(payload.reference, access_token=payload.accessToken)
+    except Exception as error:
+        raise http_error(error, fallback_message="Could not read that Google Drive link.") from error
 
 
 @router.post("/batches", status_code=status.HTTP_201_CREATED, dependencies=[EXPENSIVE_OPERATION])
@@ -111,6 +147,26 @@ def _reject_oversized_part(request: Request, max_bytes: int) -> None:
             f"Upload part exceeds the {max_bytes // (1024 * 1024)} MB part size limit.",
             status_code=413,
         )
+
+
+@router.post(
+    "/{upload_id}/files/{file_id}/import",
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_upload_owner)],
+)
+async def import_upload_file(
+    upload_id: str,
+    file_id: str,
+    payload: DriveImportRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Fill one upload file from Google Drive: the server downloads it, so the
+    user's own connection is out of the path. Progress is on
+    ``GET /uploads/{id}`` (``files[].uploadedBytes`` and ``files[].import``)."""
+    try:
+        return await container.async_uploads.start_import(upload_id, file_id, payload)
+    except Exception as error:
+        raise http_error(error, fallback_message="Could not start the Google Drive import.", not_found_message="Upload not found.") from error
 
 
 @router.get("/{upload_id}", dependencies=[Depends(require_upload_owner)])

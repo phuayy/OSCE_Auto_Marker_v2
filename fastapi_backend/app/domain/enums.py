@@ -34,6 +34,15 @@ class UploadStatus(StrEnum):
     EXPIRED = "expired"
 
 
+class DriveImportStatus(StrEnum):
+    """Where a server-side fetch of one upload file from Google Drive stands
+    (``files[].import.status`` on an upload record)."""
+
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
 class ClipExportStatus(StrEnum):
     QUEUED = "queued"
     RUNNING = "running"
