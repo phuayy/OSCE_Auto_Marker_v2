@@ -15,6 +15,7 @@ from app.core.tasks import BackgroundTaskRegistry
 from app.core.utils import parse_iso, utc_now_iso
 from app.domain.actors import PROVENANCE_KEY, Actor
 from app.domain.case_study import case_study_file_meta, committed_file_meta
+from app.domain.communication_rubric_choice import SESSION_KEY
 from app.domain.enums import MediaPreparationStatus, TaskType, UploadFileKind, UploadProbeStatus, UploadStatus, Workflow
 from app.domain.session_lifecycle import fail_session
 from app.domain.sessions import SessionStatus, empty_outputs
@@ -27,6 +28,7 @@ from app.services.artifact_service import ensure_case_study_declaration, ensure_
 from app.services.event_service import EventService
 from app.services.job_queue_service import JobQueueService
 from app.services.rubric_asset_service import RubricAssetService
+from app.services.rubric_service import RubricService, RubricVersionNotFound
 from app.services.session_service import SessionService
 from app.services.upload_probe import HEAD_MAX_BYTES, ProbeVerdict, UploadHeadProber, facts_from_media
 from app.storage import ObjectStorage
@@ -56,6 +58,7 @@ class AsyncUploadService:
         rubric_assets: RubricAssetService,
         videos: VideoRepository,
         corpora: CorpusRepository | None = None,
+        rubrics: RubricService | None = None,
     ) -> None:
         self.settings = settings
         self.repository = repository
@@ -67,6 +70,7 @@ class AsyncUploadService:
         self.rubric_assets = rubric_assets
         self.videos = videos
         self.corpora = corpora
+        self.rubrics = rubrics
         # One lock per upload id. The upload record is a JSON file rewritten on
         # every part, so two parts of the same upload must never interleave
         # their read → mutate → write; different uploads stay independent.
@@ -101,6 +105,7 @@ class AsyncUploadService:
         """
         self._validate_declared_files(payload)
         corpus_snapshot = await self._resolve_corpus_snapshot(payload.corpusId)
+        rubric_choice = await self._resolve_communication_rubric(payload.communicationRubricVersionId)
         session_id = str(uuid4())
         upload_id = str(uuid4())
         expires_at = self._expires_at()
@@ -160,6 +165,10 @@ class AsyncUploadService:
             # Snapshot of the chosen transcription corpus (or None); inherited
             # by clip children so one pick covers every clip in the session.
             "corpus": corpus_snapshot,
+            # The communication rubric version this session is marked against
+            # (the active one unless the uploader chose another); inherited by
+            # clip children like the case study.
+            SESSION_KEY: rubric_choice,
             "upload": {
                 "id": upload_id,
                 "status": UploadStatus.INITIATED,
@@ -220,6 +229,14 @@ class AsyncUploadService:
             return await self.corpora.snapshot(corpus_id)
         except LookupError as error:
             raise AppError("Transcription corpus not found.", status_code=400) from error
+
+    async def _resolve_communication_rubric(self, version_id: str | None) -> dict[str, Any] | None:
+        if self.rubrics is None:
+            return None
+        try:
+            return await self.rubrics.version_choice(version_id)
+        except RubricVersionNotFound as error:
+            raise AppError(str(error), status_code=400) from error
 
     async def put_part(self, upload_id: str, file_id: str | None, part_number: int, body: bytes) -> dict[str, Any]:
         """Store one part and record it on the upload.

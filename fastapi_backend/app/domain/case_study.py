@@ -13,9 +13,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.core.exceptions import AppError
 from app.domain.enums import OutputKey
-from app.domain.sessions import IN_FLIGHT_STATUSES
+from app.domain.marking_inputs import ensure_marking_input_replaceable
 
 
 def committed_file_meta(
@@ -76,18 +75,10 @@ def case_study_for_child(parent_case_study: dict[str, Any]) -> dict[str, Any]:
 
 
 def ensure_case_study_replaceable(session: dict[str, Any]) -> None:
-    """Refuse (409) a swap that would leave marks resting on another rubric.
-
-    A clip child takes its case study from its recording; a run in flight is
-    reading the file; and a sheet already written was made against the current
-    one, so replacing it would make the record say otherwise.
-    """
-    if session.get("parentSessionId"):
-        raise AppError("Change the case study on the recording it was cut from.", status_code=409)
-    if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES:
-        raise AppError("This session is being processed; wait for it to finish.", status_code=409)
-    if (session.get("outputs") or {}).get(OutputKey.SCORES):
-        raise AppError(
-            "This session has already been marked; its marks were made against the current case study.",
-            status_code=409,
-        )
+    """Refuse (409) a swap that would leave content marks resting on another PDF."""
+    ensure_marking_input_replaceable(
+        session,
+        input_name="case study",
+        marked_output=OutputKey.SCORES,
+        marked_message="This session has already been marked; its marks were made against the current case study.",
+    )

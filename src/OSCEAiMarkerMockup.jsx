@@ -112,6 +112,9 @@ import {
   describeDetectionSettings,
   NO_DETECTION_REQUEST,
 } from '@/lib/detectionSettings';
+import CommunicationRubricVersionSelect from '@/components/CommunicationRubricVersionSelect';
+import { defaultVersionId } from '@/lib/communicationRubricChoice';
+import { useCommunicationRubricVersions } from '@/lib/useCommunicationRubricVersions';
 import { useSegmentationCatalog } from '@/lib/useSegmentationCatalog';
 import {
   INTERMISSION_KIND,
@@ -212,6 +215,11 @@ export default function OSCEAiMarkerMockup({
   // automatically applies to every clip assessed within that session.
   const [corpora, setCorpora] = useState([]);
   const [selectedCorpusId, setSelectedCorpusId] = useState('');
+  // The communication rubric version to mark against: the uploader's pick,
+  // else the latest.
+  const rubricVersions = useCommunicationRubricVersions();
+  const [chosenRubricVersionId, setChosenRubricVersionId] = useState('');
+  const communicationRubricVersionId = chosenRubricVersionId || defaultVersionId(rubricVersions.versions) || '';
   // CRUD lives in CorporaManager (shared with the Settings page); this modal
   // flag just shows it next to the pre-flight corpus picker.
   const [showCorpusManager, setShowCorpusManager] = useState(false);
@@ -1310,6 +1318,25 @@ export default function OSCEAiMarkerMockup({
     }
   }
 
+  // One picker for both the single upload's confirmation and the batch panel.
+  const communicationRubricField = (
+    <div>
+      <label htmlFor="communication-rubric-version" className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+        Communication rubric
+      </label>
+      <CommunicationRubricVersionSelect
+        id="communication-rubric-version"
+        value={communicationRubricVersionId}
+        onChange={setChosenRubricVersionId}
+        versions={rubricVersions.versions}
+        isLoading={rubricVersions.isLoading}
+      />
+      <p className="mt-1 text-[11px] text-slate-500">
+        The version the communication is marked against. It can be changed until it is marked.
+      </p>
+    </div>
+  );
+
   // The upload options shared by the single form and the batch panel; the
   // session name is the one thing each supplies for itself.
   function buildUploadRequest() {
@@ -1318,6 +1345,7 @@ export default function OSCEAiMarkerMockup({
       autoProcess: true,
       ...(uploadFlow === Workflow.LONG ? buildDetectionRequest(detectionSettings) : NO_DETECTION_REQUEST),
       corpusId: selectedCorpusId || null,
+      communicationRubricVersionId: communicationRubricVersionId || null,
     };
   }
 
@@ -2367,7 +2395,10 @@ export default function OSCEAiMarkerMockup({
                 />
 
                 {batchMode ? (
-                  <BatchUploadPanel batch={batchUpload} caseStudy={caseStudyFile} />
+                  <div className="space-y-4">
+                    {communicationRubricField}
+                    <BatchUploadPanel batch={batchUpload} caseStudy={caseStudyFile} />
+                  </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-3 pt-2">
                     <Button
@@ -2628,6 +2659,7 @@ export default function OSCEAiMarkerMockup({
               onRequestRescore={setRescoreTarget}
               onRedetectQueued={finishRedetect}
               onCaseStudyReplaced={setSession}
+              onCommunicationRubricChanged={setSession}
               deleteClipAssessment={deleteClipAssessment}
               openClipAssessmentView={openClipAssessmentView}
               deletingSessionId={deletingSessionId}
@@ -2749,6 +2781,8 @@ export default function OSCEAiMarkerMockup({
                       to every clip marked in this session.
                     </p>
                   </div>
+
+                  {communicationRubricField}
 
                   <div>
                     <label htmlFor="session-name-input" className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">

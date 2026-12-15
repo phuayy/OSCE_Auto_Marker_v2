@@ -406,6 +406,9 @@ class SessionService:
             }
             if session.get("corpus")
             else None,
+            # The communication rubric version this session is marked against
+            # (None: from before the choice existed; the active one applies).
+            "communicationRubric": session.get("communicationRubric") or None,
             "files": {
                 "video": {
                     "originalName": video.get("originalName"),

@@ -25,6 +25,11 @@ import { describeProcessingStage, formatProcessingStageLabel } from '@/lib/proce
 import { describeCreator } from '@/lib/provenance';
 import { canMutateSession } from '@/lib/authz';
 import { rescoreAvailability } from '@/lib/rescoreAction';
+import {
+  communicationRubricChangeAvailability,
+  describeCommunicationRubricChanged,
+  describeSessionRubric,
+} from '@/lib/communicationRubricChoice';
 import { caseStudySwapAvailability, describeCaseStudySwapped } from '@/lib/caseStudySwap';
 import { formatWhen } from '@/lib/rubricApi';
 import { INTERMISSION_KIND } from '@/lib/manualTimeline.js';
@@ -75,6 +80,7 @@ import ManualTimelineEditor from '@/workspace/ManualTimelineEditor.jsx';
 import StudentClipSplitterCard from '@/workspace/StudentClipSplitterCard.jsx';
 import RedetectPanel from '@/workspace/RedetectPanel.jsx';
 import CaseStudySwapDialog from '@/workspace/CaseStudySwapDialog.jsx';
+import CommunicationRubricDialog from '@/workspace/CommunicationRubricDialog.jsx';
 import {
   ContentSheetEmptyState,
   FeedbackBlock,
@@ -138,6 +144,7 @@ export default function SessionWorkspace({
   onRequestRescore,
   onRedetectQueued,
   onCaseStudyReplaced,
+  onCommunicationRubricChanged,
   deleteClipAssessment,
   openClipAssessmentView,
   deletingSessionId,
@@ -157,6 +164,9 @@ export default function SessionWorkspace({
   const caseStudySwapOffered = mayMutate && caseStudySwapAvailability(session).allowed;
   const [isSwappingCaseStudy, setIsSwappingCaseStudy] = useState(false);
   const [caseStudyNotice, setCaseStudyNotice] = useState('');
+  const rubricChange = communicationRubricChangeAvailability(session);
+  const [isChangingRubric, setIsChangingRubric] = useState(false);
+  const [rubricNotice, setRubricNotice] = useState('');
   const caseStudyReplacedAt = formatWhen(session?.files?.caseStudy?.replacedAt);
   // The same, for a long recording's clips: any clip with a finished child.
   const rescoreClipsOffered =
@@ -630,6 +640,21 @@ export default function SessionWorkspace({
                       </Button>
                     ) : null}
                   </div>
+                  <div className="flex items-baseline gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700">
+                    <dt className="text-xs font-semibold text-slate-500">Communication rubric</dt>
+                    <dd>{describeSessionRubric(session)}</dd>
+                    {mayMutate ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!rubricChange.allowed}
+                        title={rubricChange.reason || undefined}
+                        onClick={() => setIsChangingRubric(true)}
+                      >
+                        Change
+                      </Button>
+                    ) : null}
+                  </div>
                   {creator ? (
                     <div className="flex items-baseline gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-slate-700">
                       <dt className="text-xs font-semibold text-slate-500">{creator.verb}</dt>
@@ -650,7 +675,23 @@ export default function SessionWorkspace({
                     {caseStudyNotice}
                   </p>
                 ) : null}
+                {rubricNotice ? (
+                  <p className="mt-3 text-sm text-emerald-700" role="status">
+                    {rubricNotice}
+                  </p>
+                ) : null}
                 <AnimatePresence>
+                  {isChangingRubric && (
+                    <CommunicationRubricDialog
+                      session={session}
+                      onClose={() => setIsChangingRubric(false)}
+                      onDone={(updated) => {
+                        setIsChangingRubric(false);
+                        setRubricNotice(describeCommunicationRubricChanged(updated));
+                        onCommunicationRubricChanged(updated);
+                      }}
+                    />
+                  )}
                   {isSwappingCaseStudy && (
                     <CaseStudySwapDialog
                       sessionId={session.id}

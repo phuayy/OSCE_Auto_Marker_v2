@@ -18,6 +18,7 @@ from app.domain.sessions import session_video_path
 from app.schemas.sessions import (
     AssessClipsRequest,
     BulkSessionsRequest,
+    CommunicationRubricChoiceRequest,
     ManualClipsRequest,
     RecropClipRequest,
     RenameClipRequest,
@@ -27,6 +28,7 @@ from app.schemas.sessions import (
 )
 from app.schemas.uploads import RedetectRequest
 from app.services.container import AppContainer
+from app.services.rubric_service import RubricVersionNotFound
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -355,6 +357,27 @@ async def replace_case_study(
         session = await container.case_study.replace(session_id, case_study)
     except Exception as error:
         raise http_error(error, fallback_message="The case study could not be replaced.", not_found_message="Session not found.") from error
+    return {"session": container.sessions.public_session(session)}
+
+
+@router.put("/{session_id}/communication-rubric", dependencies=[Depends(require_session_owner)])
+async def choose_communication_rubric(
+    session_id: str,
+    payload: CommunicationRubricChoiceRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Pin the communication rubric version a session that has not been marked
+    is marked against. No compute, so it spends no expensive-operation budget."""
+    try:
+        session = await container.communication_rubric_choice.choose(session_id, payload.versionId)
+    except RubricVersionNotFound as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except Exception as error:
+        raise http_error(
+            error,
+            fallback_message="The communication rubric could not be changed.",
+            not_found_message="Session not found.",
+        ) from error
     return {"session": container.sessions.public_session(session)}
 
 

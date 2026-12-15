@@ -47,6 +47,7 @@ OSCE-AI-FYP/
 │   │   ├── ManualTimelineEditor.jsx    # Manual crop timeline (separators, labels, Export clips)
 │   │   ├── RedetectPanel.jsx           # "Re-detect" crop tab: detection settings form, inline confirm, POST /redetect
 │   │   ├── CaseStudySwapDialog.jsx     # Header "Replace" dialog: pick a PDF, PUT /case-study
+│   │   ├── CommunicationRubricDialog.jsx # Header "Change" dialog: pick a communication rubric version, PUT /communication-rubric
 │   │   ├── CommunicationScoresTab.jsx  # Communication rubric tab
 │   │   ├── StudentClipSplitterCard.jsx # Auto-split clip list + per-clip trim
 │   │   └── primitives.jsx              # StatusRow / Metric / FeedbackBlock / ContentSheetEmptyState / IndicatorList
@@ -82,6 +83,8 @@ OSCE-AI-FYP/
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
 │   │   ├── redetectAction.js   # Re-detect: endpoint, request (= buildDetectionRequest), availability, notice (pure)
 │   │   ├── caseStudySwap.js    # Case-study swap: eligibility mirroring the server's rule, multipart form, confirmation (pure)
+│   │   ├── communicationRubricChoice.js # A session's communication rubric version: default (latest), option labels, change eligibility mirroring the server, wording (pure)
+│   │   ├── useCommunicationRubricVersions.js # Fetches the rubric version list once per mount; non-fatal
 │   │   ├── clipAssessments.js  # Clip -> its newest child session, run status, stale-cut flag (pure)
 │   │   ├── coalesce.js         # Single-flight wrapper: a burst of refresh triggers = one run + one catch-up (pure)
 │   │   ├── lookupTable.js      # lookupTable({...}): the null-prototype frozen table every key -> value table is built with (pure)
@@ -148,6 +151,8 @@ OSCE-AI-FYP/
 │       ├── domain/
 │       │   ├── users.py        # UserRole / UserStatus / ActionTokenPurpose, normalisers, password policy
 │       │   ├── browser_media.py # What a browser plays and which playback step a file needs (container + codecs; pure)
+│       │   ├── marking_inputs.py  # ensure_marking_input_replaceable: the one rule for swapping a marking input (clip child, in flight, already marked) (pure)
+│       │   ├── communication_rubric_choice.py # session.communicationRubric: the record, the clip child's copy, when it may change (pure)
 │       │   ├── case_study.py   # files.caseStudy record builder (upload + swap), the copy a clip child carries, when a case study may be swapped (pure)
 │       │   ├── actors.py       # Actor (who a request acts as) + the createdBy provenance snapshot
 │       │   ├── access.py       # may_mutate / ensure_may_mutate — creator-or-admin gate on a provenance-bearing record
@@ -186,6 +191,7 @@ OSCE-AI-FYP/
 │       │   ├── session_service.py
 │       │   ├── session_bulk_service.py  # POST /api/sessions/bulk: action registry, per-item ownership + results
 │       │   ├── pipeline_service.py      # Orchestrates full assessment pipeline
+│       │   ├── communication_rubric_choice_service.py # Pin a session's communication rubric version before it is marked (PUT /api/sessions/{id}/communication-rubric)
 │       │   ├── case_study_service.py    # Swap a session's case-study PDF before it is marked (PUT /api/sessions/{id}/case-study)
 │       │   ├── clip_service.py          # Auto-crop, clip export planning/execution, clip assessment
 │       │   ├── async_upload_service.py  # Chunked multipart upload + assembly
@@ -313,6 +319,7 @@ AppContainer
  ├── pipeline          PipelineService(sessions, events, media, scoring, assessments)
  ├── clips             ClipService(sessions, events, media, pipeline, jobs)
  ├── case_study        CaseStudyService(settings, sessions, jobs, storage, rubric_assets)
+ ├── communication_rubric_choice CommunicationRubricChoiceService(sessions, jobs, rubrics)
  ├── async_uploads     AsyncUploadService(settings, repo, sessions, storage, jobs, media, events, rubric_assets, videos)
  ├── users             UserRepository(orm_database)
  ├── user_directory    UserDirectory(users, changes) — what AuthService verifies every token against
@@ -2084,6 +2091,10 @@ results; successes leave the selection).
   `lib/caseStudySwap.js` mirrors the server's `ensure_case_study_replaceable` (clip child, in flight, already
   marked) so the button is offered only when the `PUT /sessions/{id}/case-study` would be accepted; the
   answer's session replaces the open one through the dashboard's `setSession` (no workspace refetch).
+- Communication rubric version (`components/CommunicationRubricVersionSelect.jsx`, the one dropdown): in the
+  upload confirmation and above the batch panel, defaulted to the active version (`defaultVersionId`), sent as
+  `communicationRubricVersionId`; in the workspace header, "Change" opens `workspace/CommunicationRubricDialog.jsx`
+  (`PUT /sessions/{id}/communication-rubric`, the same `setSession` hand-back as the case-study swap).
 - `describeProcessingStage(entry)` — maps list-projection fields to the card's
   human-readable stage + completion fraction.
 
@@ -3132,6 +3143,25 @@ output record `rubricVersionId` / `rubricVersionNumber`, so a score can be
 traced to the version it was marked against; the communication tab says which
 (`sheetRubricVersionLabel` in [lib/rubricVersions.js](src/lib/rubricVersions.js)).
 A session already scored keeps its marks until it is re-run.
+
+**Every version stays usable: a session pins the one it is marked against.**
+`session.communicationRubric = {versionId, versionNumber, changedAt?}`
+([domain/communication_rubric_choice.py](fastapi_backend/app/domain/communication_rubric_choice.py)).
+The upload's `initiate` takes `communicationRubricVersionId` (null = the version
+active at upload; unknown = 400) and records it; `PUT
+/api/sessions/{id}/communication-rubric` `{versionId}` (owner-gated, no budget,
+404 unknown version) repoints it until the session's communication is marked:
+the refusals are the case study's (`ensure_marking_input_replaceable` in
+[domain/marking_inputs.py](fastapi_backend/app/domain/marking_inputs.py): clip
+child, in flight, `communicationScores` present), plus an export job occupying
+the session. A clip child copies its recording's choice when it is created and
+when a finished child is re-assessed. `RubricService.scoring_rubric(choice)` is
+what the communication scorer is handed: a pinned version is written once to
+`auth/communication_rubric_versions/<id>.json` (version rows never change, so
+an existing file is already right), and a session with no choice (from before
+this) gets the active file as before. A pinned version that no longer exists is
+a non-retryable 422. Activating a new version changes no session that already
+pinned another.
 
 ### Prompt-version audit ledger
 

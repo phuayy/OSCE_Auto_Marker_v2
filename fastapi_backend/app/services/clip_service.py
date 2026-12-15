@@ -13,6 +13,7 @@ from app.core.locks import KeyedLocks
 from app.core.logging_utils import log_context
 from app.domain.actors import PROVENANCE_KEY, Actor, provenance_of
 from app.domain.case_study import case_study_for_child
+from app.domain.communication_rubric_choice import SESSION_KEY as COMMUNICATION_RUBRIC_KEY, communication_rubric_for_child
 from app.domain.clip_summaries import aggregate_clip_summaries, build_clip_summary_row
 from app.domain.enums import (
     ClipExportPhase,
@@ -1264,6 +1265,7 @@ class ClipService:
             # Inherit the parent's transcription-corpus snapshot so the corpus
             # picked at upload biases every clip assessed within the session.
             "corpus": parent_session.get("corpus"),
+            COMMUNICATION_RUBRIC_KEY: communication_rubric_for_child(parent_session),
             "files": {
                 "video": {
                     "originalName": clip.get("fileName")
@@ -1387,6 +1389,7 @@ class ClipService:
 
         clip_source = self._clip_source(clip)
         parent_case_study = (parent_session.get("files") or {}).get("caseStudy") or {}
+        rubric_choice = communication_rubric_for_child(parent_session)
         video_meta = {
             "originalName": clip.get("fileName") or clip_path.name,
             "fileName": clip.get("fileName") or clip_path.name,
@@ -1404,6 +1407,7 @@ class ClipService:
             files["video"] = video_meta
             # A swap on the recording since the last run reaches this clip now.
             files["caseStudy"] = case_study_for_child(parent_case_study)
+            current[COMMUNICATION_RUBRIC_KEY] = rubric_choice
             current["clipSource"] = clip_source
             return None
 

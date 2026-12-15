@@ -58,7 +58,7 @@ export default function CaseStudySwapDialog({ sessionId, onClose, onDone }) {
       initialFocus={inputRef}
     >
       <Card className="border-slate-200 bg-white shadow-xl">
-        <CardContent className="space-y-4 p-6">
+        <CardContent className="space-y-4 p-6 pt-6">
         <h2 id="case-study-swap-title" className="text-lg font-semibold text-slate-900">
           Replace the case study
         </h2>

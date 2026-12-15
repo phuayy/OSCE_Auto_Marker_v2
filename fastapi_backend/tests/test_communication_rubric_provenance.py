@@ -185,11 +185,14 @@ def test_legacy_top_level_communication_rubric_id_still_populates_the_column(tmp
 
 
 class _RubricService:
-    def __init__(self, parsed: dict[str, Any] | None) -> None:
+    def __init__(self, parsed: dict[str, Any] | None, path: Path = Path("/nonexistent/rubric.json")) -> None:
         self._parsed = parsed
+        self._path = path
+        self.choices: list[Any] = []
 
-    async def ensure_parsed(self) -> dict[str, Any] | None:
-        return self._parsed
+    async def scoring_rubric(self, choice: dict[str, Any] | None) -> tuple[dict[str, Any] | None, Path]:
+        self.choices.append(choice)
+        return self._parsed, self._path
 
 
 @pytest.mark.parametrize("parsed", [None, {}])
@@ -240,3 +243,28 @@ def test_rubric_version_recorded_on_the_communication_output(tmp_path: Path) -> 
     assert result["rubricVersionId"] == "v-uuid"
     assert result["rubricVersionNumber"] == 4
     assert result["rubricAssetId"] == "asset-9"
+
+
+def test_the_scorer_reads_the_sessions_pinned_rubric(tmp_path: Path) -> None:
+    """The session's chosen version decides the file handed to the scorer."""
+    transcript = tmp_path / "transcript.json"
+    transcript.write_text(TRANSCRIPT_JSON, encoding="utf-8")
+    pinned = tmp_path / "pinned.json"
+    pinned.write_text("{}", encoding="utf-8")
+
+    def write_communication_scores(args: list[str]) -> None:
+        output_path = Path(_flag(args, "--output"))
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(COMMUNICATION_PAYLOAD), encoding="utf-8")
+
+    runner = RecordingRunner(write_communication_scores)
+    pipeline = _pipeline(tmp_path, runner)
+    rubrics = _RubricService({"rubric_version": {"id": "v-1", "number": 1}}, pinned)
+    pipeline.rubric_service = rubrics
+    choice = {"versionId": "v-1", "versionNumber": 1}
+    session = {"id": "s1", "communicationRubric": choice, "outputs": {"transcript": {"absolutePath": str(transcript)}}}
+
+    asyncio.run(pipeline.run_communication_scoring(session, None))
+
+    assert rubrics.choices == [choice]
+    assert _flag(runner.calls[0], "--parsed-rubric") == str(pinned)

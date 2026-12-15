@@ -254,6 +254,8 @@ class UploadMetadataMixin(DetectionSettingsFields):
     # Optional transcription-corpus id whose terms bias WhisperX for the whole
     # session (and every clip child). None/""/"none" = plain transcription.
     corpusId: str | None = None
+    # The communication rubric version to mark against; None = the active one.
+    communicationRubricVersionId: str | None = Field(default=None, max_length=64)
 
     @field_validator("workflow", mode="before")
     @classmethod
