@@ -39,3 +39,9 @@ test('the upload preview says the upload still works', () => {
   assert.match(message, /can still upload/);
   assert.doesNotMatch(message, /convert it/);
 });
+
+test("a refused range request mid-video is a network failure, though Chrome's wording names the demuxer", () => {
+  const error = { code: 2, message: 'PipelineStatus::PIPELINE_ERROR_READ: FFmpegDemuxer: data source error' };
+  assert.equal(classifyMediaError(error), MEDIA_FAILURE.NETWORK);
+  assert.doesNotMatch(describeMediaError(error), /format/);
+});

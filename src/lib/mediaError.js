@@ -42,9 +42,12 @@ export function classifyMediaError(mediaError, { local = false } = {}) {
   const code = Number(mediaError.code) || 0;
   const message = String(mediaError.message || '');
   if (code === MEDIA_ERR_ABORTED) return MEDIA_FAILURE.NONE;
+  // Before the wording: Chrome reports a refused range request mid-video as
+  // code 2 "PIPELINE_ERROR_READ: FFmpegDemuxer: data source error", which names
+  // the demuxer but is a transport failure (a lapsed stream ticket, usually).
+  if (code === MEDIA_ERR_NETWORK) return MEDIA_FAILURE.NETWORK;
   if (code === MEDIA_ERR_DECODE || FORMAT_WORDING.test(message)) return MEDIA_FAILURE.FORMAT;
   if (code === MEDIA_ERR_SRC_NOT_SUPPORTED && local) return MEDIA_FAILURE.FORMAT;
-  if (code === MEDIA_ERR_NETWORK) return MEDIA_FAILURE.NETWORK;
   return MEDIA_FAILURE.ACCESS;
 }
 
