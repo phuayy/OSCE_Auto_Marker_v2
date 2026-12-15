@@ -29,6 +29,11 @@ says (an export never moves it). ``prepare_media`` only adds the player's
 derivatives beside whatever runs, so it occupies nothing. The job rows are the
 authority on this: ``JobQueueService.ensure_session_unoccupied`` reads them.
 
+``stitch_recording`` is the one task that hands its session on: it joins an
+upload's recordings and then queues the successors itself (see
+``app.services.recording_stitching``), which is why ``JobQueueService.enqueue``
+can excuse it from the occupancy it still holds while it does.
+
 Each task also belongs to a **lane** (``JobLane``): the pool of local worker
 slots it runs in. ``prepare_media`` has its own, so a transcode starts at once
 instead of queueing behind the scoring runs that hold every main slot, and never
@@ -90,6 +95,10 @@ async def _run_prepare_media(pipeline: Any, _clips: Any, session_id: str, _paylo
     await pipeline.prepare_media_by_id(session_id)
 
 
+async def _run_stitch_recording(pipeline: Any, _clips: Any, session_id: str, payload: dict[str, Any]) -> None:
+    await pipeline.stitch_recording_by_id(session_id, payload)
+
+
 async def _run_export_clips(_pipeline: Any, clips: Any, session_id: str, payload: dict[str, Any]) -> None:
     await clips.export_clips_by_id(session_id, payload)
 
@@ -98,6 +107,9 @@ JOB_TASK_TYPES: dict[str, JobTaskSpec] = {
     spec.name: spec
     for spec in (
         JobTaskSpec(name=TaskType.PROCESS_SESSION, run=_run_process_session, activity="Processing"),
+        JobTaskSpec(
+            name=TaskType.STITCH_RECORDING, run=_run_stitch_recording, activity="Joining recordings"
+        ),
         JobTaskSpec(name=TaskType.AUTO_CROP, run=_run_auto_crop, activity="Splitting into clips"),
         JobTaskSpec(
             name=TaskType.EXPORT_CLIPS,

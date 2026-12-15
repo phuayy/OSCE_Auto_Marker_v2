@@ -56,6 +56,7 @@ from app.services.event_service import EventService
 from app.services.idle_shutdown_service import IdleShutdownService
 from app.services.job_queue_service import JobQueueService
 from app.services.pipeline_service import PipelineService
+from app.services.recording_stitching import RecordingStitcher
 from app.services.prompt_registry_service import PromptRegistryService
 from app.services.rubric_asset_service import RubricAssetService
 from app.services.rubric_service import RubricService
@@ -461,6 +462,7 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         preferences=preferences,
         gpu=gpu,
     )
+    videos = VideoRepository(orm_database)
     pipeline = PipelineService(
         sessions,
         events,
@@ -471,8 +473,8 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         preprocessor=preprocessor,
         preferences=preferences,
         transcription=transcription,
+        stitcher=RecordingStitcher(active_settings, sessions, storage, media, videos, jobs),
     )
-    videos = VideoRepository(orm_database)
     # Built before ClipService because a repeat assessment of a clip re-runs
     # the child session that already exists rather than creating a second one,
     # and re-running a session is this service's job — not a second copy of it

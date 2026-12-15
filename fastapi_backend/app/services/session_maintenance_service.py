@@ -11,7 +11,7 @@ from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
-from app.domain.enums import ClipKind, OutputKey, PipelineStep, RescoreCode, ScoringBranch, TaskType, Workflow
+from app.domain.enums import ClipKind, OutputKey, PipelineStep, RescoreCode, ScoringBranch, TaskType
 from app.domain.outputs import OUTPUT_SPECS
 from app.domain.session_lifecycle import sync_current_step
 from app.domain.sessions import (
@@ -23,6 +23,7 @@ from app.domain.sessions import (
     session_video_path,
     source_video,
     source_video_in_use,
+    task_type_for_workflow,
 )
 from app.repositories.notification_repository import NotificationRepository
 from app.repositories.video_repository import VideoRepository
@@ -525,9 +526,9 @@ class SessionMaintenanceService:
         """
         if session.get("parentSessionId"):
             return TaskType.PROCESS_SESSION
-        if str(session.get("workflow") or "").lower() == Workflow.LONG or session_clips(session):
+        if session_clips(session):
             return TaskType.AUTO_CROP
-        return TaskType.PROCESS_SESSION
+        return task_type_for_workflow(session.get("workflow"))
 
     async def _admit(
         self,
