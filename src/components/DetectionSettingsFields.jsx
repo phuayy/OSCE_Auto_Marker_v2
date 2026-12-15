@@ -112,62 +112,6 @@ export default function DetectionSettingsFields({ value, onChange, presets, vide
               </button>
             ))}
           </div>
-
-          {value.preset === CUSTOM_PRESET_ID && (
-            <div className="mt-2 grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:grid-cols-3">
-              <label className="block">
-                <span className="block text-[11px] font-medium text-slate-600">People on screen</span>
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  step={1}
-                  value={value.custom.minPeople}
-                  onChange={(event) =>
-                    onChange(setDetectionCustomValue(value, 'minPeople', event.target.value))
-                  }
-                  className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
-                />
-                <span className="mt-1 block text-[11px] text-slate-500">
-                  Minimum for a station to count as running.
-                </span>
-              </label>
-              <label className="block">
-                <span className="block text-[11px] font-medium text-slate-600">Min person height</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={0.95}
-                  step={0.05}
-                  value={value.custom.minBoxHeightRatio}
-                  onChange={(event) =>
-                    onChange(setDetectionCustomValue(value, 'minBoxHeightRatio', event.target.value))
-                  }
-                  className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
-                />
-                <span className="mt-1 block text-[11px] text-slate-500">
-                  Fraction of frame height. 0 counts every detection, limbs included.
-                </span>
-              </label>
-              <label className="block">
-                <span className="block text-[11px] font-medium text-slate-600">Min station length</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={3600}
-                  step={10}
-                  value={value.custom.minSessionSeconds}
-                  onChange={(event) =>
-                    onChange(setDetectionCustomValue(value, 'minSessionSeconds', event.target.value))
-                  }
-                  className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
-                />
-                <span className="mt-1 block text-[11px] text-slate-500">
-                  Seconds. Shorter detections are discarded as false starts.
-                </span>
-              </label>
-            </div>
-          )}
         </div>
       )}
       {isDetectionRegionFocusOffered(value) && (
@@ -227,6 +171,69 @@ export default function DetectionSettingsFields({ value, onChange, presets, vide
           <p className="mt-2 text-[11px] text-slate-500">
             At least one side must stay on — the last enabled checkbox cannot be turned off.
           </p>
+        </div>
+      )}
+      {value.method === SegmentationMethod.PERSON && value.preset === CUSTOM_PRESET_ID && (
+        <div className="mt-3 border-t border-slate-100 pt-3">
+          <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            Who counts as a person
+          </div>
+          <p className="mb-2 text-[11px] text-slate-500">
+            How many people must be detected in the area above, and how big and how long, for a station to count.
+          </p>
+          <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:grid-cols-3">
+            <label className="block">
+              <span className="block text-[11px] font-medium text-slate-600">People on screen</span>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                step={1}
+                value={value.custom.minPeople}
+                onChange={(event) =>
+                  onChange(setDetectionCustomValue(value, 'minPeople', event.target.value))
+                }
+                className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
+              />
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Minimum for a station to count as running.
+              </span>
+            </label>
+            <label className="block">
+              <span className="block text-[11px] font-medium text-slate-600">Min person height</span>
+              <input
+                type="number"
+                min={0}
+                max={0.95}
+                step={0.05}
+                value={value.custom.minBoxHeightRatio}
+                onChange={(event) =>
+                  onChange(setDetectionCustomValue(value, 'minBoxHeightRatio', event.target.value))
+                }
+                className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
+              />
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Fraction of frame height. 0 counts every detection, limbs included.
+              </span>
+            </label>
+            <label className="block">
+              <span className="block text-[11px] font-medium text-slate-600">Min station length</span>
+              <input
+                type="number"
+                min={0}
+                max={3600}
+                step={10}
+                value={value.custom.minSessionSeconds}
+                onChange={(event) =>
+                  onChange(setDetectionCustomValue(value, 'minSessionSeconds', event.target.value))
+                }
+                className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 text-sm"
+              />
+              <span className="mt-1 block text-[11px] text-slate-500">
+                Seconds. Shorter detections are discarded as false starts.
+              </span>
+            </label>
+          </div>
         </div>
       )}
       {value.method === SegmentationMethod.PERSON && (
