@@ -36,6 +36,25 @@ def ensure_pdf_file(path: Path) -> None:
         )
 
 
+def ensure_case_study_declaration(
+    settings: Settings, *, file_name: str, size_bytes: int, mime_type: str | None
+) -> None:
+    """The checks a case-study PDF's *claims* must pass, whichever door it
+    comes through (a chunked upload's declaration, a replacement's form part):
+    within the size cap, named ``.pdf``, and not declared as another type.
+    What the bytes are is judged afterwards by :func:`ensure_pdf_file`."""
+    if size_bytes > settings.max_pdf_upload_bytes:
+        raise case_study_too_large(settings)
+    if Path(file_name).suffix.lower() != ".pdf":
+        raise AppError("caseStudy must be a PDF file.", status_code=400)
+    if mime_type and mime_type != "application/pdf":
+        raise AppError("caseStudy MIME type must be application/pdf.", status_code=400)
+
+
+def case_study_too_large(settings: Settings) -> AppError:
+    return AppError(f"caseStudy PDF exceeds the {settings.max_pdf_upload_mb} MB limit.", status_code=413)
+
+
 class ArtifactService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings

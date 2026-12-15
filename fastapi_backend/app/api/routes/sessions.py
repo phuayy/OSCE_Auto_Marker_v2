@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 
 from app.api.dependencies import (
@@ -18,6 +18,7 @@ from app.domain.sessions import session_video_path
 from app.schemas.sessions import (
     AssessClipsRequest,
     BulkSessionsRequest,
+    CommunicationRubricChoiceRequest,
     ManualClipsRequest,
     RecropClipRequest,
     RenameClipRequest,
@@ -25,7 +26,9 @@ from app.schemas.sessions import (
     RescoreClipsRequest,
     RescoreRequest,
 )
+from app.schemas.uploads import RedetectRequest
 from app.services.container import AppContainer
+from app.services.rubric_service import RubricVersionNotFound
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
 
@@ -309,6 +312,17 @@ async def auto_crop_session(session_id: str, container: AppContainer = Depends(g
         raise http_error(error, fallback_message="Auto-crop could not be queued.", not_found_message="Session not found.") from error
 
 
+@router.post("/{session_id}/redetect", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
+async def redetect_session(
+    session_id: str, body: RedetectRequest, container: AppContainer = Depends(get_container)
+) -> dict[str, object]:
+    """Re-run a long recording's segmentation with new detection settings (202)."""
+    try:
+        return await container.session_maintenance.redetect_session(session_id, body.session_fields())
+    except Exception as error:
+        raise http_error(error, fallback_message="Detection could not be queued.", not_found_message="Session not found.") from error
+
+
 @router.post("/{session_id}/process", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])
 async def process_session(session_id: str, container: AppContainer = Depends(get_container)) -> dict[str, object]:
     try:
@@ -326,6 +340,45 @@ async def prepare_session_media(session_id: str, container: AppContainer = Depen
         return await container.session_maintenance.request_media_preparation(session_id)
     except Exception as error:
         raise http_error(error, fallback_message="Video preparation could not be queued.", not_found_message="Session not found.") from error
+
+
+@router.put("/{session_id}/case-study", dependencies=[Depends(require_session_owner)])
+async def replace_case_study(
+    session_id: str,
+    case_study: UploadFile | None = File(None, alias="caseStudy"),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Replace the case study (rubric PDF) of a session that has not been
+    marked, without uploading the recording again. No compute, so it spends no
+    expensive-operation budget; the body cap is set per route in ``main.py``."""
+    if case_study is None:
+        raise HTTPException(status_code=400, detail="The caseStudy PDF file is required.")
+    try:
+        session = await container.case_study.replace(session_id, case_study)
+    except Exception as error:
+        raise http_error(error, fallback_message="The case study could not be replaced.", not_found_message="Session not found.") from error
+    return {"session": container.sessions.public_session(session)}
+
+
+@router.put("/{session_id}/communication-rubric", dependencies=[Depends(require_session_owner)])
+async def choose_communication_rubric(
+    session_id: str,
+    payload: CommunicationRubricChoiceRequest,
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Pin the communication rubric version a session that has not been marked
+    is marked against. No compute, so it spends no expensive-operation budget."""
+    try:
+        session = await container.communication_rubric_choice.choose(session_id, payload.versionId)
+    except RubricVersionNotFound as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except Exception as error:
+        raise http_error(
+            error,
+            fallback_message="The communication rubric could not be changed.",
+            not_found_message="Session not found.",
+        ) from error
+    return {"session": container.sessions.public_session(session)}
 
 
 @router.post("/{session_id}/clips/manual", status_code=202, dependencies=[Depends(require_session_owner), EXPENSIVE_OPERATION])

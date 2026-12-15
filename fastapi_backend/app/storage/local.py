@@ -27,6 +27,7 @@ from app.storage.base import (
     source_is_purged,
     PreparedUploadFile,
     build_object_key,
+    build_replacement_object_key,
     build_storage_ref,
     find_upload_file,
     hash_path,
@@ -323,6 +324,34 @@ class LocalObjectStorageService:
 
     async def verify_received(self, upload: dict[str, Any], file_record: dict[str, Any]) -> None:
         self._require_planned_parts(file_record)
+
+    async def store_object(
+        self, *, session_id: str, kind: str, safe_name: str, source_path: Path, mime_type: str
+    ) -> dict[str, Any]:
+        key = build_replacement_object_key(
+            object_prefix=self.settings.object_prefix, session_id=session_id, kind=kind, safe_name=safe_name
+        )
+        final_path = self._resolve_key_path(key)
+
+        def _move() -> tuple[int, str]:
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            size = source_path.stat().st_size
+            digest = hash_path(source_path)
+            # Copied beside the target first: the staging area may be another
+            # filesystem, and a rename cannot cross one.
+            tmp_path = final_path.with_name(f".{final_path.name}.{uuid4().hex}.partial")
+            try:
+                shutil.copyfile(source_path, tmp_path)
+                atomic_replace(tmp_path, final_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            source_path.unlink(missing_ok=True)
+            return size, digest
+
+        size_bytes, digest = await asyncio.to_thread(_move)
+        return self._storage_ref(
+            key=key, path=final_path, size_bytes=size_bytes, mime_type=mime_type, digest=digest
+        )
 
     def _require_planned_parts(self, file_record: dict[str, Any]) -> None:
         """The ledger is exactly the plan: every part present at its planned

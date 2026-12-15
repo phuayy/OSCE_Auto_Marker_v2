@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal, Protocol, runtime_checkable
+from uuid import uuid4
 
 
 from app.core.exceptions import AppError
@@ -174,6 +175,18 @@ class ObjectStorage(Protocol):
         files, locally; nothing, on a backend that received the bytes directly).
         """
 
+    async def store_object(
+        self, *, session_id: str, kind: SourceFileKind, safe_name: str, source_path: Path, mime_type: str
+    ) -> dict[str, Any]:
+        """Commit a file this server already holds as a NEW object; return its ref.
+
+        For a source that arrives outside the chunked upload (a replaced case
+        study). The key is minted fresh on every call and never overwrites:
+        the object it replaces may be a deduplicated rubric asset other
+        sessions point at. ``source_path`` is consumed (moved or deleted) on
+        success; on failure the caller still owns it.
+        """
+
     async def delete_committed_object(self, storage_ref: dict[str, Any]) -> bool:
         """Delete one already-committed object this deployment owns.
 
@@ -206,6 +219,16 @@ class ObjectStorage(Protocol):
 def build_object_key(*, object_prefix: str, session_id: str, kind: SourceFileKind, safe_name: str) -> str:
     prefix = f"{object_prefix}/" if object_prefix else ""
     return f"{prefix}sessions/{session_id}/source/{kind}/{safe_name}"
+
+
+def build_replacement_object_key(
+    *, object_prefix: str, session_id: str, kind: SourceFileKind, safe_name: str
+) -> str:
+    """A key no earlier object of this session can hold: the usual key with a
+    random segment before the file name, so a replacement never overwrites."""
+    return build_object_key(
+        object_prefix=object_prefix, session_id=session_id, kind=kind, safe_name=f"{uuid4().hex[:12]}/{safe_name}"
+    )
 
 
 def build_storage_ref(
@@ -276,6 +299,7 @@ __all__ = [
     "PreparedUploadFile",
     "SourceFileKind",
     "build_object_key",
+    "build_replacement_object_key",
     "build_storage_ref",
     "find_upload_file",
     "hash_path",

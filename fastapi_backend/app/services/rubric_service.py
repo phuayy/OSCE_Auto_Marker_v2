@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from fastapi import UploadFile
 
 from app.core.config import Settings
+from app.core.exceptions import AppError
 from app.core.json_utils import read_json_file, write_json_file
 from app.core.process import CommandRunner
 from app.domain.communication_rubric import (
@@ -23,6 +24,7 @@ from app.domain.communication_rubric import (
     stored_document,
     validate_edited_rubric,
 )
+from app.domain.communication_rubric_choice import communication_rubric_choice
 from app.repositories.communication_rubric_version_repository import CommunicationRubricVersionRepository
 from app.services.artifact_service import ArtifactService
 from app.services.rubric_asset_service import RubricAssetService
@@ -306,11 +308,57 @@ class RubricService:
         return await self._materialise(version)
 
     async def _materialise(self, version: dict[str, Any]) -> dict[str, Any]:
-        payload = dict(version["rubric"])
-        payload["rubric_version"] = {"id": version["id"], "number": version["versionNumber"]}
+        payload = _scorer_payload(version)
         # write_json_file is atomic (temp file + replace).
         await asyncio.to_thread(write_json_file, self.settings.paths.communication_rubric_json_path, payload)
         return payload
+
+    # --- the version a session is marked against -------------------------------
+
+    @property
+    def pinned_versions_dir(self) -> Path:
+        return self.settings.paths.auth_dir / "communication_rubric_versions"
+
+    async def version_choice(self, version_id: str | None) -> dict[str, Any] | None:
+        """The session record for ``version_id``, or for the active version
+        when None (None again only while no version exists at all)."""
+        if version_id:
+            version = await self.versions.get(version_id)
+            if version is None:
+                raise RubricVersionNotFound("Communication rubric version not found.")
+        else:
+            await self.ensure_parsed()
+            version = await self.versions.active()
+            if version is None:
+                return None
+        return communication_rubric_choice(version)
+
+    async def scoring_rubric(self, choice: dict[str, Any] | None) -> tuple[dict[str, Any] | None, Path]:
+        """The rubric a session's communication is scored against, and the file
+        the scorer reads it from.
+
+        No choice (a session from before the choice existed): the active
+        version, at the active file. A pinned version is written to a file of
+        its own, named by its id; a version row never changes, so a file that
+        is already there is already right.
+        """
+        version_id = (choice or {}).get("versionId")
+        if not version_id:
+            return await self.ensure_parsed(), self.settings.paths.communication_rubric_json_path
+        path = self.pinned_versions_dir / f"{version_id}.json"
+        existing = await asyncio.to_thread(read_json_file, path)
+        if _materialised_version_id(existing) == version_id:
+            return existing, path
+        version = await self.versions.get(str(version_id))
+        if version is None:
+            raise AppError(
+                "The communication rubric version this session was assigned no longer exists.",
+                status_code=422,
+                retryable=False,
+            )
+        payload = _scorer_payload(version)
+        await asyncio.to_thread(write_json_file, path, payload)
+        return payload, path
 
     async def _known_asset_id(self, asset_id: Any) -> str | None:
         """``asset_id`` if that asset row exists, else None (a version's asset
@@ -611,6 +659,13 @@ def _parser_reason(message: str) -> str:
     code and the whole stderr. Keep just the reason for an admin to read."""
     matches = re.findall(r"^Error:\s*(.+)$", message, flags=re.MULTILINE)
     return matches[-1].strip() if matches else message
+
+
+def _scorer_payload(version: dict[str, Any]) -> dict[str, Any]:
+    """A version's document as the scorer reads it: stamped with the version."""
+    payload = dict(version["rubric"])
+    payload["rubric_version"] = {"id": version["id"], "number": version["versionNumber"]}
+    return payload
 
 
 def _materialised_version_id(document: Any) -> str | None:

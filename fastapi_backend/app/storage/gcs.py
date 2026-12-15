@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import shutil
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,8 @@ from app.storage.base import (
     source_is_purged,
     PreparedUploadFile,
     build_object_key,
+    build_replacement_object_key,
+    hash_path,
     build_storage_ref,
     find_upload_file,
     mark_file_committed,
@@ -189,6 +192,57 @@ class GcsObjectStorageService:
             strategy=self.strategy,
             part_size_bytes=self.settings.upload_part_size_bytes,
             upload_url=str(session_uri),
+        )
+
+    async def store_object(
+        self, *, session_id: str, kind: str, safe_name: str, source_path: Path, mime_type: str
+    ) -> dict[str, Any]:
+        """Upload a local file as a new object and keep it as the cached copy.
+
+        ``if_generation_match=0`` makes the write fail rather than replace an
+        object already at the key (the key is fresh, so that would be a bug,
+        and the old object may be shared). The file is moved into the cache
+        where ``materialize`` looks for it, so the next job does not download
+        what this process just sent.
+        """
+        key = self._safe_key(
+            build_replacement_object_key(
+                object_prefix=self.settings.object_prefix, session_id=session_id, kind=kind, safe_name=safe_name
+            )
+        )
+        content_type = mime_type or "application/octet-stream"
+        blob = await self._blob(key)
+
+        def _upload() -> tuple[int, str]:
+            size = source_path.stat().st_size
+            digest = hash_path(source_path)
+            blob.upload_from_filename(str(source_path), content_type=content_type, if_generation_match=0)
+            return size, digest
+
+        size_bytes, digest = await asyncio.to_thread(_upload)
+        cached_path = self._cache_path(key)
+
+        def _cache() -> None:
+            # Copied beside the cache entry first: the cache root may be on
+            # another filesystem than the staging area, and a rename cannot
+            # cross one.
+            cached_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = cached_path.with_name(f".{cached_path.name}.{uuid4().hex}.partial")
+            try:
+                shutil.copyfile(source_path, tmp_path)
+                atomic_replace(tmp_path, cached_path)
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            source_path.unlink(missing_ok=True)
+
+        await asyncio.to_thread(_cache)
+        return self._storage_ref(
+            key=key,
+            size_bytes=size_bytes,
+            mime_type=content_type,
+            digest=digest,
+            local_path=str(cached_path),
+            generation=self._blob_generation(blob),
         )
 
     async def put_part(
