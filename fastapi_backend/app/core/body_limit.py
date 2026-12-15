@@ -20,10 +20,12 @@ request/response wrapping and a good reason to avoid it — a
 anything downstream reads it, so it cannot itself avoid the very cost this
 module exists to prevent.
 
-Two limits, not one. ``PUT /api/uploads/{upload_id}/parts/{part_number}`` is
-the one route built to carry a multi-megabyte body, so it is exempt from the
-*generic* cap but not uncapped outright: it is capped at its own, larger
-``part_max_bytes`` instead. A declared ``Content-Length`` over either limit is
+A table of limits, not one. A route built to carry a multi-megabyte body
+(an upload part, a replacement case-study PDF) is exempt from the *generic*
+cap but not uncapped outright: it names itself in ``route_limits`` (method +
+path pattern + its own, larger limit; ``main.py`` builds the table from the
+settings) and is capped at that instead. A route absent from the table gets
+the generic cap, so forgetting an entry fails closed. A ``Content-Length`` over either limit is
 rejected before a single byte is read, same as before; what is new is that a
 body with no declared length — or one that lies about it — is now also
 capped while it streams in, by literally counting the bytes ``receive()``
@@ -35,18 +37,34 @@ being buffered without bound.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 from fastapi import HTTPException
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-# PUT /api/uploads/{upload_id}/parts/{part_number} carries its own, larger
-# cap (see the module docstring); it is exempt from the *generic* one here.
-_PART_UPLOAD_PATH = re.compile(r"^/api/uploads/[^/]+/parts/\d+$")
+# What a multipart form adds around its file: boundaries, part headers, any
+# small text fields. A route capped at "the file's own limit" would refuse a
+# file just under it; this much headroom is not a way to smuggle a bigger one
+# (the service still checks the file's own bytes).
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
 
 
-def _is_part_upload(scope: Scope) -> bool:
-    return scope.get("method") == "PUT" and bool(_PART_UPLOAD_PATH.match(scope.get("path", "")))
+@dataclass(frozen=True)
+class RouteBodyLimit:
+    """One route that carries its own cap in place of the generic one.
+
+    ``subject`` names what is being capped in the 413 message ("Upload part
+    exceeds the 8 MB limit.").
+    """
+
+    method: str
+    path: re.Pattern[str]
+    max_bytes: int
+    subject: str
+
+    def applies_to(self, scope: Scope) -> bool:
+        return scope.get("method") == self.method and bool(self.path.match(scope.get("path", "")))
 
 
 class RequestBodyTooLarge(HTTPException):
@@ -71,9 +89,8 @@ class RequestBodyTooLarge(HTTPException):
 class MaxBodySizeMiddleware:
     """Rejects a request whose body exceeds its route's byte cap.
 
-    Every route uses ``max_bytes`` except the upload-part route, which uses
-    ``part_max_bytes`` instead — ``None`` leaves that route uncapped by this
-    middleware, for a caller that only wires the generic limit.
+    Every route uses ``max_bytes`` except those named in ``route_limits``,
+    which use their own cap (the first entry that matches wins).
 
     Two checks, in order:
 
@@ -120,24 +137,21 @@ class MaxBodySizeMiddleware:
     unhandled error.
     """
 
-    def __init__(self, app: ASGIApp, max_bytes: int, part_max_bytes: int | None = None) -> None:
+    def __init__(
+        self, app: ASGIApp, max_bytes: int, route_limits: tuple[RouteBodyLimit, ...] = ()
+    ) -> None:
         self.app = app
         self.max_bytes = max_bytes
-        self.part_max_bytes = part_max_bytes
+        self.route_limits = route_limits
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        is_part_route = _is_part_upload(scope)
-        if is_part_route and self.part_max_bytes is None:
-            # No part cap configured: this route is uncapped by this
-            # middleware, matching the old exemption exactly.
-            await self.app(scope, receive, send)
-            return
-
-        limit = self.part_max_bytes if is_part_route else self.max_bytes
+        route_limit = next((entry for entry in self.route_limits if entry.applies_to(scope)), None)
+        limit = route_limit.max_bytes if route_limit else self.max_bytes
+        subject = route_limit.subject if route_limit else "Request body"
 
         declared = next((value for key, value in scope.get("headers", []) if key == b"content-length"), None)
         if declared is not None:
@@ -146,7 +160,7 @@ class MaxBodySizeMiddleware:
             except ValueError:
                 declared_bytes = None
             if declared_bytes is not None and declared_bytes > limit:
-                message = _limit_message(limit, is_part_route)
+                message = _limit_message(limit, subject)
                 response = JSONResponse(status_code=413, content={"error": message})
                 await response(scope, receive, send)
                 return
@@ -165,7 +179,7 @@ class MaxBodySizeMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body") or b"")
                 if received > limit and overrun_detail is None:
-                    overrun_detail = _limit_message(limit, is_part_route)
+                    overrun_detail = _limit_message(limit, subject)
                     raise RequestBodyTooLarge(overrun_detail)
             return message
 
@@ -217,11 +231,8 @@ class MaxBodySizeMiddleware:
                 await response(scope, receive, send)
 
 
-def _limit_message(limit: int, is_part_route: bool) -> str:
-    mb = limit // (1024 * 1024)
-    if is_part_route:
-        return f"Upload part exceeds the {mb} MB limit."
-    return f"Request body exceeds the {mb} MB limit."
+def _limit_message(limit: int, subject: str) -> str:
+    return f"{subject} exceeds the {limit // (1024 * 1024)} MB limit."
 
 
-__all__ = ["MaxBodySizeMiddleware", "RequestBodyTooLarge"]
+__all__ = ["MULTIPART_OVERHEAD_BYTES", "MaxBodySizeMiddleware", "RequestBodyTooLarge", "RouteBodyLimit"]

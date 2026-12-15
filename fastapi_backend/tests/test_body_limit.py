@@ -76,16 +76,13 @@ def test_missing_content_length_is_still_capped_by_the_streaming_count() -> None
     assert response_under_cap.status_code == 200
 
 
-def test_part_upload_route_is_exempt_even_over_the_generic_cap() -> None:
-    """`_bare_client` wires no part cap (`part_max_bytes=None`), so the part
-    route is uncapped by this middleware entirely — the real app always wires
-    both (see `test_the_real_app_wires_the_part_cap_from_settings` in
-    test_body_limit_streaming.py), but a caller passing only `max_bytes` keeps
-    working exactly as before."""
+def test_a_route_with_no_table_entry_gets_the_generic_cap_even_the_part_route() -> None:
+    """`_bare_client` wires no route limits, so nothing is exempt: forgetting
+    a table entry fails closed (the real app always wires the part route — see
+    `test_the_real_app_wires_the_part_cap_from_settings`)."""
     client = _bare_client(max_bytes=10)
     response = client.put("/api/uploads/session-1/parts/1", content=b"x" * 1000)
-    assert response.status_code == 200
-    assert response.text == "1000"
+    assert response.status_code == 413
 
 
 def test_a_similarly_shaped_but_different_method_is_not_exempt() -> None:
