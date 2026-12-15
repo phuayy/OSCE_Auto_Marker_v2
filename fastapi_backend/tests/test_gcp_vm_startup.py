@@ -526,3 +526,69 @@ def test_install_order_pins_the_safety_properties() -> None:
     # backup precedes the swap inside the helper
     helper = script[script.index("replace_app_code() {"):script.index("finish_install() {")]
     assert helper.index("backup_before_update") < helper.index("swap_in_new_app")
+
+
+# --- optional uv groups (setup.sh --canary) ------------------------------------
+# A uv sync is exact: a group left off the command line is uninstalled. So every
+# sync the installer runs must name the groups the deployment asked for, or an
+# update silently removes the Canary-Qwen engine (NeMo) it installed before.
+
+
+def test_group_flags_name_each_group(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        """
+        printf '[%s]\\n' "$(uv_group_flags "")" "$(uv_group_flags canary)" "$(uv_group_flags "canary debug")"
+        """
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == ["[]", "[ --group canary]", "[ --group canary --group debug]"]
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [("", True), ("canary", True), ("canary debug", True), ("--frozen", False), ("a;b", False), ("Canary", False)],
+)
+def test_only_plain_group_names_are_accepted(sandbox: Sandbox, value: str, valid: bool) -> None:
+    result = sandbox.run(f"valid_uv_groups '{value}' && echo yes || echo no")
+    assert result.stdout.strip() == ("yes" if valid else "no")
+
+
+def test_a_committed_update_records_the_groups_it_installed(sandbox: Sandbox) -> None:
+    sandbox.installed("old")
+    sandbox.new_tree("new", good=True)
+
+    result = sandbox.run("UV_GROUPS=canary\n" + UPDATE)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (sandbox.data / "installed-uv-groups").read_text().strip() == "canary"
+
+
+def test_a_rollback_resyncs_the_old_version_with_its_own_groups(sandbox: Sandbox) -> None:
+    sandbox.installed("old")
+    (sandbox.data / "installed-uv-groups").write_text("canary\n")
+    sandbox.new_tree("new", good=False)
+
+    body = UPDATE.replace(
+        'OLD_BUNDLE="$(cat "$OSCE_DATA_DIR/installed-bundle")"',
+        'OLD_BUNDLE="$(cat "$OSCE_DATA_DIR/installed-bundle")"; OLD_UV_GROUPS="$(installed_uv_groups)"',
+    )
+    result = sandbox.run("UV_GROUPS=\n" + body)
+
+    assert result.returncode != 0
+    assert (sandbox.app / "VERSION").read_text() == "old"
+    assert "uv sync --frozen --no-dev --group canary" in sandbox.calls().splitlines()
+    assert (sandbox.data / "installed-uv-groups").read_text().strip() == "canary", "still the old version's"
+
+
+def test_the_install_passes_the_groups_and_a_group_change_is_not_unchanged() -> None:
+    script = SCRIPT.read_text()
+    main = script[script.index('BUNDLE="$(attr osce-bundle)"'):]
+    assert "attr osce-uv-groups" in main
+    # The fast path is taken only when the groups match what is installed too.
+    fast_path = main[main.index("if [[ -f \"$STATE_FILE\""):main.index("); nothing to do.")]
+    assert '"$(installed_uv_groups)" == "$UV_GROUPS"' in fast_path
+    assert main.index("valid_uv_groups") < main.index("); nothing to do.")
+    # Every uv sync in the whole script names the groups.
+    syncs = [line for line in script.splitlines() if "sync --frozen --no-dev" in line and not line.lstrip().startswith("#")]
+    assert len(syncs) == 2
+    assert all("$(uv_group_flags " in line for line in syncs), syncs

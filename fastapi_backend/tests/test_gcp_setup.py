@@ -223,3 +223,53 @@ def test_no_gate_skips_the_sign_in_client_and_the_start_page(tmp_path) -> None:
     ran = calls.read_text().split()
     assert "ensure_oauth_client" not in ran and "deploy_gate" not in ran
     assert ran[-1] == "summary" and "ensure_vm" in ran
+
+
+# --- --canary: the optional Canary-Qwen engine survives every later run -------
+
+
+def _engine_flags(tmp_path: Path, args: str, saved: str) -> list[str]:
+    driver = tmp_path / "engine.sh"
+    driver.write_text(
+        textwrap.dedent(
+            f"""\
+            export OSCE_SETUP_SOURCE_ONLY=1
+            source "{SCRIPT}" {args}
+            ok() {{ :; }}
+            UV_GROUPS="{saved}"
+            apply_engine_flags
+            BUNDLE_URI=gs://b/x.tar.gz ADMIN_EMAIL=a@b OSCE_SECRET_ADMIN=s DATABASE=postgres IDLE_MINUTES=30
+            secret_exists() {{ return 1; }}; app_domain() {{ echo d; }}
+            echo "groups=[$UV_GROUPS]"
+            vm_metadata; echo
+            config_render | grep '^UV_GROUPS='
+            """
+        )
+    )
+    result = subprocess.run([BASH, str(driver)], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("args", "saved", "expected"),
+    [
+        ("--canary", "", "canary"),
+        ("--no-canary", "canary", ""),
+        ("--update", "canary", "canary"),  # no flag: the saved choice is kept
+        ("", "", ""),
+    ],
+)
+def test_canary_flag_reaches_the_vm_metadata_and_the_saved_settings(tmp_path, args, saved, expected) -> None:
+    lines = _engine_flags(tmp_path, args, saved)
+    assert lines[0] == f"groups=[{expected}]"
+    assert lines[1].endswith(f",osce-uv-groups={expected}")
+    assert lines[2] == f"UV_GROUPS={expected}"
+
+
+def test_update_saves_the_settings_so_a_flag_given_with_update_is_remembered() -> None:
+    script = SCRIPT.read_text()
+    update = script[script.index('if [[ "$UPDATE_ONLY" == 1 ]]; then'):script.index('ok "Updated."')]
+    assert update.index("config_save") < update.index("ensure_vm")
+    main = script[script.index("main() {"):]
+    assert main.index("apply_engine_flags") < main.index('if [[ "$UPDATE_ONLY" == 1 ]]; then')
