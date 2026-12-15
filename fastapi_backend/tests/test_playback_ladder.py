@@ -76,7 +76,7 @@ def test_an_avi_with_browser_codecs_is_rewrapped_not_reencoded(tmp_path: Path) -
     (args,) = runner.encodes
     assert flag(args, "-c") == "copy" and flag(args, "-fflags") == "+genpts"
     assert flag(args, "-movflags") == "+faststart" and "libx264" not in args
-    assert runner.labels[-1] == "Browser playback copy, remux (ffmpeg)"
+    assert [label for label in runner.labels if "playback copy" in label][-1] == "Browser playback copy, remux (ffmpeg)"
 
 
 def test_foreign_audio_is_converted_and_the_video_kept(tmp_path: Path) -> None:
@@ -85,7 +85,7 @@ def test_foreign_audio_is_converted_and_the_video_kept(tmp_path: Path) -> None:
     asyncio.run(media.ensure_playback_copy(session, duration_seconds=10))
     (args,) = runner.encodes
     assert flag(args, "-c:v") == "copy" and flag(args, "-c:a") == "aac" and "libx264" not in args
-    assert runner.labels[-1] == "Browser playback copy, audio only (ffmpeg)"
+    assert [label for label in runner.labels if "playback copy" in label][-1] == "Browser playback copy, audio only (ffmpeg)"
 
 
 def test_hevc_is_still_reencoded_with_frequent_keyframes(tmp_path: Path) -> None:
