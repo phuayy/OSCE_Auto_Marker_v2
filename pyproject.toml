@@ -37,7 +37,7 @@ dependencies = [
     # AES-256-GCM for the provider API keys the settings screen stores.
     # Already present transitively; pinned directly because app/core/secret_box.py
     # imports it and a transitive dependency is free to drop it.
-    "cryptography==50.0.1",
+    "cryptography==50.0.2",
     # HTTP client behind the Anthropic scoring provider and the webhook
     # dispatcher. Same reasoning as cryptography: it arrives transitively via
     # openai today, but both are runtime imports, so it is named here rather
@@ -52,13 +52,13 @@ dependencies = [
     # jobs tables). Run with "cd fastapi_backend && uv run alembic upgrade
     # head"; the app also applies them at startup unless DB_AUTO_MIGRATE=false.
     # See fastapi_backend/alembic/README.md.
-    "alembic==1.19.1",
+    "alembic==1.20.0",
     "aiosqlite==0.22.1",
     "hatchet-sdk==1.41.1",
-    "psycopg[binary,pool]==3.3.4",
+    "psycopg[binary,pool]==3.3.6",
 
     # OpenAI-compatible client used by NVIDIA/OpenRouter scoring scripts.
-    "openai==3.19.2",
+    "openai==3.24.0",
 
     # Rubric parsing and audio/bell-analysis pipeline scripts.
     "pypdf==6.19.0",
@@ -91,7 +91,7 @@ dependencies = [
 
     # Google Cloud Storage upload backend (STORAGE_BACKEND=gcs only). Imported
     # lazily, so a local-storage deployment never touches it.
-    "google-cloud-storage==3.15.0",
+    "google-cloud-storage==3.16.0",
 ]
 
 [dependency-groups]
