@@ -105,6 +105,7 @@ export function normalizeUploadLimits(body) {
     videoExtensions: extensions.length ? extensions : null,
     maxConcurrentUploads: count(body.maxConcurrentUploads),
     maxBatchSize: count(body.maxBatchSize),
+    maxStitchParts: count(body.maxStitchParts),
     googleDrive: normalizeDriveConfig(body.googleDrive),
   };
 }

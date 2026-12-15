@@ -43,6 +43,8 @@ import {
 import { activeUploadTrack, useUploadTracker } from '@/lib/uploadTracking';
 import { useBatchUpload } from '@/lib/useBatchUpload';
 import { BatchUploadPanel } from '@/components/upload/BatchUploadPanel.jsx';
+import { JoinedRecordingsPanel } from '@/components/upload/JoinedRecordingsPanel.jsx';
+import { useJoinedRecordings } from '@/lib/useJoinedRecordings';
 import { DriveImportPanel } from '@/components/upload/DriveImportPanel.jsx';
 import UploadProbeNotice from '@/components/upload/UploadProbeNotice.jsx';
 import {
@@ -281,8 +283,15 @@ export default function OSCEAiMarkerMockup({
   // Google Drive import's browser config, or null when the server does not
   // offer it (the same cached limits answer the upload checks read).
   const [driveConfig, setDriveConfig] = useState(null);
+  // Under "Several recordings": separate sessions (the batch) or the parts of
+  // ONE session, joined in the order the user sorted them. The ordered list is
+  // owned here so it survives the confirm dialog; joining reuses the
+  // single-session start flow with `uploadVideos` as its recordings.
+  const [joinRecordings, setJoinRecordings] = useState(false);
+  const joining = batchMode && joinRecordings;
+  const joinedRecordings = useJoinedRecordings({ enabled: joining });
   const batchUpload = useBatchUpload({
-    enabled: batchMode,
+    enabled: batchMode && !joinRecordings,
     caseStudy: caseStudyFile,
     buildRequest: buildUploadRequest,
     tracker: uploadTracker,
@@ -1353,6 +1362,9 @@ export default function OSCEAiMarkerMockup({
     </div>
   );
 
+  const uploadVideos = joining ? joinedRecordings.items.map((item) => item.file) : videoFile ? [videoFile] : [];
+  const startVideosBlockReason = joining ? joinedRecordings.blockReason : videoFile ? null : 'Upload a station video first.';
+
   // The upload options shared by the single form and the batch panel; the
   // session name is the one thing each supplies for itself.
   function buildUploadRequest() {
@@ -1368,7 +1380,7 @@ export default function OSCEAiMarkerMockup({
   async function runAsyncUploadAssessment() {
     const { sessionId } = await submitUpload({
       request: { ...buildUploadRequest(), sessionName: sessionNameInput.trim() || null },
-      files: { video: videoFile, caseStudy: caseStudyFile },
+      files: { videos: uploadVideos, caseStudy: caseStudyFile },
       tracker: uploadTracker,
       api: { apiJson },
       transports: UPLOAD_TRANSPORTS,
@@ -1406,8 +1418,8 @@ export default function OSCEAiMarkerMockup({
   // The actual upload/processing only begins once the user confirms.
   function requestStartAssessment() {
     if (startBlockReason) return;
-    if (!videoFile) {
-      setError('Upload a station video first.');
+    if (startVideosBlockReason) {
+      setError(startVideosBlockReason);
       return;
     }
     if (!caseStudyFile) {
@@ -1435,8 +1447,8 @@ export default function OSCEAiMarkerMockup({
   }
 
   async function startAssessment() {
-    if (!videoFile) {
-      setError('Upload a station video first.');
+    if (startVideosBlockReason) {
+      setError(startVideosBlockReason);
       return;
     }
 
@@ -2365,6 +2377,44 @@ export default function OSCEAiMarkerMockup({
                   ))}
                 </div>
 
+                {batchMode && (
+                  <div
+                    className="grid grid-cols-1 gap-2 sm:grid-cols-2"
+                    role="radiogroup"
+                    aria-label="How the recordings become sessions"
+                  >
+                    {[
+                      {
+                        value: false,
+                        label: 'Separate sessions',
+                        hint: 'One session per recording, each marked on its own.',
+                      },
+                      {
+                        value: true,
+                        label: 'Join into one session',
+                        hint: 'The recordings are parts of one encounter. Put them in order; they are joined and marked as one.',
+                      },
+                    ].map((option) => (
+                      <button
+                        key={option.label}
+                        type="button"
+                        role="radio"
+                        aria-checked={joinRecordings === option.value}
+                        disabled={isUploading}
+                        onClick={() => setJoinRecordings(option.value)}
+                        className={`flex flex-col items-start rounded-xl border p-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 focus-visible:ring-offset-2 disabled:opacity-60 ${
+                          joinRecordings === option.value
+                            ? 'border-cyan-400 bg-cyan-50 ring-2 ring-cyan-200'
+                            : 'border-slate-200 bg-white hover:border-slate-300'
+                        }`}
+                      >
+                        <span className="text-sm font-semibold text-slate-800">{option.label}</span>
+                        <span className="text-xs text-slate-500">{option.hint}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   {!batchMode && (
                     <UploadCard
@@ -2418,30 +2468,43 @@ export default function OSCEAiMarkerMockup({
                   onBlockingReason={setStartBlockReason}
                 />
 
-                {batchMode ? (
+                {batchMode && !joinRecordings ? (
                   <div className="space-y-4">
                     {communicationRubricField}
                     <BatchUploadPanel batch={batchUpload} caseStudy={caseStudyFile} />
                   </div>
                 ) : (
+                  <>
+                  {joining && <JoinedRecordingsPanel joined={joinedRecordings} locked={isUploading} />}
                   <div className="flex flex-wrap items-center gap-3 pt-2">
                     <Button
                       size="lg"
                       className="gap-2"
                       onClick={requestStartAssessment}
-                      disabled={!videoFile || !caseStudyFile || Boolean(startBlockReason) || isUploading || isLoadingWorkspace}
+                      disabled={Boolean(startVideosBlockReason) || !caseStudyFile || Boolean(startBlockReason) || isUploading || isLoadingWorkspace}
                     >
                       <Wand2 className="h-4 w-4" aria-hidden="true" />
-                      {uploadFlow === Workflow.LONG ? 'Upload and split into clips' : 'Upload and start assessment'}
+                      {joining
+                        ? 'Join and start assessment'
+                        : uploadFlow === Workflow.LONG
+                        ? 'Upload and split into clips'
+                        : 'Upload and start assessment'}
                     </Button>
                     <span className="text-sm text-slate-500" role="status">
                       {startBlockReason
                         ? startBlockReason
-                        : videoFile && caseStudyFile
-                        ? 'Both files chosen. Marking runs on this machine.'
+                        : startVideosBlockReason && joining
+                        ? startVideosBlockReason
+                        : !startVideosBlockReason && caseStudyFile
+                        ? joining
+                          ? 'Recordings and case study chosen. They are joined in this order, then marked.'
+                          : 'Both files chosen. Marking runs on this machine.'
+                        : joining
+                        ? 'Choose the case study PDF to start.'
                         : 'Choose a recording and a case study PDF to start.'}
                     </span>
                   </div>
+                  </>
                 )}
 
                 {error && (
@@ -2733,11 +2796,19 @@ export default function OSCEAiMarkerMockup({
                       <Video className="mt-0.5 h-4 w-4 shrink-0 text-slate-500" />
                       <div className="min-w-0">
                         <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                          Station video
+                          {joining ? `Station recordings (${uploadVideos.length}, joined in this order)` : 'Station video'}
                         </div>
-                        <div className="truncate text-sm text-slate-800" title={videoFile?.name || ''}>
-                          {videoFile?.name || 'No file selected'}
-                        </div>
+                        {joining ? (
+                          <ol className="list-decimal pl-4 text-sm text-slate-800">
+                            {uploadVideos.map((file, index) => (
+                              <li key={`${index}-${file.name}`} className="truncate" title={file.name}>{file.name}</li>
+                            ))}
+                          </ol>
+                        ) : (
+                          <div className="truncate text-sm text-slate-800" title={videoFile?.name || ''}>
+                            {videoFile?.name || 'No file selected'}
+                          </div>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-start gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3">
