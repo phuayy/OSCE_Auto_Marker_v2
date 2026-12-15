@@ -7,7 +7,15 @@ from pathlib import Path
 
 import pytest
 
-from app.domain.browser_media import BROWSER_CONTAINERS, container_family, mime_type, plan_playback
+from app.domain.browser_media import (
+    BROWSER_CONTAINERS,
+    AudioLength,
+    container_family,
+    copy_audio_mismatch,
+    has_usable_audio,
+    mime_type,
+    plan_playback,
+)
 from app.domain.enums import PlaybackStep
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -108,3 +116,48 @@ def test_mime_type_is_none_when_the_audio_cannot_be_named() -> None:
     # A browser asked about the video alone would say "probably" for a MOV
     # whose G.711 audio it cannot play, and the viewer would get silence.
     assert mime_type(probe("mov", "h264", "pcm_mulaw", profile="High", level=40)) is None
+
+
+@pytest.mark.parametrize(
+    ("stream", "sample_timed"),
+    [
+        (probe("mpeg", "hevc", "pcm_mulaw"), True),  # the camera's PS
+        (probe("mpegts", "h264", "mp2"), True),
+        (probe("mpeg", "hevc"), False),  # nothing to time
+        (probe("mp4", "h264", "pcm_mulaw"), False),
+        (probe("matroska", "hevc", "pcm_alaw"), False),
+        (probe("avi", "h264", "mp3"), False),
+    ],
+)
+def test_audio_is_sample_timed_only_where_the_container_clock_jumps(stream: dict, sample_timed: bool) -> None:
+    assert plan_playback(stream).sample_timed_audio is sample_timed
+
+
+@pytest.mark.parametrize(
+    ("source", "copy", "broken"),
+    [
+        (AudioLength(span=6088.5), AudioLength(span=1218.0), True),  # squashed five times
+        (AudioLength(span=6088.5), AudioLength(span=6088.6), False),
+        (AudioLength(span=6088.5), AudioLength(span=6100.0), False),  # within 5%
+        (AudioLength(span=6088.5), AudioLength(span=7000.0), True),  # stretched
+        (AudioLength(span=60.0), AudioLength(span=63.0), False),  # within 5 s on a short file
+        (AudioLength(span=600.0, samples=570.0), AudioLength(span=570.0), False),  # gap, timed by samples
+        (AudioLength(span=600.0, samples=570.0), AudioLength(span=120.0), True),
+        (AudioLength(span=600.0), None, True),  # audio dropped
+        (None, AudioLength(span=10.0), False),  # the source had none
+        (None, None, False),
+        (AudioLength(), AudioLength(span=10.0), False),  # source length unknown
+        (AudioLength(span=600.0), AudioLength(), False),  # copy length unknown
+        (AudioLength(span=0.5), None, False),  # nothing worth keeping
+    ],
+)
+def test_copy_audio_mismatch(source: AudioLength | None, copy: AudioLength | None, broken: bool) -> None:
+    assert (copy_audio_mismatch(source, copy) is not None) is broken
+
+
+@pytest.mark.parametrize(
+    ("audio", "usable"),
+    [(None, False), (AudioLength(span=0.08), False), (AudioLength(span=1.0), True), (AudioLength(), True)],
+)
+def test_has_usable_audio(audio: AudioLength | None, usable: bool) -> None:
+    assert has_usable_audio(audio) is usable

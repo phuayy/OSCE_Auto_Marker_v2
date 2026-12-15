@@ -28,6 +28,8 @@ class ScriptedRunner:
         self.outputs: list[Path] = []
 
     async def run(self, binary: str, args: list[str], label: str, **_: Any) -> Any:
+        if "ffprobe" in label:
+            return SimpleNamespace(stdout="")  # nothing known about the fake video's audio
         out = Path(args[-1])
         self.outputs.append(out)
         out.write_bytes(self.content)  # ffmpeg creates its output as soon as it starts
