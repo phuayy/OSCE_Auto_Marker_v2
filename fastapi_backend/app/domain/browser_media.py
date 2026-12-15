@@ -39,6 +39,26 @@ UNREADABLE_MESSAGE = "The server could not read this video file."
 
 HDR_TRANSFERS = frozenset({"smpte2084", "arib-std-b67"})
 
+# MPEG program and transport streams carry one clock for the whole file, and
+# cameras let it jump. ffmpeg "corrects" a jump in any stream by shifting every
+# stream of the file, so an audio track that never jumped is thrown back and
+# forth with the video: a camera's PS (HEVC + 8 kHz mu-law) came out of the AAC
+# encode with every sample present and stamped five times too fast. In these
+# containers the copy's audio is timed by its sample count instead.
+DISCONTINUOUS_CLOCK_CONTAINERS = frozenset({"mpeg", "mpegts"})
+
+# How far a copy's audio may run from the source's. Generous on purpose: the
+# failure this catches is gross (a fifth of the length), and a false alarm costs
+# a second encode.
+AUDIO_LENGTH_TOLERANCE_SECONDS = 5.0
+AUDIO_LENGTH_TOLERANCE_RATIO = 0.05
+# Less audio than this is none: nothing to transcribe.
+MIN_AUDIO_SECONDS = 1.0
+NO_AUDIO_MESSAGE = (
+    "This recording has no usable audio in this part, so there is nothing to transcribe. "
+    "If the original has sound here, export the clips again so they are re-cut, then re-run."
+)
+
 _H264_PROFILES = {
     "constrained baseline": "42E0",
     "baseline": "4200",
@@ -61,6 +81,9 @@ class PlaybackPlan:
     # Both streams are ones an MP4 holds, which is what a clip cut into ``.mp4``
     # by ``-c copy`` needs.
     fits_mp4: bool
+    # The source's audio timestamps cannot be trusted through a re-encode
+    # (``DISCONTINUOUS_CLOCK_CONTAINERS``), so a copy times it by sample count.
+    sample_timed_audio: bool = False
 
     @property
     def stream_copies_to_mp4(self) -> bool:
@@ -124,7 +147,58 @@ def plan_playback(probe: Mapping[str, Any]) -> PlaybackPlan | None:
         step = PlaybackStep.AUDIO
     else:
         step = PlaybackStep.TRANSCODE
-    return PlaybackPlan(step=step, hdr=hdr, fits_mp4=video_in_mp4 and audio_in_mp4)
+    return PlaybackPlan(
+        step=step,
+        hdr=hdr,
+        fits_mp4=video_in_mp4 and audio_in_mp4,
+        sample_timed_audio=bool(audio) and container in DISCONTINUOUS_CLOCK_CONTAINERS,
+    )
+
+
+@dataclass(frozen=True)
+class AudioLength:
+    """How long a file's first audio stream lasts: ``span`` by its timestamps,
+    ``samples`` by the audio it holds. Either is None when not known. The two
+    differ when audio is missing for a stretch (a gap keeps the span, loses
+    samples) and when the timestamps are wrong."""
+
+    span: float | None = None
+    samples: float | None = None
+
+
+def copy_audio_mismatch(source: AudioLength | None, copy: AudioLength | None) -> str | None:
+    """Why a copy's audio does not stand for the source's, or None if it does.
+
+    ``None`` for either side means that file has no audio stream. A copy keeps
+    the source's timestamps or re-times by sample count, so its audio must last
+    as long as the source's by one measure or the other; a copy that matches
+    neither lost or squashed audio, and every clip cut from it inherits that.
+    Nothing is judged where the lengths are not known.
+    """
+    if source is None:
+        return None
+    expected = [length for length in (source.span, source.samples) if length]
+    if not expected or max(expected) < MIN_AUDIO_SECONDS:
+        return None
+    if copy is None:
+        return "the copy has no audio track though the recording has one"
+    if copy.span is None:
+        return None
+    if any(abs(copy.span - length) <= _tolerance(length) for length in expected):
+        return None
+    return f"the copy's audio lasts {copy.span:.0f} s where the recording's lasts {max(expected):.0f} s"
+
+
+def has_usable_audio(audio: AudioLength | None) -> bool:
+    """Whether a file has audio worth transcribing: a stream, and, where its
+    length is known, at least ``MIN_AUDIO_SECONDS`` of it."""
+    if audio is None:
+        return False
+    return audio.span is None or audio.span >= MIN_AUDIO_SECONDS
+
+
+def _tolerance(seconds: float) -> float:
+    return max(AUDIO_LENGTH_TOLERANCE_SECONDS, AUDIO_LENGTH_TOLERANCE_RATIO * seconds)
 
 
 def _video_codec_string(probe: Mapping[str, Any]) -> str | None:

@@ -21,7 +21,15 @@ from app.core.locks import KeyedLocks
 from app.core.process import CommandRunner, OutputCallback
 from app.core.resources import ResourceLease
 from app.core.utils import atomic_replace, clamp_number, format_timestamp, utc_now_iso
-from app.domain.browser_media import PlaybackPlan, container_family, plan_playback
+from app.domain.browser_media import (
+    NO_AUDIO_MESSAGE,
+    AudioLength,
+    PlaybackPlan,
+    container_family,
+    copy_audio_mismatch,
+    has_usable_audio,
+    plan_playback,
+)
 from app.domain.enums import PlaybackEncoder, PlaybackStep
 from app.pipeline import person_presets
 from app.pipeline.ffmpeg_progress import progress_output_handler
@@ -64,26 +72,14 @@ def _rotation_degrees(value: Any) -> int:
 # fading first frame many cameras record, never past a tenth of the video.
 POSTER_OFFSET_SECONDS = 1.0
 
-# How far a browser copy's audio may run from the source's before the copy is
-# judged broken. Generous on purpose: a copy that fails the check is re-made,
-# and the failure it exists for is gross (a camera file whose audio came out
-# stamped five times too fast, so every clip past the first twenty minutes was
-# cut with no sound in it).
-COPY_AUDIO_TOLERANCE_SECONDS = 5.0
-COPY_AUDIO_TOLERANCE_RATIO = 0.05
-# Re-time the audio from its sample count, anchored where its first frame sits,
-# instead of trusting the source's per-packet timestamps.
+# Time audio by its sample count, from where its first frame sits, instead of
+# by the source's per-packet timestamps (see DISCONTINUOUS_CLOCK_CONTAINERS).
 SAMPLE_TIMED_AUDIO_FILTER = "asetpts=STARTPTS+N/SR/TB"
-# Less audio than this in an extracted MP3 is no audio: nothing to transcribe.
-MIN_EXTRACTED_AUDIO_SECONDS = 1.0
-NO_AUDIO_MESSAGE = (
-    "This recording has no usable audio in this part, so there is nothing to transcribe. "
-    "If the original has sound here, export the clips again so they are re-cut, then re-run."
-)
 
 
 class CopyAudioTimelineError(RuntimeError):
-    """A browser copy whose audio does not span the source's audio."""
+    """A browser copy whose audio does not stand for the source's
+    (``copy_audio_mismatch``)."""
 
 
 @dataclass(frozen=True)
@@ -94,8 +90,9 @@ class _CopyAttempt:
     step: PlaybackStep
     conservative: bool = False
     encoder: PlaybackEncoder = PlaybackEncoder.LIBX264
-    # Audio re-timed by sample count (``SAMPLE_TIMED_AUDIO_FILTER``): the retry
-    # for an attempt whose copy failed the audio-timeline check.
+    # Audio timed by sample count (``SAMPLE_TIMED_AUDIO_FILTER``): from the
+    # start for a source whose plan says so, else the retry of an attempt whose
+    # copy failed the audio check.
     sample_timed_audio: bool = False
 
     @property
@@ -106,8 +103,8 @@ class _CopyAttempt:
         return base.replace("Browser playback copy", "Browser playback copy with sample-timed audio", 1)
 
     def sample_timed(self) -> "_CopyAttempt":
-        """This attempt again with its audio re-timed. A remux copies the
-        audio, so it becomes the audio-only step, which re-encodes it."""
+        """This attempt with its audio timed by sample count. A remux copies
+        the audio, so it becomes the audio-only step, which re-encodes it."""
         step = PlaybackStep.AUDIO if self.step is PlaybackStep.REMUX else self.step
         return dataclasses.replace(self, step=step, sample_timed_audio=True)
 
@@ -146,9 +143,10 @@ def _copy_ladder(plan: PlaybackPlan, encoder: PlaybackEncoder = PlaybackEncoder.
         _CopyAttempt(PlaybackStep.TRANSCODE, encoder=encoder),
         _CopyAttempt(PlaybackStep.TRANSCODE, conservative=True),
     )
-    if plan.step in (PlaybackStep.REMUX, PlaybackStep.AUDIO):
-        return (_CopyAttempt(plan.step), *transcodes)
-    return transcodes
+    ladder = (_CopyAttempt(plan.step), *transcodes) if plan.step in (PlaybackStep.REMUX, PlaybackStep.AUDIO) else transcodes
+    if plan.sample_timed_audio:
+        return tuple(attempt.sample_timed() for attempt in ladder)
+    return ladder
 
 
 class MediaPipeline:
@@ -368,41 +366,14 @@ class MediaPipeline:
                 str(output),
             ]
 
-        await self._run_ffmpeg_atomic(audio_path, build_args, "Audio extraction (ffmpeg)", verify=self._verify_extracted_audio)
-        return artifact_metadata(audio_path, "/media/audio")
-
-    async def _verify_extracted_audio(self, mp3_path: Path) -> None:
-        """Refuse an MP3 that holds no real audio.
-
-        ffmpeg exits 0 when the video's audio stream has no samples in it (a
-        clip cut from a copy whose audio timeline ended early): LAME writes a
-        header and nothing else, and the step after, which cannot find one MP3
-        frame in it, failed with "Could not seek to 1026" on every retry. A
-        recording without sound is not going to gain one on a re-run, so this
-        is a plain, non-retryable error, and the file is never published (so
-        never adopted by the next run either).
-        """
-        try:
-            result = await self.runner.run(
-                self.settings.ffprobe_bin,
-                ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(mp3_path)],
-                "Extracted audio duration (ffprobe)",
-            )
-        except RuntimeError as error:
-            if "exit code" not in str(error):
-                raise  # ffprobe could not be started: a host problem, not the recording's
-            # ffprobe refuses a header-only MP3 ("Could not seek to 1026").
-            raise AppError(NO_AUDIO_MESSAGE, status_code=422) from error
-        except Exception:
-            logger.warning("Could not measure extracted audio %s; keeping it.", mp3_path, exc_info=True)
-            return
-        text = str(getattr(result, "stdout", "") or "").strip()
-        try:
-            seconds = float(text)
-        except ValueError:
-            return  # ffprobe read it but named no duration: not ours to judge
-        if seconds < MIN_EXTRACTED_AUDIO_SECONDS:
+        if not has_usable_audio(await self.audio_length(Path(str(session["files"]["video"]["absolutePath"])))):
+            # ffmpeg exits 0 on a video whose audio stream holds no samples:
+            # LAME writes a bare header, and the WAV step after it failed with
+            # "Could not seek to 1026" on every retry. Silence does not get
+            # better on a re-run, so this is a plain, permanent refusal.
             raise AppError(NO_AUDIO_MESSAGE, status_code=422)
+        await self._run_ffmpeg_atomic(audio_path, build_args, "Audio extraction (ffmpeg)")
+        return artifact_metadata(audio_path, "/media/audio")
 
     async def _run_ffmpeg_atomic(
         self,
@@ -764,55 +735,56 @@ class MediaPipeline:
                     exc_info=True,
                 )
 
-    async def _stream_durations(self, path: Path) -> tuple[bool, float | None]:
-        """Whether a file has an audio stream, and how long its first one lasts
-        in seconds (None when the container does not say)."""
-        result = await self.runner.run(
-            self.settings.ffprobe_bin,
-            ["-v", "error", "-show_entries", "stream=codec_type,duration:stream_tags=DURATION", "-of", "json", str(path)],
-            "Stream durations (ffprobe)",
-        )
+    async def audio_length(self, path: Path) -> AudioLength | None:
+        """How long a file's first audio stream lasts by its timestamps; None
+        when it has no audio stream. A probe that names no streams at all
+        answers an unknown length, which nothing judges."""
         try:
+            result = await self.runner.run(
+                self.settings.ffprobe_bin,
+                ["-v", "error", "-show_entries", "stream=codec_type,duration:stream_tags=DURATION", "-of", "json", str(path)],
+                "Audio length (ffprobe)",
+            )
             document = json.loads(str(getattr(result, "stdout", "") or "{}"))
-        except json.JSONDecodeError:
-            return False, None
+        except (RuntimeError, json.JSONDecodeError):
+            return AudioLength()
         streams = document.get("streams") if isinstance(document, dict) else None
-        audio = next(
-            (s for s in streams or [] if isinstance(s, dict) and s.get("codec_type") == "audio"),
-            None,
-        )
+        if not isinstance(streams, list):
+            return AudioLength()
+        audio = next((s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"), None)
         if audio is None:
-            return False, None
-        seconds = _seconds(audio.get("duration"))
-        if seconds is None:
-            # Matroska states a stream's length only as a tag, "HH:MM:SS.fraction".
-            seconds = _seconds(((audio.get("tags") or {}).get("DURATION")))
-        return True, seconds
+            return None
+        # Matroska states a stream's length only as a tag, "HH:MM:SS.fraction".
+        return AudioLength(span=_seconds(audio.get("duration")) or _seconds((audio.get("tags") or {}).get("DURATION")))
+
+    async def _audio_sample_seconds(self, path: Path) -> float | None:
+        """How much audio a file's first audio stream holds: the sum of its
+        packets' durations, which demuxers derive from the samples in each
+        packet rather than from its timestamp. A read of the whole file, so
+        only asked for when the cheaper span disagrees."""
+        try:
+            result = await self.runner.run(
+                self.settings.ffprobe_bin,
+                ["-v", "error", "-select_streams", "a:0", "-show_entries", "packet=duration_time", "-of", "csv=p=0", str(path)],
+                "Audio sample length (ffprobe)",
+            )
+        except RuntimeError:
+            return None
+        total = sum(_seconds(line) or 0.0 for line in str(getattr(result, "stdout", "") or "").split())
+        return total or None
 
     async def copy_audio_problem(self, source_path: Path, copy_path: Path) -> str | None:
-        """Why a browser copy's audio does not match its source's, or None.
-
-        A camera's MPEG-PS file (HEVC with 8 kHz mu-law) came out of ffmpeg's
-        AAC encode with every sample present and timestamps about five times
-        too close together: the copy's audio "ended" after a fifth of the
-        recording, every clip cut past that point had one audio packet, and
-        the clips before it held five times their length of sound. The copy is
-        what clips are cut from, so its audio must span the source's. Judged
-        only when both durations are known; a file that does not say is given
-        the benefit of the doubt.
-        """
-        source_has_audio, source_seconds = await self._stream_durations(source_path)
-        if not source_has_audio or source_seconds is None or source_seconds < MIN_EXTRACTED_AUDIO_SECONDS:
-            return None
-        copy_has_audio, copy_seconds = await self._stream_durations(copy_path)
-        if not copy_has_audio:
-            return "the copy has no audio track though the recording has one"
-        if copy_seconds is None:
-            return None
-        tolerance = max(COPY_AUDIO_TOLERANCE_SECONDS, COPY_AUDIO_TOLERANCE_RATIO * source_seconds)
-        if abs(copy_seconds - source_seconds) > tolerance:
-            return f"the copy's audio lasts {copy_seconds:.0f} s where the recording's lasts {source_seconds:.0f} s"
-        return None
+        """Why a browser copy's audio does not stand for its source's, or None
+        (``copy_audio_mismatch``). The source's sample length is read only when
+        its span alone does not vouch for the copy: a copy timed by samples is
+        right to be shorter than a source whose audio has gaps."""
+        source = await self.audio_length(source_path)
+        copy = await self.audio_length(copy_path)
+        problem = copy_audio_mismatch(source, copy)
+        if problem and source is not None and copy is not None:
+            source = dataclasses.replace(source, samples=await self._audio_sample_seconds(source_path))
+            problem = copy_audio_mismatch(source, copy)
+        return problem
 
     async def _verify_copy_audio(self, source_path: Path, copy_path: Path) -> None:
         problem = await self.copy_audio_problem(source_path, copy_path)
@@ -932,10 +904,8 @@ class MediaPipeline:
         ]
         # A stream copy keeps the source's codec, so clips of a video the
         # browser cannot decode would play black too; those are re-encoded.
-        stream_copy = not self.settings.playback_copy_enabled
-        if not stream_copy:
-            plan = await self.playback_plan(input_path)
-            stream_copy = plan is None or plan.stream_copies_to_mp4
+        plan = await self.playback_plan(input_path)
+        stream_copy = not self.settings.playback_copy_enabled or plan is None or plan.stream_copies_to_mp4
         if stream_copy:
             try:
                 await self.runner.run(self.settings.ffmpeg_bin, args_copy, "Video clip crop (stream copy)")
@@ -963,11 +933,7 @@ class MediaPipeline:
             "-map",
             "0:a?",
             *scale,
-            # Timed by sample count for the reason the browser copy's retry is
-            # (SAMPLE_TIMED_AUDIO_FILTER): this path runs when that copy could
-            # not be made, i.e. on exactly the files whose clocks misbehave.
-            "-af",
-            SAMPLE_TIMED_AUDIO_FILTER,
+            *(["-af", SAMPLE_TIMED_AUDIO_FILTER] if plan is not None and plan.sample_timed_audio else []),
             "-c:v",
             "libx264",
             "-preset",

@@ -52,6 +52,8 @@ class ScriptedRunner:
 
     async def run(self, command: str, args: list[str], _label: str, **kwargs: Any) -> CommandResult:
         self.commands.append((command, list(args)))
+        if command == self.settings.ffprobe_bin:
+            return CommandResult(stdout="", stderr="")  # nothing known about the fake video's audio
         if command == self.settings.ffmpeg_bin:
             Path(args[-1]).write_bytes(b"fake-audio")
             return CommandResult(stdout="", stderr="")
