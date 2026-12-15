@@ -172,7 +172,13 @@ _CRITICAL_CRITERIA_TAG_RE = re.compile(r"\[\s*critical\s+criteria\s*\]|\bcritica
 # the start of a line -- which is why the number must also be the next one in
 # sequence (see below). ``(?!\d)`` keeps a decimal such as "2.5 mg" out.
 _CRITERION_MARKER_RE = re.compile(r"^[ \t]*(\d{1,2})\.(?!\d)[ \t]*", flags=re.MULTILINE)
-_CRITERION_END_RE = re.compile(r"cut\s+score\b|references?\s*:", flags=re.IGNORECASE)
+# The pass rule under the last criterion: "Cut Score: 4/8", or "TO PASS, STUDENT
+# MUST SCORE >=5 ... & MEET ALL CRITICAL CRITERIA" -- whose "critical criteria"
+# would otherwise also flag the last criterion as critical.
+_CRITERION_END_RE = re.compile(
+    r"cut\s+score\b|references?\s*:|\bto\s+pass\s*,?\s+(?:the\s+)?students?\s+must\b",
+    flags=re.IGNORECASE,
+)
 
 
 def extract_rubric_criteria_from_case_study_rubric(rubric_section: str) -> list[dict[str, Any]]:

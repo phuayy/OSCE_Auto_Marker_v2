@@ -79,6 +79,7 @@ class RubricValidationError(ValueError):
 
 CANONICAL_SECTION_NAMES = {
     "communicative effectiveness": "Communicative effectiveness",
+    "communication effectiveness": "Communicative effectiveness",
     "application of interpersonal communication to address problems": (
         "Application of interpersonal communication to address problems"
     ),

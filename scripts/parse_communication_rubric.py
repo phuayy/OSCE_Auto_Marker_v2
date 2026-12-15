@@ -63,13 +63,43 @@ __all__ = [
 ]
 
 
+# A section header is the text right before a criterion's number ("Communicative
+# effectiveness 1. Student displays ..."). The same words inside a criterion
+# ("... reinforce/enhance communicative effectiveness.") are its wording, not a
+# header, and must stay in the label or indicator they belong to.
+_BEFORE_CRITERION_NUMBER = r"(?=\s*\d{1,2}\.(?!\d))"
 SECTION_HEADER_PATTERNS = [
-    re.compile(r"communicative\s+effectiveness", flags=re.IGNORECASE),
+    re.compile(r"communicat(?:ive|ion)\s+effectiveness" + _BEFORE_CRITERION_NUMBER, flags=re.IGNORECASE),
     re.compile(
-        r"application\s+of\s+interpersonal\s+communication\s+to\s+address\s+problems?",
+        r"application\s+of\s+interpersonal\s+communication\s+to\s+address\s+problems?"
+        + _BEFORE_CRITERION_NUMBER,
         flags=re.IGNORECASE,
     ),
 ]
+
+# A numbered criterion: "1. Displays", and "5.Elicits" with no space. Read in
+# sequence from 1 (see ``parse_rubric_text``).
+_CRITERION_NUMBER_RE = re.compile(r"(?<![\d.])(\d{1,2})\.(?!\d)\s*")
+
+# Where the communication rubric starts in a document that holds more than it:
+# its title, or a heading line of its own ("PART 2. OSCE RUBRICS"). A combined
+# marking guide puts the station script and the content checklist -- both
+# numbered lists -- before it.
+_RUBRIC_TITLE_RE = re.compile(r"PHR\d{4}\s+COMMUNICATION\s+RUBRICS?", flags=re.IGNORECASE)
+_PART_HEADING = r"^[ \t]*part\s*\d+\s*[.:)\-\u2013]"
+_RUBRIC_HEADING_LINE_RE = re.compile(
+    rf"(?:{_PART_HEADING}\s*|^[ \t]*)(?:PHR\d{{4}}\s+)?(?:OSCE|COMMUNICATION)\s+RUBRICS?[ \t]*$",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+# The mark scheme under the criteria: "Notes:" (standalone rubric) or "*For each
+# criterion, student will score" (combined guide). The notes text starts after
+# the first and at the second.
+_NOTES_RE = re.compile(
+    r"\bNotes?\s*:\s*|^[ \t]*(?=\*?[ \t]*for\s+each\s+criterion\b)",
+    flags=re.IGNORECASE | re.MULTILINE,
+)
+# The next part of a combined guide ("PART 3. SAMPLE KEEP-START-STOP").
+_NEXT_PART_RE = re.compile(_PART_HEADING, flags=re.IGNORECASE | re.MULTILINE)
 
 
 def parse_args() -> argparse.Namespace:
@@ -155,26 +185,45 @@ def trim_dangling_punctuation(value: str) -> str:
     return cleaned.strip(" -")
 
 
+def rubric_region(text: str) -> tuple[str, str]:
+    """``(criteria text, notes text)``: the communication rubric's own part of
+    the document, whether the PDF is the rubric alone or a whole marking guide.
+
+    Starts at the rubric's title or heading (the whole text when it has
+    neither), ends the criteria at the mark-scheme notes, and ends both at the
+    next "PART N." heading.
+    """
+    start_match = _RUBRIC_TITLE_RE.search(text) or _RUBRIC_HEADING_LINE_RE.search(text)
+    start = start_match.end() if start_match else 0
+    next_part = _NEXT_PART_RE.search(text, start)
+    end = next_part.start() if next_part else len(text)
+    notes_match = _NOTES_RE.search(text, start, end)
+    if notes_match is None:
+        return text[start:end], ""
+    return text[start : notes_match.start()], text[notes_match.end() : end]
+
+
 def parse_rubric_text(raw_text: str) -> dict[str, Any]:
     text = str(raw_text or "")
 
-    # Normalize the entire blob to a single-line string so layout-aware parsers
-    # can use simple character offsets to locate criteria and section headers.
-    compact = re.sub(r"\s+", " ", text).strip()
+    title_match = _RUBRIC_TITLE_RE.search(text)
+    title = normalize_whitespace(title_match.group(0)) if title_match else "Communication Rubric"
 
-    title_match = re.search(r"PHR\d{4}\s+COMMUNICATION\s+RUBRICS?", compact, flags=re.IGNORECASE)
-    title = title_match.group(0).strip() if title_match else "Communication Rubric"
-
-    notes_match = re.search(r"\bNotes?\s*:\s*", compact, flags=re.IGNORECASE)
-    body = compact[: notes_match.start()] if notes_match else compact
-    notes_text = compact[notes_match.end() :].strip() if notes_match else ""
+    body_text, notes_raw = rubric_region(text)
+    # Normalize to a single-line string so layout-aware parsers can use simple
+    # character offsets to locate criteria and section headers.
+    body = re.sub(r"\s+", " ", body_text).strip()
+    notes_text = normalize_whitespace(notes_raw)
 
     section_spans = find_section_spans(body)
 
-    # Find every numbered criterion start ("1. ", "2. ", ...). The negative
-    # lookbehind keeps it from matching digits embedded in section text.
-    criterion_pattern = re.compile(r"(?<!\d)(\d{1,2})\.\s+", flags=re.MULTILINE)
-    criterion_matches = list(criterion_pattern.finditer(body))
+    # Numbering counts only as list structure: each criterion is the next
+    # number after the previous one, starting at 1, so a stray "5." in the
+    # text before or inside a criterion never starts or replaces one.
+    criterion_matches: list[re.Match[str]] = []
+    for match in _CRITERION_NUMBER_RE.finditer(body):
+        if int(match.group(1)) == len(criterion_matches) + 1:
+            criterion_matches.append(match)
 
     if not criterion_matches:
         raise RuntimeError(
@@ -183,16 +232,16 @@ def parse_rubric_text(raw_text: str) -> dict[str, Any]:
         )
 
     criteria: list[dict[str, Any]] = []
-    seen_ids: set[int] = set()
 
     for index, match in enumerate(criterion_matches):
         criterion_id = int(match.group(1))
-        if criterion_id in seen_ids:
-            continue
-        seen_ids.add(criterion_id)
-
         body_start = match.end()
         body_end = criterion_matches[index + 1].start() if index + 1 < len(criterion_matches) else len(body)
+        # The next section's header sits between this criterion and the next.
+        for span in section_spans:
+            if body_start <= span["start"] < body_end:
+                body_end = span["start"]
+                break
         chunk = body[body_start:body_end]
 
         # Bullet indicators are separated by "•". The first segment is the
@@ -202,22 +251,8 @@ def parse_rubric_text(raw_text: str) -> dict[str, Any]:
         if not chunk_parts:
             continue
 
-        label = chunk_parts[0]
-        indicators = chunk_parts[1:]
-
-        # Strip any section header text that bled into indicators (e.g. an
-        # indicator ending with "...next section Application of interpersonal
-        # communication...") or the label itself.
-        for index, indicator in enumerate(indicators):
-            cleaned = indicator
-            for pattern in SECTION_HEADER_PATTERNS:
-                cleaned = pattern.sub(" ", cleaned)
-            indicators[index] = trim_dangling_punctuation(cleaned)
-        indicators = [item for item in indicators if item]
-
-        for pattern in SECTION_HEADER_PATTERNS:
-            label = pattern.sub(" ", label)
-        label = trim_dangling_punctuation(label)
+        label = trim_dangling_punctuation(chunk_parts[0])
+        indicators = [item for item in (trim_dangling_punctuation(part) for part in chunk_parts[1:]) if item]
 
         section_name = section_for_position(section_spans, match.start())
 
