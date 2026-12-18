@@ -9,6 +9,7 @@ import {
   RESULTS_CSV_HEADER,
   criteriaExportParams,
   criteriaFileName,
+  MARK_SHEET_FORMAT,
   describeExportBlocker,
   requestCriteriaExport,
   resultRowsToCsv,
@@ -206,6 +207,16 @@ test('requestCriteriaExport returns the blob and the dated file name', async () 
   assert.equal(got, blob);
   assert.equal(fileName, 'osce-criteria-2026-03-10.csv');
   assert.equal(seen[0].url, '/api/analytics/export?format=wide&rootSessionIds=r1');
+});
+
+test('the Excel mark sheet is the same request for the selected sessions, saved as .xlsx', async () => {
+  const seen = [];
+  const { fileName } = await requestCriteriaExport(
+    { ...emptyFilter(), sessionIds: ['r1', 'r2'] },
+    { layout: MARK_SHEET_FORMAT, now: NOW, fetchImpl: fakeFetch({ ok: true, status: 200, blob: async () => new Blob(['x']) }, seen) },
+  );
+  assert.equal(fileName, 'osce-mark-sheet-2026-03-10.xlsx');
+  assert.equal(seen[0].url, '/api/analytics/export?format=xlsx&rootSessionIds=r1&rootSessionIds=r2');
 });
 
 test('a 422 surfaces the server message as an ApiError', async () => {

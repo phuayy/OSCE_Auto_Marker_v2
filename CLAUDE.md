@@ -168,7 +168,8 @@ OSCE-AI-FYP/
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
 │       │   ├── communication_rubric.py  # The communication-rubric-v1 document: scale, max, pass mark, validation of an edited rubric
 │       │   ├── clip_summaries.py  # Pure cohort-summary rows for a long recording's Analytics view
-│       │   └── results_export.py  # Whole-exam CSV export: filter, rows, long/wide layouts (pure)
+│       │   ├── results_export.py  # Whole-exam CSV export: filter, rows, long/wide layouts (pure)
+│       │   └── mark_sheet.py      # Examiners' Excel mark sheet as data: tabs, student numbers, grades (pure)
 │       ├── mail/               # Outbound email: one contract, one backend per deployment
 │       │   ├── base.py             # EmailMessage, EmailSender Protocol, EmailDeliveryError
 │       │   ├── smtp.py             # SmtpEmailSender (aiosmtplib)
@@ -203,6 +204,7 @@ OSCE-AI-FYP/
 │       │   ├── ingest_followon.py       # queue_follow_on_jobs: the jobs an ingested video starts (prepare_media + the workflow's), shared by upload and stitch
 │       │   ├── pipeline_service.py      # Orchestrates full assessment pipeline
 │       │   ├── communication_rubric_choice_service.py # Pin a session's communication rubric version before it is marked (PUT /api/sessions/{id}/communication-rubric)
+│       │   ├── mark_sheet_workbook.py   # Draws that mark sheet as .xlsx (XlsxWriter): formulas, dropdowns, Summary
 │       │   ├── case_study_service.py    # Swap a session's case-study PDF before it is marked (PUT /api/sessions/{id}/case-study)
 │       │   ├── clip_service.py          # Auto-crop, clip export planning/execution, clip assessment
 │       │   ├── async_upload_service.py  # Chunked multipart upload + assembly; server-side Google Drive import
@@ -2331,7 +2333,8 @@ filter names), never in an effect — so no frame is drawn from a selection the
 controls could not show. The results table's Session column names the
 recording; its Student column the scored subject.
 
-**The marks leave the page two ways, and only one asks the server.** "Download
+**The marks leave the page three ways: one CSV built in the browser, and a CSV
+and an Excel mark sheet from the server.** "Download
 results (CSV)" is built in the browser from the rows the primary filter keeps
 ([lib/analyticsExport.js](src/lib/analyticsExport.js) `resultRowsToCsv`: BOM,
 raw numbers whatever the score-display preference, formula-escaped by the
@@ -2361,6 +2364,42 @@ and a `Rubric` column numbers the criteria sets (`Content 2`) when any result
 type has more than one. Cells are escaped by `app/core/csv_export.py`, the
 server twin of `csvCell`. Only content and communication results are exported
 (`ScoredResultType`). `apiBlob` in `lib/apiFetch.js` is `apiJson` for a file.
+
+**"Download mark sheet (Excel)" is the same route with `format=xlsx`**: the
+examiners' own sheet, students as columns and criteria as rows, one tab per
+session, and a `Summary` tab first when more than one session (or tab) is in
+the export. [domain/mark_sheet.py](fastapi_backend/app/domain/mark_sheet.py)
+decides who goes where and is pure;
+[services/mark_sheet_workbook.py](fastapi_backend/app/services/mark_sheet_workbook.py)
+draws it with XlsxWriter, off the event loop. A recording with clips is one
+tab; single-student uploads are grouped by topic (`topic_of`, from the
+case-study file name). Students marked against different criteria, points or
+pass mark get a tab per set and still share one line of statistics. The sheet
+carries no names or ids: a student is "5 of 24", their place among the
+recording's student clips (`outputs.videoClips`, not the order they were
+assessed in). Rows only an examiner can fill (reviews, verbatim answer, Part 4)
+are there and blank. The rules the code does not make obvious:
+
+* **Every score, verdict and statistic is a formula and is stored with its
+  value.** `grade` is the Python twin of the formulas; Excel's Protected View
+  shows the stored value, so the two must agree. `tests/test_mark_sheet.py`
+  recalculates whole workbooks with the `formulas` package and compares.
+* **PASS is both parts at their pass mark and no critical criterion missed.** A
+  part with an unmarked criterion has no score (never 0) and the student reads
+  `INCOMPLETE`. A lone `(cell="No")` is a boolean, and Excel's `FALSE` is not
+  equal to 0, so the missed count starts from `0+`.
+* **The points table under each tab is what the communication dropdown and
+  score read**, so another scale needs no other formula. The dropdown has to be
+  a range: Excel caps a literal list at 255 characters.
+* **The overall statistics are computed from the student rows**, never from the
+  session lines. An incomplete student is in none of them except the critical
+  count.
+* It is built whole in memory, so it has a lower cap, `MAX_MARK_SHEET_ROWS`; an
+  empty selection is a 422, not an empty workbook.
+
+`tests/data/mark_sheet_reference.json` is the answers and scores of a real
+examiners' sheet with names, ids, comments and criterion wording removed. Never
+commit a filled-in sheet.
 
 
 ---

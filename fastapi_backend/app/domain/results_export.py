@@ -35,6 +35,9 @@ from typing import Any
 # file that stops half way looks finished, so the caller narrows the filter
 # instead. Counted before a byte is sent.
 MAX_EXPORT_ROWS = 250_000
+# The Excel mark sheet is built whole in memory, not streamed, so it stops
+# sooner: this is about 6,000 students at 17 criteria each.
+MAX_MARK_SHEET_ROWS = 100_000
 MAX_ROOT_SESSION_IDS = 500
 MAX_SESSION_IDS = 2_000
 MAX_STUDENT_IDS = 2_000
@@ -87,6 +90,11 @@ def parse_range_end(text: str) -> datetime | None:
         # Only the "+ one step" can land here (the last day / microsecond of
         # datetime's range): there is no later moment to exclude from.
         return None
+
+
+# The third ``format``: the examiners' workbook (``app.domain.mark_sheet``). Not
+# an ExportLayout, whose members are layouts of one CSV stream.
+MARK_SHEET_FORMAT = "xlsx"
 
 
 class ExportLayout(StrEnum):
