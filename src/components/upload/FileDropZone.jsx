@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
 import { UploadCloud } from 'lucide-react';
 
+const carriesFiles = (event) => Boolean(event.dataTransfer?.types?.includes('Files'));
+
 /**
  * The dashed "choose or drop" target every upload picker shares: a click
  * opens the file dialog (`onPick`), a drop hands the dropped files to
  * `onFiles`. What a file must be is judged by the caller's own checks, as it
  * is for a picked one: a drop does not pass through an input's `accept`.
+ * A drag that carries no file (selected text, a card being sorted) is not one
+ * this zone can take, so it neither lights up nor accepts it.
  */
 export function FileDropZone({ label, onPick, onFiles, disabled = false, className = '', children }) {
   const [dragging, setDragging] = useState(false);
@@ -16,6 +20,7 @@ export function FileDropZone({ label, onPick, onFiles, disabled = false, classNa
       disabled={disabled}
       onClick={onPick}
       onDragOver={(event) => {
+        if (!carriesFiles(event)) return;
         event.preventDefault();
         if (!disabled) setDragging(true);
       }}
@@ -24,6 +29,7 @@ export function FileDropZone({ label, onPick, onFiles, disabled = false, classNa
         if (!event.currentTarget.contains(event.relatedTarget)) setDragging(false);
       }}
       onDrop={(event) => {
+        if (!carriesFiles(event)) return;
         event.preventDefault();
         setDragging(false);
         const files = Array.from(event.dataTransfer?.files || []);
