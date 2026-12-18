@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { UploadCloud, Wand2 } from 'lucide-react';
+import React, { useRef } from 'react';
+import { Wand2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
@@ -7,6 +7,7 @@ import { ITEM_STATUS } from '@/lib/batchUpload';
 import { formatFileSize } from '@/lib/uploadPreview';
 import UploadProbeNotice from '@/components/upload/UploadProbeNotice.jsx';
 import { DriveImportPanel } from '@/components/upload/DriveImportPanel.jsx';
+import { FileDropZone } from '@/components/upload/FileDropZone.jsx';
 import { lookupTable } from '@/lib/lookupTable';
 
 const STATUS_LABEL = lookupTable({
@@ -76,7 +77,6 @@ function BatchRow({ item, caseStudySize, locked, onRename, onRemove }) {
  */
 export function BatchUploadPanel({ batch, caseStudy }) {
   const inputRef = useRef(null);
-  const [dragging, setDragging] = useState(false);
   const { limits, limitsError, items, rejected, running, error, summary } = batch;
 
   if (!limits) {
@@ -99,33 +99,19 @@ export function BatchUploadPanel({ batch, caseStudy }) {
 
   return (
     <div className="space-y-3">
-      <button
-        type="button"
+      <FileDropZone
+        label="Choose station recordings"
         disabled={running}
-        onClick={() => inputRef.current?.click()}
-        onDragOver={(event) => {
-          event.preventDefault();
-          setDragging(true);
-        }}
-        onDragLeave={() => setDragging(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragging(false);
-          if (!running) pick(event.dataTransfer?.files);
-        }}
-        aria-label="Choose station recordings"
-        className={`flex min-h-28 w-full flex-col items-center justify-center gap-2 rounded-xl border-2 border-dashed bg-white text-slate-600 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 focus-visible:ring-offset-2 disabled:opacity-60 ${
-          dragging ? 'border-cyan-500 bg-cyan-50' : 'border-slate-300 hover:border-cyan-500 hover:bg-cyan-50'
-        }`}
+        onPick={() => inputRef.current?.click()}
+        onFiles={batch.addFiles}
       >
-        <UploadCloud className="h-6 w-6" aria-hidden="true" />
         <span className="text-sm font-medium">Choose recordings, or drop them here</span>
         <span className="text-xs text-slate-500">
           Up to {limits.maxBatchSize} videos
           {limits.maxVideoBytes ? ` of ${formatFileSize(limits.maxVideoBytes)} each` : ''}
           {accept ? ` (${accept})` : ''}
         </span>
-      </button>
+      </FileDropZone>
       {limits.googleDrive ? (
         <DriveImportPanel config={limits.googleDrive} multiple disabled={running} onChoose={batch.addFiles} />
       ) : null}
