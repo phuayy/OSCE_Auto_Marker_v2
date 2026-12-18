@@ -105,6 +105,7 @@ export function normalizeUploadLimits(body) {
     videoExtensions: extensions.length ? extensions : null,
     maxConcurrentUploads: count(body.maxConcurrentUploads),
     maxBatchSize: count(body.maxBatchSize),
+    maxStitchParts: count(body.maxStitchParts),
     googleDrive: normalizeDriveConfig(body.googleDrive),
   };
 }
@@ -395,6 +396,24 @@ export function assessPdfFile({ file, limits = null, headerOk = null }) {
     warnings.push(warning('over_size_limit', Severity.ERROR, `This PDF is ${formatFileSize(size)}, over the ${formatFileSize(limits.maxPdfBytes)} limit.`));
   }
   return { ok: warnings.length === 0, warnings };
+}
+
+/**
+ * The line beside the single-session Start button: why it cannot start yet,
+ * or that it can. `blockReason` is the preview's own refusal (a rejected file,
+ * an unusable PDF) and wins; `videosBlockReason` is why the recordings are not
+ * ready (none chosen, or too few or too many to join).
+ */
+export function describeStartReadiness({ blockReason, videosBlockReason, hasCaseStudy, joining }) {
+  if (blockReason) return blockReason;
+  if (joining && videosBlockReason) return videosBlockReason;
+  if (!videosBlockReason && hasCaseStudy) {
+    return joining
+      ? 'Recordings and case study chosen. They are joined in this order, then marked.'
+      : 'Both files chosen. Marking runs on this machine.';
+  }
+  if (joining) return 'Choose the case study PDF to start.';
+  return 'Choose a recording and a case study PDF to start.';
 }
 
 /**

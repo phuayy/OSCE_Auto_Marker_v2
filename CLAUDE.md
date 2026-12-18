@@ -50,10 +50,12 @@ OSCE-AI-FYP/
 │   │   ├── CommunicationRubricDialog.jsx # Header "Change" dialog: pick a communication rubric version, PUT /communication-rubric
 │   │   ├── CommunicationScoresTab.jsx  # Communication rubric tab
 │   │   ├── StudentClipSplitterCard.jsx # Auto-split clip list + per-clip trim
+│   │   ├── JoinedRecordingsNote.jsx    # "Joined from N recordings": each part's start time, and whether it was copied or re-encoded
 │   │   └── primitives.jsx              # StatusRow / Metric / FeedbackBlock / ContentSheetEmptyState / IndicatorList
 │   ├── components/
 │   │   ├── upload/DriveImportPanel.jsx # "Or import from Google Drive": paste a file/folder link or browse the Picker; single form and batch list
 │   │   ├── upload/BatchUploadPanel.jsx # "Several recordings": multi-select/drop zone, per-row name/status/progress, Start / Cancel / Retry failed
+│   │   ├── upload/JoinedRecordingsPanel.jsx # "Join into one session": one card per recording, move left/right, remove; shows why the set cannot be joined yet
 │   │   ├── AuthShell.jsx       # The dark pre-login frame + its fields/buttons; every pre-login screen composes it
 │   │   ├── AuthNewPasswordFields.jsx # "New password" + "Confirm" on that frame (invitation and reset screens)
 │   │   ├── DetectionSettingsFields.jsx # How a recording is split: method, occupancy preset, custom numbers, region focus; controlled over one detectionSettings value, shared by the upload form (and re-detection)
@@ -83,6 +85,9 @@ OSCE-AI-FYP/
 │   │   ├── googleDrive.js      # Drive link parser (twin of domain/drive_reference.py), Drive file -> upload file, resolve helper (pure)
 │   │   ├── googleAuth.js       # Google sign-in token cache (pure) + GIS / Drive Picker loaders (DOM)
 │   │   ├── batchUpload.js      # Batch upload queue: planBatch / runBatch / resetFailed / summarizeBatch (pure, DI; reserves one allowance, 2 recordings at a time, waits out the in-flight 429)
+│   │   ├── joinedRecordings.js # Ordered parts of a joined upload: add / move / remove (ids never reused), the part cap, why Start is blocked (pure)
+│   │   ├── useJoinedRecordings.js # React binding for that list, so the form keeps the order the user chose
+│   │   ├── stitchSummary.js    # files.video.stitch -> the workspace note's lines (pure)
 │   │   ├── useBatchUpload.js   # React binding the dashboard calls, so a running batch outlives the upload form
 │   │   ├── redetectAction.js   # Re-detect: endpoint, request (= buildDetectionRequest), availability, notice (pure)
 │   │   ├── caseStudySwap.js    # Case-study swap: eligibility mirroring the server's rule, multipart form, confirmation (pure)
@@ -157,6 +162,7 @@ OSCE-AI-FYP/
 │       │   ├── marking_inputs.py  # ensure_marking_input_replaceable: the one rule for swapping a marking input (clip child, in flight, already marked) (pure)
 │       │   ├── communication_rubric_choice.py # session.communicationRubric: the record, the clip child's copy, when it may change (pure)
 │       │   ├── case_study.py   # files.caseStudy record builder (upload + swap), the copy a clip child carries, when a case study may be swapped (pure)
+│       │   ├── stitching.py    # Joining recordings: part facts from ffprobe, the copy signature, plan_stitch (copy vs re-encode + target frame), length check (pure)
 │       │   ├── actors.py       # Actor (who a request acts as) + the createdBy provenance snapshot
 │       │   ├── access.py       # may_mutate / ensure_may_mutate — creator-or-admin gate on a provenance-bearing record
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
@@ -193,6 +199,8 @@ OSCE-AI-FYP/
 │       │   ├── webhook_dispatcher.py    # Signed HMAC delivery to registered endpoints, retried with the job queue's backoff
 │       │   ├── session_service.py
 │       │   ├── session_bulk_service.py  # POST /api/sessions/bulk: action registry, per-item ownership + results
+│       │   ├── recording_stitching.py   # RecordingStitcher: the stitch_recording job — join, publish, delete the parts, hand on to the workflow
+│       │   ├── ingest_followon.py       # queue_follow_on_jobs: the jobs an ingested video starts (prepare_media + the workflow's), shared by upload and stitch
 │       │   ├── pipeline_service.py      # Orchestrates full assessment pipeline
 │       │   ├── communication_rubric_choice_service.py # Pin a session's communication rubric version before it is marked (PUT /api/sessions/{id}/communication-rubric)
 │       │   ├── case_study_service.py    # Swap a session's case-study PDF before it is marked (PUT /api/sessions/{id}/case-study)
@@ -808,6 +816,84 @@ The user's token is never stored, and a Drive refusal is never a 401 (that
 signs the user out here). `POST /api/uploads/drive/resolve` describes a link's
 file(s) before import. Setup and scopes: [docs/google-drive-import.md](docs/google-drive-import.md).
 
+**Joining recordings into one session.** A camera that splits one station
+into several files (a GoPro's `GX01…`, `GX02…`) is uploaded as one session:
+the "Several recordings" toggle has a second choice, "Join into one session",
+which shows one card per file (`JoinedRecordingsPanel`, ordered with move
+left / right; [lib/joinedRecordings.js](src/lib/joinedRecordings.js)) and sends
+them in that order as `files` of one `initiate` — one case study plus 1 to
+`MAX_STITCH_PARTS` videos (published as `maxStitchParts` on
+`/api/uploads/limits`), the order of the list being the join order. Two parts
+with the same (sanitised) file name are refused with 400. The session's
+`files.video` stays `null` and `files.videoParts` holds the parts; assembly
+commits them and queues one **`stitch_recording`** job instead of
+`prepare_media` + the workflow's job, so nothing reads a video that does not
+exist yet. Drive import stays single-video.
+
+The job ([recording_stitching.py](fastapi_backend/app/services/recording_stitching.py))
+probes every part and asks [domain/stitching.py](fastapi_backend/app/domain/stitching.py)
+for a plan. **A copy join is taken only when every part has the same copy
+signature** — container family (one of `COPY_JOIN_CONTAINERS`), and per first
+video / audio stream the codec, profile, frame size, pixel format, frame rate,
+rotation, transfer characteristic and the SHA-256 of the codec's extradata
+(`ffprobe -show_data_hash`). The extradata is the load-bearing part: two files
+encoded separately can agree on every visible parameter and still carry
+different parameter sets, and the concat demuxer then "succeeds" and writes a
+file that does not decode past the first part. Otherwise the plan is a
+**re-encode** through the concat filter onto one target: the largest display
+frame (rotation-aware, even dimensions; smaller parts scaled and padded), the
+highest frame rate (capped), `yuv420p`, 48 kHz stereo AAC, silence for a part
+without audio, the HDR tone-map and the sample-timed audio filter where
+`browser_media` already applies them, and the playback encoder
+(`EncoderSelector`) with 2 s keyframes and `faststart` — so the result is
+browser-playable and `prepare_media` reports it `direct` rather than making a
+second copy. The frame is bounded by `PLAYBACK_COPY_MAX_HEIGHT` (scaled down,
+never up), and a re-encode on a GPU encoder that fails is made again with
+libx264, the browser-copy ladder's rule. `plan_stitch` records *why* it
+re-encodes (`reasons`), shown in the workspace. Either way the joined length
+must match the sum of the parts (`joined_duration_problem`); a copy that fails
+it falls through to the re-encode, and a libx264 re-encode that fails it is a
+non-retryable 422. A part with no readable length is refused before anything
+runs.
+
+**The hand-off is two writes, and each is safe to repeat.** (a) is one
+transaction: the `source_videos` row, the successors queued through
+`queue_follow_on_jobs` ([ingest_followon.py](fastapi_backend/app/services/ingest_followon.py),
+the same helper upload assembly uses), and the session write that sets
+`files.video` with its `stitch` record (`method`, `reasons`, `parts[]` with
+each part's original name, offset and length; exposed by `public_session`, read
+by `lib/stitchSummary.js`) and moves `session.job` to the workflow's job. So no
+successor ever waits in the queue for a video the session does not have, and a
+joined object that (a) did not record (the session deleted during the join, a
+cancel) is deleted at once rather than left with nothing pointing at it. The
+part objects are deleted next, then (b) removes `files.videoParts`, and only
+then are the successors started. A retry that finds the video already joined
+only finishes what is left — deletes the remaining parts and starts the
+successors still `queued` in the job rows — and never queues again, because a
+successor the queue's own recovery already ran would be requeued and run twice.
+
+**Once handed on, the join no longer speaks for the session.**
+`JobTaskSpec.handed_on` (`join_recorded`: `files.video.stitch` is set) makes
+the queue mirror nothing of a `stitch_recording` job onto `session.status`
+after the hand-off, refresh `session.job` only while it is still the session's
+job (with `autoProcess` off it is), and never fail the session for it. Without
+that, a retry of the clean-up, or a manual rerun of the finished job, flipped
+the session back to `processing` with nothing left to move it. Two more queue
+rules make a job able to enqueue its own successor: `enqueue(...,
+handoff_from=TaskType.STITCH_RECORDING)` excuses the running stitch job from
+`ensure_session_unoccupied`, and nothing else is excused.
+
+A session whose join failed is re-run as the join (`awaiting_join` in
+[domain/sessions.py](fastapi_backend/app/domain/sessions.py): parts, no video;
+`_task_type_for` and `_ready_to_start` read it), with `autoProcess` on.
+Deleting it deletes the parts. The video-retention sweep purges them too
+(`_purge_unjoined_parts`): it checks the job rows, claims the parts with
+`files.videoPartsPurgedAt` in a write that refuses a session in use (from then
+on `awaiting_join` is false, so no join can be queued), deletes the objects and
+drops the records. `STITCHING` is the first entry of `PIPELINE_STEP_ORDER`, and
+the card's gauge reads "Joining recordings" on its own span between `queued`
+and the workflow's first step.
+
 **Many recordings: limits and batches.** `GET /api/uploads/limits` (any signed-in
 user) publishes what the server will accept — `maxVideoBytes`, `maxPdfBytes`,
 `videoExtensions` (read from `VIDEO_EXTENSIONS`, never copied), `maxConcurrentUploads`,
@@ -1193,6 +1279,7 @@ one policy question: does the queue drive `session.status`?
 | `process_session` | `PipelineService.process_session_by_id` | yes |
 | `auto_crop` | `ClipService.auto_crop_session_by_id` | yes |
 | `export_clips` | `ClipService.export_clips_by_id` | **no** — the handler reports on `session.clipExport` |
+| `stitch_recording` | `PipelineService.stitch_recording_by_id` | yes — it hands the session on to `auto_crop` / `process_session` (see **Joining recordings into one session**) |
 | `prepare_media` | `PipelineService.prepare_media_by_id` | **no**, and it does not take over `session.job` either (`mirrors_session_job=False`) — a side task beside the main job |
 
 **`prepare_media` is what the player needs, whatever the camera wrote.** Every

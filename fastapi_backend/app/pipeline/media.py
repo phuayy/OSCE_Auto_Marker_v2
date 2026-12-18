@@ -22,15 +22,30 @@ from app.core.process import CommandRunner, OutputCallback
 from app.core.resources import ResourceLease
 from app.core.utils import atomic_replace, clamp_number, format_timestamp, utc_now_iso
 from app.domain.browser_media import (
+    HDR_TRANSFERS,
     NO_AUDIO_MESSAGE,
     AudioLength,
     PlaybackPlan,
+    DISCONTINUOUS_CLOCK_CONTAINERS,
     container_family,
     copy_audio_mismatch,
+    describe_unreadable,
     has_usable_audio,
     plan_playback,
+    stream_rotation,
 )
-from app.domain.enums import PlaybackEncoder, PlaybackStep
+from app.domain.enums import PlaybackEncoder, PlaybackStep, StitchMethod
+from app.domain.stitching import (
+    JoinedRecording,
+    PartFacts,
+    ReencodeTarget,
+    StitchPlan,
+    concat_list_text,
+    joined_duration_problem,
+    part_facts_from_ffprobe,
+    plan_stitch,
+    reencode_target,
+)
 from app.pipeline import person_presets
 from app.pipeline.ffmpeg_progress import progress_output_handler
 from app.pipeline import region_focus
@@ -59,15 +74,6 @@ TranscodeProgressCallback = Callable[[int, PlaybackStep, float | None], Awaitabl
 logger = logging.getLogger(__name__)
 
 
-def _rotation_degrees(value: Any) -> int:
-    """A rotate tag or display-matrix angle as 0-359 degrees; 0 for anything
-    that is not a number (the tag is free text in some containers)."""
-    try:
-        return int(float(value)) % 360
-    except (TypeError, ValueError, OverflowError):
-        return 0
-
-
 # Where the poster frame is taken from: far enough in to miss the black or
 # fading first frame many cameras record, never past a tenth of the video.
 POSTER_OFFSET_SECONDS = 1.0
@@ -75,6 +81,57 @@ POSTER_OFFSET_SECONDS = 1.0
 # Time audio by its sample count, from where its first frame sits, instead of
 # by the source's per-packet timestamps (see DISCONTINUOUS_CLOCK_CONTAINERS).
 SAMPLE_TIMED_AUDIO_FILTER = "asetpts=STARTPTS+N/SR/TB"
+
+
+# What a re-encoded join writes for sound, whatever its parts had.
+JOIN_AUDIO_RATE = 48000
+
+JOIN_FAILED_MESSAGE = (
+    "The recordings could not be joined into one video. Check that every part is a complete recording, "
+    "then upload them again."
+)
+
+
+COPY_JOIN_FAILED_REASON = "Joining the parts as they are did not give a complete video, so they were re-encoded."
+
+_JOIN_HEAD = ["-y", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats"]
+
+
+def _join_filter_graph(facts: list[PartFacts], target: ReencodeTarget, *, tone_map: bool) -> tuple[str, list[str]]:
+    """The concat filter graph and the labels to map. Each part's picture is
+    scaled to fit the target frame and padded to it, at the target rate; its
+    sound is resampled to one format, a silent part getting silence of its own
+    length so the others stay in step. When no part has sound the output has
+    none."""
+    has_sound = any(part.audio for part in facts)
+    chains: list[str] = []
+    joined = ""
+    for number, part in enumerate(facts):
+        picture = [HDR_TO_SDR_FILTER] if tone_map and part.video.color_transfer in HDR_TRANSFERS else []
+        picture += [
+            f"scale={target.width}:{target.height}:force_original_aspect_ratio=decrease",
+            f"pad={target.width}:{target.height}:(ow-iw)/2:(oh-ih)/2",
+            "setsar=1",
+            f"fps={target.frame_rate:g}",
+            "format=yuv420p",
+        ]
+        chains.append(f"[{number}:v:0]{','.join(picture)}[v{number}]")
+        joined += f"[v{number}]"
+        if not has_sound:
+            continue
+        if part.audio is None:
+            chains.append(f"anullsrc=r={JOIN_AUDIO_RATE}:cl=stereo:d={part.duration_seconds:.3f}[a{number}]")
+        else:
+            timed = [SAMPLE_TIMED_AUDIO_FILTER] if part.container in DISCONTINUOUS_CLOCK_CONTAINERS else []
+            sound = [*timed, f"aresample={JOIN_AUDIO_RATE}", "aformat=channel_layouts=stereo"]
+            chains.append(f"[{number}:a:0]{','.join(sound)}[a{number}]")
+        joined += f"[a{number}]"
+    chains.append(f"{joined}concat=n={len(facts)}:v=1:a={int(has_sound)}[v]{'[a]' if has_sound else ''}")
+    return ";".join(chains), ["[v]", "[a]"] if has_sound else ["[v]"]
+
+
+class JoinLengthError(RuntimeError):
+    """A joined video whose length is not the parts' sum (``joined_duration_problem``)."""
 
 
 class CopyAudioTimelineError(RuntimeError):
@@ -501,9 +558,6 @@ class MediaPipeline:
             return number if number > 0 else cast(0)
 
         video, audio = first("video"), first("audio")
-        rotation_sources = [(video.get("tags") or {}).get("rotate")] + [
-            side.get("rotation") for side in video.get("side_data_list") or [] if isinstance(side, dict)
-        ]
         container = document.get("format") if isinstance(document.get("format"), dict) else {}
         return {
             "codec": str(video.get("codec_name") or "").lower(),
@@ -516,7 +570,7 @@ class MediaPipeline:
             "audioCodec": str(audio.get("codec_name") or "").lower(),
             "audioProfile": str(audio.get("profile") or ""),
             "audioStreams": sum(1 for stream in streams if stream.get("codec_type") == "audio"),
-            "rotation": next((degrees for degrees in map(_rotation_degrees, rotation_sources) if degrees), 0),
+            "rotation": stream_rotation(video),
             "width": positive_number(video.get("width"), int),
             "height": positive_number(video.get("height"), int),
             "durationSeconds": positive_number(container.get("duration"), float),
@@ -734,6 +788,141 @@ class MediaPipeline:
                     ladder[number].label,
                     exc_info=True,
                 )
+
+    # ------------------------------------------------------------------
+    # Joining recordings
+    # ------------------------------------------------------------------
+
+    async def probe_part_facts(self, path: Path, *, name: str | None = None) -> PartFacts:
+        """What the join rule needs to know about one part, from a single ffprobe
+        run. The extradata hash is what tells two lookalike encodes apart.
+        ``name`` is what the person called the file (the stored one is a safe
+        name), used wherever a reason or an error points at this part."""
+        name = name or path.name
+        args = ["-v", "error", "-show_streams", "-show_format", "-show_data_hash", "sha256", "-of", "json", str(path)]
+        try:
+            result = await self.runner.run(self.settings.ffprobe_bin, args, "Part facts (ffprobe)")
+            document = json.loads(str(result.stdout or "{}"))
+        except (RuntimeError, json.JSONDecodeError) as error:
+            raise AppError(f"{name}: {describe_unreadable(str(error))}", status_code=422) from error
+        return part_facts_from_ffprobe(document if isinstance(document, dict) else {}, name=name, suffix=path.suffix)
+
+    async def join_recordings(
+        self,
+        parts: list[Path],
+        facts: list[PartFacts],
+        output_dir: Path,
+        *,
+        on_progress: ProgressCallback | None = None,
+    ) -> JoinedRecording:
+        """Join ``parts`` (in order) into ``output_dir/joined<ext>``.
+
+        A copy join is tried when the rule allows it and is checked against the
+        parts' summed length before it is published; one that fails, for any
+        reason, falls through to the re-encode with that said in the reasons,
+        the way the browser-copy ladder falls through its rungs. The re-encode is
+        bounded by ``PLAYBACK_COPY_MAX_HEIGHT`` like any browser copy, and one on
+        a GPU encoder that fails is made again with libx264; a libx264 re-encode
+        that fails is a plain, non-retryable refusal: the same parts fail the
+        same way.
+        Cancellation is never retried. ``on_progress`` hears the fraction of the
+        summed length written so far (0-0.99) by each attempt.
+        """
+        max_height = max(0, int(self.settings.playback_copy_max_height or 0))
+        plan = plan_stitch(facts, max_height=max_height)
+        expected = sum(part.duration_seconds for part in facts)
+        handler = progress_output_handler(expected, on_progress) if on_progress is not None else None
+        verify = functools.partial(self._verify_joined_length, expected, len(parts))
+        if plan.method is StitchMethod.COPY:
+            try:
+                path = await self._join_by_copy(parts, facts[0], output_dir, handler, verify)
+                return JoinedRecording(path, StitchMethod.COPY, ())
+            except Exception:
+                logger.warning("Joining %d recordings by copy failed; re-encoding them.", len(parts), exc_info=True)
+                plan = StitchPlan(
+                    StitchMethod.REENCODE, (COPY_JOIN_FAILED_REASON,), reencode_target(facts, max_height=max_height)
+                )
+        # The browser-copy ladder's rule: a GPU encoder that fails (a frame
+        # past its size limit, a driver fault) costs an attempt, not the join.
+        encoder = await self.encoders.resolve()
+        if encoder is not PlaybackEncoder.LIBX264:
+            try:
+                path = await self._join_by_reencode(parts, facts, output_dir, plan, encoder, handler, verify)
+                return JoinedRecording(path, StitchMethod.REENCODE, plan.reasons)
+            except Exception:
+                logger.warning("Re-encoding the join with %s failed; trying libx264.", encoder, exc_info=True)
+        try:
+            path = await self._join_by_reencode(
+                parts, facts, output_dir, plan, PlaybackEncoder.LIBX264, handler, verify
+            )
+        except Exception as error:
+            logger.exception("Re-encoding %d recordings into one failed.", len(parts))
+            raise AppError(JOIN_FAILED_MESSAGE, status_code=422) from error
+        return JoinedRecording(path, StitchMethod.REENCODE, plan.reasons)
+
+    async def _verify_joined_length(self, expected_seconds: float, part_count: int, joined_path: Path) -> None:
+        problem = joined_duration_problem(expected_seconds, await self.get_video_duration_seconds(joined_path), part_count)
+        if problem:
+            raise JoinLengthError(problem)
+
+    async def _join_by_copy(
+        self,
+        parts: list[Path],
+        first: PartFacts,
+        output_dir: Path,
+        handler: OutputCallback | None,
+        verify: Callable[[Path], Awaitable[None]],
+    ) -> Path:
+        """Concat demuxer, streams copied into the first part's own container."""
+        output_path = output_dir / f"joined{parts[0].suffix}"
+        list_path = output_dir / f".joined.{uuid4().hex[:8]}.concat.txt"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(list_path.write_text, concat_list_text([part.resolve() for part in parts]), "utf-8")
+        faststart = ["-movflags", "+faststart"] if first.container in ("mp4", "mov") else []
+
+        def build_args(output: Path) -> list[str]:
+            return [
+                *_JOIN_HEAD, "-f", "concat", "-safe", "0", "-i", str(list_path),
+                "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", *faststart, str(output),
+            ]  # fmt: skip
+
+        try:
+            await self._run_ffmpeg_atomic(output_path, build_args, "Join recordings (ffmpeg, copy)", on_output=handler, verify=verify)
+        finally:
+            list_path.unlink(missing_ok=True)
+        return output_path
+
+    async def _join_by_reencode(
+        self,
+        parts: list[Path],
+        facts: list[PartFacts],
+        output_dir: Path,
+        plan: StitchPlan,
+        encoder: PlaybackEncoder,
+        handler: OutputCallback | None,
+        verify: Callable[[Path], Awaitable[None]],
+    ) -> Path:
+        """Concat filter: every part fitted into one frame and one audio format,
+        encoded as a browser-playable MP4 so no second copy is needed."""
+        assert plan.target is not None
+        output_path = output_dir / "joined.mp4"
+        tone_map = any(part.video.color_transfer in HDR_TRANSFERS for part in facts) and await self.encoders.tone_mapping_available()
+        graph, outputs = _join_filter_graph(facts, plan.target, tone_map=tone_map)
+        inputs = [arg for part in parts for arg in ("-i", str(part))]
+
+        def build_args(output: Path) -> list[str]:
+            return [
+                *_JOIN_HEAD, *inputs, "-filter_complex", graph,
+                *[arg for label in outputs for arg in ("-map", label)],
+                *video_encoder_args(encoder),
+                "-force_key_frames", "expr:gte(t,n_forced*2)",
+                *(["-c:a", "aac"] if len(outputs) > 1 else []),
+                "-movflags", "+faststart", str(output),
+            ]  # fmt: skip
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        await self._run_ffmpeg_atomic(output_path, build_args, "Join recordings (ffmpeg, re-encode)", on_output=handler, verify=verify)
+        return output_path
 
     async def audio_length(self, path: Path) -> AudioLength | None:
         """How long a file's first audio stream lasts by its timestamps; None

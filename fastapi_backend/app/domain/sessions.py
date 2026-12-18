@@ -14,7 +14,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.core.exceptions import AppError
-from app.domain.enums import ClipExportStatus, MediaPreparationStatus, OutputKey
+from app.domain.enums import ClipExportStatus, MediaPreparationStatus, OutputKey, TaskType, Workflow
 
 
 SESSION_PAYLOAD_SCHEMA_VERSION = 1
@@ -164,6 +164,25 @@ def source_video_in_use(session: dict[str, Any]) -> bool:
     return isinstance(media, dict) and str(media.get("status")) in PENDING_MEDIA_STATUSES
 
 
+def awaiting_join(session: dict[str, Any]) -> bool:
+    """Whether the session was uploaded as several recordings that have not
+    been joined yet: ``files.videoParts`` and no ``files.video``. Its run is the
+    join (``stitch_recording``), and until it succeeds there is no one video for
+    anything else to read. Not once the retention sweep has claimed the parts
+    (``files.videoPartsPurgedAt``): there is nothing left to join."""
+    files = session.get("files")
+    if not isinstance(files, dict):
+        return False
+    return bool(files.get("videoParts")) and not files.get("video") and not files.get("videoPartsPurgedAt")
+
+
+def join_recorded(session: dict[str, Any]) -> bool:
+    """Whether a join's result is the session's video (``files.video.stitch``):
+    from then on the ``stitch_recording`` job has handed the session on and
+    has no say over it."""
+    return bool((_video_record(session) or {}).get("stitch"))
+
+
 def session_video_path(session: dict[str, Any]) -> Path:
     """The session's source video on local disk, or a 400 when it is not there
     (a 409 once retention has claimed it).
@@ -202,6 +221,13 @@ def session_clips(session: dict[str, Any]) -> list[dict[str, Any]]:
     outputs = session.get("outputs")
     clips = outputs.get("videoClips") if isinstance(outputs, dict) else None
     return clips if isinstance(clips, list) else []
+
+
+def task_type_for_workflow(workflow: Any) -> TaskType:
+    """The job that is the run of a session with this ``workflow``: segmentation
+    for a long recording, the standard pipeline for everything else. The one
+    spelling of the rule, shared by the upload (waiting job, hand-off) and Re-run."""
+    return TaskType.AUTO_CROP if str(workflow or "").lower() == Workflow.LONG else TaskType.PROCESS_SESSION
 
 
 def find_clip(session: dict[str, Any], clip_id: str) -> dict[str, Any]:

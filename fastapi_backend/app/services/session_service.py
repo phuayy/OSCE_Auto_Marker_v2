@@ -433,6 +433,10 @@ class SessionService:
                     "playback": public_artifact(video.get("playback")),
                     "poster": public_artifact(video.get("poster")),
                     "media": public_media_facts(video.get("media")),
+                    # How a video uploaded as several recordings was joined
+                    # (app/services/recording_stitching.py): names, sizes,
+                    # times and reasons only, so it passes as it is.
+                    "stitch": video.get("stitch"),
                 },
                 "caseStudy": {
                     "originalName": case_study.get("originalName"),

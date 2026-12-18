@@ -183,6 +183,13 @@ class StoragePaths:
         return self.storage_root / "output" / "clips"
 
     @property
+    def output_stitch_dir(self) -> Path:
+        """Where ``stitch_recording`` joins a session's recordings before the
+        result is published as an object. One directory per session, so
+        ``SessionArtifacts`` cleans it up by convention."""
+        return self.storage_root / "output" / "stitch"
+
+    @property
     def output_playback_dir(self) -> Path:
         """Browser-playable H.264 copies of source videos a browser cannot
         decode (HEVC, 10-bit H.264, ProRes). One directory per session, so

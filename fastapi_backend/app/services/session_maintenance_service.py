@@ -11,11 +11,12 @@ from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
-from app.domain.enums import ClipKind, OutputKey, PipelineStep, RescoreCode, ScoringBranch, TaskType, Workflow
+from app.domain.enums import ClipKind, OutputKey, PipelineStep, RescoreCode, ScoringBranch, TaskType
 from app.domain.outputs import OUTPUT_SPECS
 from app.domain.session_lifecycle import sync_current_step
 from app.domain.sessions import (
     IN_FLIGHT_STATUSES,
+    awaiting_join,
     SessionStatus,
     ensure_source_video_kept,
     existing_file,
@@ -23,6 +24,7 @@ from app.domain.sessions import (
     session_video_path,
     source_video,
     source_video_in_use,
+    task_type_for_workflow,
 )
 from app.repositories.notification_repository import NotificationRepository
 from app.repositories.video_repository import VideoRepository
@@ -302,6 +304,9 @@ class SessionMaintenanceService:
         ``purgeCompletedAt`` not) is finished, never undone.
         """
         claimed_at = utc_now_iso()
+        unjoined = await self._purge_unjoined_parts(session_id, claimed_at)
+        if unjoined is not None:
+            return unjoined
         try:
             recording = await self._claim_video(session_id, claimed_at, parent_id=None)
         except _VideoInUse:
@@ -359,6 +364,62 @@ class SessionMaintenanceService:
             "Purged the video of session %s (and %d clip assessment(s)) under the %d-day video-retention policy.",
             session_id,
             len(claims) - 1,
+            self.settings.session_video_retention_days,
+            extra=log_context(session_id, "session_video_retention"),
+        )
+        return True
+
+    async def _purge_unjoined_parts(self, session_id: str, claimed_at: str) -> bool | None:
+        """Retention for recordings uploaded to be joined whose join never
+        finished: ``files.videoParts`` with no ``files.video``. ``None`` when
+        the session has no such parts, so the ordinary purge applies.
+
+        Claimed the way a video is: the job rows first (a join waiting out its
+        retry backoff reads the parts), then one write that refuses a session
+        in use and marks the parts ``files.videoPartsPurgedAt`` — from which
+        point ``awaiting_join`` is false, so nothing can queue a join of them —
+        then the objects, then the part records. A crash after the claim is
+        finished by the next sweep, whose candidates include any session still
+        listing parts.
+        """
+        session = await self.sessions.read(session_id)
+        files = session.get("files") if isinstance(session.get("files"), dict) else {}
+        if not files.get("videoParts") or files.get("video"):
+            return None
+        if not files.get("videoPartsPurgedAt"):
+            if source_video_in_use(session) or await self.jobs.has_job_in_progress(session_id):
+                return False
+            claim: dict[str, Any] = {}
+
+            def claim_parts(current: dict[str, Any]) -> Any:
+                if not awaiting_join(current) or source_video_in_use(current):
+                    return False
+                current["files"]["videoPartsPurgedAt"] = claimed_at
+                claim["claimed"] = True
+                return None
+
+            await self.sessions.update(session_id, claim_parts)
+            if not claim:
+                return False
+
+        parts = list(files.get("videoParts") or [])
+        if self.storage is not None:
+            for part in parts:
+                if isinstance(part.get("storageRef"), dict):
+                    await self.storage.delete_committed_object(part["storageRef"])
+
+        def drop_parts(current: dict[str, Any]) -> Any:
+            current_files = current.get("files") or {}
+            if not current_files.get("videoPartsPurgedAt") or "videoParts" not in current_files:
+                return False
+            del current_files["videoParts"]
+            return None
+
+        await self.sessions.update(session_id, drop_parts)
+        logger.info(
+            "Purged the %d unjoined recording(s) of session %s under the %d-day video-retention policy.",
+            len(parts),
+            session_id,
             self.settings.session_video_retention_days,
             extra=log_context(session_id, "session_video_retention"),
         )
@@ -500,12 +561,13 @@ class SessionMaintenanceService:
         flight, no other job occupying it (a clip export never moves
         ``status``, so the job rows are asked), and, unless the work reads
         only the transcript (``needs_video=False``), with its source video
-        where the job will look for it."""
+        where the job will look for it. A session still awaiting its join has
+        no video yet: its run is the join, which checks the parts itself."""
         session = await self.sessions.read(session_id)
         if str(session.get("status") or "").lower() in IN_FLIGHT_STATUSES:
             raise SessionInFlightError()
         await self.jobs.ensure_session_unoccupied(session_id)
-        if needs_video:
+        if needs_video and not awaiting_join(session):
             session_video_path(session)
         return session
 
@@ -525,9 +587,13 @@ class SessionMaintenanceService:
         """
         if session.get("parentSessionId"):
             return TaskType.PROCESS_SESSION
-        if str(session.get("workflow") or "").lower() == Workflow.LONG or session_clips(session):
+        if awaiting_join(session):
+            # Uploaded as several recordings that were never joined: the join
+            # is what is re-run, and it hands the session on to the workflow.
+            return TaskType.STITCH_RECORDING
+        if session_clips(session):
             return TaskType.AUTO_CROP
-        return TaskType.PROCESS_SESSION
+        return task_type_for_workflow(session.get("workflow"))
 
     async def _admit(
         self,
@@ -792,6 +858,15 @@ class SessionMaintenanceService:
             payload: dict[str, Any] = {
                 "workflow": session.get("workflow"),
                 "segmentation": (detection or session).get("segmentation"),
+                "rerun": True,
+            }
+        elif task_type == TaskType.STITCH_RECORDING:
+            # A re-run is a request to run the session, so the join hands it on
+            # to the workflow whatever the upload once asked.
+            payload = {
+                "uploadId": (session.get("upload") or {}).get("id"),
+                "workflow": session.get("workflow"),
+                "autoProcess": True,
                 "rerun": True,
             }
         else:
@@ -1103,21 +1178,25 @@ class SessionMaintenanceService:
         """
         if self.storage is None or session.get("parentSessionId"):
             return
-        video = (session.get("files") or {}).get("video")
-        storage_ref = video.get("storageRef") if isinstance(video, dict) else None
-        if not isinstance(storage_ref, dict):
-            return
+        files = session.get("files") or {}
+        # The joined video, and the parts it was joined from while a join has
+        # not finished (or its clean-up did not).
+        sources = [files.get("video"), *(files.get("videoParts") or [])]
         session_id = str(session.get("id") or "")
-        try:
-            await self.storage.delete_committed_object(storage_ref)
-        except Exception:
-            logger.warning(
-                "Could not delete committed video object for session %s; the session row is "
-                "already gone, so this is left for an operator to clean up by hand.",
-                session_id,
-                exc_info=True,
-                extra=log_context(session_id, "session_delete"),
-            )
+        for source in sources:
+            storage_ref = source.get("storageRef") if isinstance(source, dict) else None
+            if not isinstance(storage_ref, dict):
+                continue
+            try:
+                await self.storage.delete_committed_object(storage_ref)
+            except Exception:
+                logger.warning(
+                    "Could not delete committed video object for session %s; the session row is "
+                    "already gone, so this is left for an operator to clean up by hand.",
+                    session_id,
+                    exc_info=True,
+                    extra=log_context(session_id, "session_delete"),
+                )
 
     @staticmethod
     def _unlink(path_value: Any) -> None:

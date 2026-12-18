@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+  describeStartReadiness,
   assessPdfFile,
   assessVideoFile,
   bestCanPlay,
@@ -257,8 +258,8 @@ test('normalizeUploadLimits trusts only well-formed fields', () => {
   assert.equal(normalizeUploadLimits(null), null);
   assert.equal(normalizeUploadLimits('x'), null);
   assert.deepEqual(
-    normalizeUploadLimits({ maxVideoBytes: 5, maxPdfBytes: -1, videoExtensions: ['MP4', '.mov', 3, ''], maxConcurrentUploads: 2.5, maxBatchSize: 10 }),
-    { maxVideoBytes: 5, maxPdfBytes: null, videoExtensions: ['.mp4', '.mov'], maxConcurrentUploads: null, maxBatchSize: 10, googleDrive: null },
+    normalizeUploadLimits({ maxVideoBytes: 5, maxPdfBytes: -1, videoExtensions: ['MP4', '.mov', 3, ''], maxConcurrentUploads: 2.5, maxBatchSize: 10, maxStitchParts: 20 }),
+    { maxVideoBytes: 5, maxPdfBytes: null, videoExtensions: ['.mp4', '.mov'], maxConcurrentUploads: null, maxBatchSize: 10, maxStitchParts: 20, googleDrive: null },
   );
   assert.equal(normalizeUploadLimits({}).videoExtensions, null);
 });
@@ -345,4 +346,23 @@ test('the preview shows a placeholder, not an empty black player, for a file tha
   assert.equal(surface({ verdict: Verdict.PLAYS, loaded: true, videoWidth: 0 }), 'placeholder', 'loaded with no picture');
   assert.equal(surface({ verdict: Verdict.WILL_CONVERT }), 'placeholder', 'HEVC and similar, before any picture');
   assert.equal(surface({ verdict: Verdict.WILL_CONVERT, loaded: true, videoWidth: 640 }), 'player', 'a conversion that this browser decodes anyway');
+});
+
+test('describeStartReadiness: the preview refusal wins, then what is missing, then ready', () => {
+  const base = { blockReason: null, videosBlockReason: null, hasCaseStudy: true, joining: false };
+  assert.equal(describeStartReadiness({ ...base, blockReason: 'PDF unreadable.' }), 'PDF unreadable.');
+  assert.equal(describeStartReadiness(base), 'Both files chosen. Marking runs on this machine.');
+  assert.equal(
+    describeStartReadiness({ ...base, joining: true }),
+    'Recordings and case study chosen. They are joined in this order, then marked.',
+  );
+  assert.equal(
+    describeStartReadiness({ ...base, joining: true, videosBlockReason: 'Add at least two recordings to join.' }),
+    'Add at least two recordings to join.',
+  );
+  assert.equal(describeStartReadiness({ ...base, joining: true, hasCaseStudy: false }), 'Choose the case study PDF to start.');
+  assert.equal(
+    describeStartReadiness({ ...base, videosBlockReason: 'Upload a station video first.' }),
+    'Choose a recording and a case study PDF to start.',
+  );
 });

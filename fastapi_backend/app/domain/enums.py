@@ -15,6 +15,9 @@ class PipelineStep(StrEnum):
     ASSESSMENT_PERSISTENCE = "assessment_persistence"
     PERSON_DETECTION = "person_detection"
     BELL_DETECTION = "bell_detection"
+    # Joining an upload's ordered recordings into the one video the session is
+    # marked from (``stitch_recording``); runs before any other step.
+    STITCHING = "stitching"
 
 
 class StepStatus(StrEnum):
@@ -110,6 +113,15 @@ class UploadProbeWarning(StrEnum):
     ROTATED = "rotated"
 
 
+class StitchMethod(StrEnum):
+    """How an upload's recordings were joined into one video: their streams
+    copied end to end (``copy``, seconds of disk time, possible only when every
+    part was encoded alike) or decoded and encoded again as one (``reencode``)."""
+
+    COPY = "copy"
+    REENCODE = "reencode"
+
+
 class PlaybackStep(StrEnum):
     """The cheapest step that makes a file play in a browser: as it is
     (``direct``), the same streams in an MP4 (``remux``), the video kept and
@@ -144,6 +156,7 @@ class TaskType(StrEnum):
     AUTO_CROP = "auto_crop"
     EXPORT_CLIPS = "export_clips"
     PREPARE_MEDIA = "prepare_media"
+    STITCH_RECORDING = "stitch_recording"
 
 
 class JobLane(StrEnum):
