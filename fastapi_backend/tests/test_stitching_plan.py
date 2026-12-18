@@ -4,7 +4,6 @@ re-encoded, and the words that say why. Pure: no ffmpeg."""
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
@@ -167,7 +166,7 @@ def test_duration_tolerance_is_two_seconds_or_one_percent() -> None:
 
 
 def test_concat_list_escapes_single_quotes() -> None:
-    text = concat_list_text([Path("/tmp/a.mp4"), Path("/tmp/it's here.mp4")])
+    text = concat_list_text(["/tmp/a.mp4", "/tmp/it's here.mp4"])
     assert text == "ffconcat version 1.0\nfile '/tmp/a.mp4'\nfile '/tmp/it'\\''s here.mp4'\n"
 
 
