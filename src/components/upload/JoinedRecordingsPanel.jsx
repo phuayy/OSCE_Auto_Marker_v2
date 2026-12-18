@@ -102,7 +102,10 @@ export function JoinedRecordingsPanel({ joined, locked = false }) {
           event.preventDefault();
           setDropActive(true);
         }}
-        onDragLeave={() => setDropActive(false)}
+        onDragLeave={(event) => {
+          // Moving over the icon, text or button inside fires a leave on the zone.
+          if (!event.currentTarget.contains(event.relatedTarget)) setDropActive(false);
+        }}
         onDrop={(event) => {
           if (!event.dataTransfer?.types?.includes('Files')) return;
           event.preventDefault();
