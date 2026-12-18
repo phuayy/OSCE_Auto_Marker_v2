@@ -20,7 +20,8 @@ from app.database.models import (
 from app.core.utils import utc_iso
 from app.database.orm import OrmDatabase
 from app.domain.enums import AssessmentResultStatus
-from app.domain.results_export import CriterionExportRow, ResultsExportFilter
+from app.domain.mark_sheet import ScoredStudentInfo
+from app.domain.results_export import CriterionExportRow, ResultsExportFilter, ScoredResultType
 
 
 def _communication_rubric_id(payload: dict[str, Any]) -> str | None:
@@ -398,9 +399,72 @@ class AssessmentRepository:
                 timestamp=row.timestamp,
             )
 
+    async def mark_sheet_details(
+        self, export_filter: ResultsExportFilter, *, snapshot: AsyncSession
+    ) -> tuple[dict[str, ScoredStudentInfo], dict[str, list[Any]]]:
+        """What the Excel mark sheet needs beyond the criterion rows: each
+        scored session's case study, feedback and communication scale, and each
+        recording's clip list. Read as JSON paths, so no whole score sheet or
+        session document is loaded."""
+        sheet = AssessmentResultRecord.payload_json
+        rows = await snapshot.execute(
+            self._filtered(
+                select(
+                    AssessmentSessionRecord.id,
+                    AssessmentSessionRecord.parent_session_id,
+                    AssessmentSessionRecord.case_study_file_name,
+                    AssessmentSessionRecord.payload_json["clipSource", "clipId"].as_string().label("clip_id"),
+                    AssessmentResultRecord.result_type,
+                    sheet["keep_start_stop"].label("keep_start_stop"),
+                    sheet["overall_summary"].as_string().label("overall_summary"),
+                    sheet["scoring_scale"].label("scoring_scale"),
+                    sheet["scoring_summary", "pass_threshold"].label("pass_threshold"),
+                )
+                .select_from(AssessmentResultRecord)
+                .join(
+                    AssessmentSessionRecord,
+                    AssessmentResultRecord.assessment_session_id == AssessmentSessionRecord.id,
+                )
+                .join(StudentRecord, AssessmentSessionRecord.student_id == StudentRecord.id),
+                export_filter,
+            )
+        )
+        fields: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            info = fields.setdefault(
+                row.id,
+                {
+                    "session_id": row.id,
+                    "root_session_id": row.parent_session_id or row.id,
+                    "is_clip": bool(row.parent_session_id),
+                    "clip_id": row.clip_id,
+                    "case_study_file_name": row.case_study_file_name,
+                },
+            )
+            if row.result_type == ScoredResultType.COMMUNICATION:
+                info["scoring_scale"] = row.scoring_scale
+                info["pass_threshold"] = row.pass_threshold
+                info["communication_comment"] = row.overall_summary or ""
+            elif isinstance(row.keep_start_stop, dict):
+                info["keep_start_stop"] = row.keep_start_stop
+        infos = {session_id: ScoredStudentInfo(**info) for session_id, info in fields.items()}
+
+        recordings = {info.root_session_id for info in infos.values() if info.is_clip}
+        clip_lists = await snapshot.execute(
+            select(SessionRecord.id, SessionRecord.payload["outputs", "videoClips"].label("clips")).where(
+                SessionRecord.id.in_(recordings)
+            )
+        )
+        return infos, {row.id: row.clips for row in clip_lists if isinstance(row.clips, list)}
+
     @staticmethod
-    def _criterion_export_query(export_filter: ResultsExportFilter) -> Select[Any]:
-        root_id = func.coalesce(AssessmentSessionRecord.parent_session_id, AssessmentSessionRecord.id)
+    def _root_id() -> Any:
+        """The recording a scored session belongs to: its parent, or itself."""
+        return func.coalesce(AssessmentSessionRecord.parent_session_id, AssessmentSessionRecord.id)
+
+    @classmethod
+    def _criterion_export_query(cls, export_filter: ResultsExportFilter) -> Select[Any]:
+        root_id = cls._root_id()
         query = (
             select(
                 AssessmentSessionRecord.id,
@@ -433,7 +497,6 @@ class AssessmentRepository:
             .join(StudentRecord, AssessmentSessionRecord.student_id == StudentRecord.id)
             .outerjoin(SessionRecord, SessionRecord.id == root_id)
             .outerjoin(AssessmentCriterionRecord, AssessmentCriterionRecord.result_id == AssessmentResultRecord.id)
-            .where(AssessmentResultRecord.result_type.in_([kind.value for kind in export_filter.result_types]))
             .order_by(
                 func.coalesce(SessionRecord.created_at, AssessmentSessionRecord.created_at),
                 root_id,
@@ -444,8 +507,17 @@ class AssessmentRepository:
                 AssessmentCriterionRecord.id,
             )
         )
+        return cls._filtered(query, export_filter)
+
+    @classmethod
+    def _filtered(cls, query: Select[Any], export_filter: ResultsExportFilter) -> Select[Any]:
+        """Keep what the filter keeps, in a query over results, their scored
+        sessions and students."""
+        query = query.where(
+            AssessmentResultRecord.result_type.in_([kind.value for kind in export_filter.result_types])
+        )
         if export_filter.root_session_ids:
-            query = query.where(root_id.in_(export_filter.root_session_ids))
+            query = query.where(cls._root_id().in_(export_filter.root_session_ids))
         if export_filter.session_ids:
             query = query.where(AssessmentSessionRecord.id.in_(export_filter.session_ids))
         if export_filter.student_ids:

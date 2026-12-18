@@ -4,11 +4,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from app.api.dependencies import get_container
 from app.core.exceptions import AppError
 from app.domain.results_export import (
+    MARK_SHEET_FORMAT,
     MAX_ROOT_SESSION_IDS,
     MAX_SESSION_IDS,
     MAX_STUDENT_IDS,
@@ -23,6 +24,7 @@ from app.services.container import AppContainer
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 
 _ALL_RESULT_TYPES = "all"
+_XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 @router.get("/assessments")
@@ -42,8 +44,9 @@ async def export_criterion_marks(
     date_from: str | None = Query(default=None, alias="from"),
     date_to: str | None = Query(default=None, alias="to"),
     container: AppContainer = Depends(get_container),
-) -> StreamingResponse:
-    """Per-criterion marks as a CSV attachment, streamed.
+) -> Response:
+    """Per-criterion marks as a CSV attachment, streamed, or with
+    ``format=xlsx`` the examiners' mark sheet as an Excel workbook.
 
     The parameters are the dimensions ``src/lib/analyticsFilters.js`` can
     express — recordings (``rootSessionIds``), scored sessions, students, a
@@ -57,7 +60,7 @@ async def export_criterion_marks(
     (``2026-11-20T00:00:00+08:00``): ``from`` is inclusive and ``to`` is
     inclusive, to the microsecond, on the assessment's creation time.
     """
-    export_layout = _parse_layout(layout)
+    export_layout = None if layout == MARK_SHEET_FORMAT else _parse_layout(layout)
     export_filter = ResultsExportFilter(
         result_types=_parse_result_types(result_type),
         root_session_ids=_parse_ids(root_session_ids, "rootSessionIds", MAX_ROOT_SESSION_IDS),
@@ -73,8 +76,15 @@ async def export_criterion_marks(
     ):
         raise AppError("'from' must not be after 'to'.", status_code=422)
 
+    today = datetime.now(UTC).date().isoformat()
+    if export_layout is None:
+        return Response(
+            await container.assessments.export_mark_sheet(export_filter),
+            media_type=_XLSX_MEDIA_TYPE,
+            headers={"Content-Disposition": f'attachment; filename="osce-mark-sheet-{today}.xlsx"'},
+        )
     body = await container.assessments.open_results_export(export_filter, export_layout)
-    filename = f"osce-criteria-{datetime.now(UTC).date().isoformat()}.csv"
+    filename = f"osce-criteria-{today}.csv"
     return StreamingResponse(
         body,
         media_type="text/csv; charset=utf-8",
@@ -86,7 +96,7 @@ def _parse_layout(value: str) -> ExportLayout:
     try:
         return ExportLayout(value)
     except ValueError:
-        allowed = ", ".join(member.value for member in ExportLayout)
+        allowed = ", ".join([*(member.value for member in ExportLayout), MARK_SHEET_FORMAT])
         raise AppError(f"'format' must be one of: {allowed}.", status_code=422) from None
 
 
