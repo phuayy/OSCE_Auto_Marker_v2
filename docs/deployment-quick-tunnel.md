@@ -101,7 +101,7 @@ git checkout v0.1.0
 uv sync --frozen --no-dev
 ```
 
-If you use Canary-Qwen, run `uv sync --frozen --no-dev --group canary` instead, and put `"canary"` in `uvGroups` in Step A9.
+To offer Cohere Transcribe beside WhisperX, also run `uv sync --frozen --project engines/cohere-transcribe`, and put `"cohere-transcribe"` in `engines` in Step A9.
 
 ### A5. Create the app database
 
@@ -224,7 +224,8 @@ In `host.config.json` (strict JSON, so double every backslash):
 | `githubRepo` | `phuayy/OSCE_Auto_Marker_v2` |
 | `wslDistro` | the name from A6.4 |
 | `backupsDir` | `E:\\osce-backups` |
-| `uvGroups` | `[]` (or `["canary"]`) |
+| `uvGroups` | `[]` |
+| `engines` | `[]` (or `["cohere-transcribe"]`) |
 | `tunnelServiceName` | `cloudflared` (leave as is — A10 installs a service with exactly this name) |
 | `publicHealthUrl` | leave the example value; it is ignored while every deploy uses `-SkipPublicCheck` |
 

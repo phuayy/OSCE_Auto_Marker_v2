@@ -1,7 +1,7 @@
 """Subtitle rendering for engines that do not write their own.
 
 WhisperX emits SRT and VTT itself; an engine that only returns segments (such
-as Canary-Qwen) still has to feed the workspace video player and the download
+as Cohere Transcribe) still has to feed the workspace video player and the download
 links, so the router renders the same two files from the segments here.
 """
 from __future__ import annotations

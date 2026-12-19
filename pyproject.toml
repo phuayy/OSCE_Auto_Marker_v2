@@ -3,7 +3,6 @@
 # committed, so every machine installs byte-identical wheels.
 #
 #   uv sync                      # base + dev (the normal developer install)
-#   uv sync --group canary       # ...plus the optional Canary-Qwen engine
 #   uv sync --no-dev             # deployment install, no test tooling
 #
 # Supported target: Python 3.11-3.13 (native StrEnum).
@@ -99,6 +98,8 @@ dependencies = [
     "google-cloud-storage==3.16.0",
 ]
 
+# The optional speech engines are not here: each has its own project under engines/.
+
 [dependency-groups]
 # Installed by default by "uv sync". Skip with "uv sync --no-dev".
 dev = [
@@ -116,35 +117,6 @@ dev = [
 # with "uv sync --group debug" before running those scripts.
 debug = [
     "openpyxl==3.1.5",
-]
-
-# Optional transcription engine: NVIDIA Canary-Qwen 2.5B (NeMo SALM).
-# WhisperX stays the default engine and needs none of this. Install with
-# "uv sync --group canary" only for a deployment that wants Canary-Qwen
-# selectable in Settings -> Transcription; until these are present the settings
-# screen reports the engine as unavailable.
-#
-# Weights (~5 GB) are NOT part of this group. The backend downloads them into
-# the HuggingFace cache at startup when Canary-Qwen is the selected engine
-# (TRANSCRIPTION_PREFETCH_MODELS=true, the default), and
-# scripts/canary_qwen_transcribe.py --download fetches them on demand for an
-# image build or an offline host.
-#
-# NOTE (versions): nemo-toolkit 3.0.0 constrains parts of the shared stack —
-# it pulls lightning back to 2.4.x, omegaconf to 2.3.0, packaging to 24.2 and
-# fsspec to 2025.12.x. uv resolves this group together with the base
-# dependencies into a single uv.lock, so those constraints are already
-# reflected in the pins the base install gets.
-#
-# NOTE (host RAM): the SALM loader builds the Qwen3 half in fp32 on the CPU
-# before moving it to the GPU — budget ~12 GB of free system RAM for the
-# transcription subprocess. A memory-starved host does not raise MemoryError;
-# the process dies with a Windows access violation (exit code 139).
-canary = [
-    "nemo_toolkit[asr]==3.0.0",
-    # nemo.collections.speechlm2 (the SALM path Canary-Qwen loads through)
-    # imports peft at module import time, and the [asr] extra does not pull it in.
-    "peft==0.20.0",
 ]
 
 [tool.uv]

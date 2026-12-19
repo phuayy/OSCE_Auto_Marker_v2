@@ -14,7 +14,7 @@ Final-year project (FYP) that automatically marks OSCE (Objective Structured Cli
 | Backend | FastAPI (Python 3.11+), uvicorn, SQLAlchemy async |
 | Databases | One SQLAlchemy async engine (`OrmDatabase`) for everything — sessions, assessments, rubric assets, videos **and** the job queue. `app/database/models.py` is the only schema description; Alembic migrates it. SQLite or PostgreSQL |
 | AI scoring | Pluggable LLM providers behind a router (NVIDIA, OpenAI, Anthropic, DeepSeek, Gemini, OpenRouter) for content + communication; librosa for audio professionalism — all run as **subprocesses** via `scripts/`. Primary and fallback model chosen in Settings, stored in `app_settings`, read live per run |
-| Transcription | Pluggable engines behind a router: **WhisperX** (default, diarises) or **NVIDIA Canary-Qwen 2.5B** (optional, NeMo; text-only + separate pyannote pass). Chosen in Settings, stored in `app_settings`, read live per run |
+| Transcription | Pluggable engines behind a router: **WhisperX** (default, diarises) or **Cohere Transcribe 2.0** (optional, timed words, own environment, separate pyannote pass). Chosen in Settings, stored in `app_settings`, read live per run |
 | Job queue | **local** asyncio (default) or **Hatchet** (optional distributed queue) |
 | Auth | Accounts in the `users` table (two roles: `admin`, `marker`); HMAC-signed bearer tokens that name an account + token version, verified against the row on every request; short-lived stream tickets for SSE/media; invitation / password-reset links by email |
 | Video processing | ffmpeg / ffprobe |
@@ -242,7 +242,8 @@ OSCE-AI-FYP/
 │       │   │   ├── base.py             # Engine contract: descriptor, ParameterSpec, request/result
 │       │   │   ├── registry.py         # Engines this build ships (add one line per engine)
 │       │   │   ├── whisperx_engine.py  # Default engine (adapter over MediaPipeline)
-│       │   │   ├── canary_qwen_engine.py  # NVIDIA Canary-Qwen via scripts/canary_qwen_transcribe.py
+│       │   │   ├── subprocess_engine.py   # SubprocessEngine: everything around a model that runs as a script (see "Speech models as subprocesses")
+│       │   │   ├── cohere_transcribe_engine.py  # Cohere Transcribe 2.0 via scripts/cohere_transcribe.py, in engines/cohere-transcribe
 │       │   │   ├── diarization.py      # pyannote pass + overlap-based speaker assignment
 │       │   │   └── subtitles.py        # SRT/VTT rendering for engines that write none
 │       │   ├── marking/        # Content-marking strategies
@@ -278,7 +279,8 @@ OSCE-AI-FYP/
 │   ├── windows/                           # Self-hosted Windows PC: WinSW services, boot order, deploy/rollback/backup (docs/deployment-self-hosted-pc.md)
 │   └── cloudflared/                       # Cloudflare Tunnel config example + the dashboard settings this app needs
 │   └── portable/                          # Install.cmd / Start.cmd / README.txt for the no-admin Windows bundle (scripts/build_portable.py)
-│   └── gcp/                               # On-demand GPU VM: README + gate/ (Cloud Run start page: Google sign-in, start with L4 -> T4 fallback, live boot stages; osce_gate.cli does the same start from a terminal); setup.sh / teardown.sh build or remove the whole deployment from Cloud Shell (setup/vm-startup.sh installs the app on the VM at every boot when the bundle changed; an update keeps the old code and takes a pre-update database backup until the new app is ready, rolls both back if it never is, and a boot watchdog plus a delayed power-off stop a failed start billing the GPU; `setup.sh --canary` saves `UV_GROUPS=canary` and the VM passes `--group canary` to every `uv sync` it runs, so the optional Canary-Qwen engine survives updates), QUICKSTART.md is the non-technical walkthrough
+│   └── gcp/                               # On-demand GPU VM: README + gate/ (Cloud Run start page: Google sign-in, start with L4 -> T4 fallback, live boot stages; osce_gate.cli does the same start from a terminal); setup.sh / teardown.sh build or remove the whole deployment from Cloud Shell (setup/vm-startup.sh installs the app on the VM at every boot when the bundle changed; an update keeps the old code and takes a pre-update database backup until the new app is ready, rolls both back if it never is, and a boot watchdog plus a delayed power-off stop a failed start billing the GPU; `setup.sh --cohere` saves `ENGINES=cohere-transcribe` and the VM syncs that engine's environment at every boot, after the app is serving, so a failure there never touches the app), QUICKSTART.md is the non-technical walkthrough
+├── engines/                         # One uv project per speech model that needs its own environment (README.md: install, add a model)
 ├── scripts/
 │   ├── run_api.py                   # Entry point: uvicorn launcher (API_HOST/API_PORT from config)
 │   ├── build_portable.py            # Portable no-admin Windows bundle: uv + Python + wheels + ffmpeg + built frontend, one folder
@@ -293,6 +295,8 @@ OSCE-AI-FYP/
 │   ├── nvidia_osce_communication.py           # Communication scoring subprocess
 │   ├── audio_professionalism_extractor.py     # Audio professionalism subprocess
 │   ├── scorer_inputs.py                       # Shared input contract: required flags, exit 2, no guessing
+│   ├── transcription_script.py      # What every speech-model script shares: --check / --download, exit codes, memory classification
+│   ├── cohere_transcribe.py         # Cohere Transcribe subprocess; timed words
 │   ├── detect_bell_segments.py      # Bell-sound clip segmentation
 │   ├── detect_human_segments.py     # RT-DETR person-occupancy segmentation
 │   ├── rubric_section.py            # PDF rubric section extractor
@@ -359,7 +363,7 @@ its container once per process (`hatchet_tasks.bind_worker_container`);
 runs in whichever role executes jobs: the worker, or the API on the local
 backend.
 
-The prefetch is the one startup step that is spawned rather than awaited: it downloads the selected engine's weights (Canary-Qwen's checkpoint is ~5 GB) so the first assessment does not pay for the fetch, and the API must serve requests while it runs. It is cancelled, not drained, on shutdown — the HuggingFace cache resumes a partial download on the next boot.
+The prefetch is the one startup step that is spawned rather than awaited: it downloads the selected engine's weights (several GB) so the first assessment does not pay for the fetch, and the API must serve requests while it runs. It is cancelled, not drained, on shutdown — the HuggingFace cache resumes a partial download on the next boot.
 
 Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. See [alembic/README.md](fastapi_backend/alembic/README.md).
 
@@ -1528,7 +1532,7 @@ callback" and skips the hand-off entirely. The WhisperX log heartbeat is not
 started for the same reason.
 
 `log_sink` is only for handlers that *just* log. A handler that also parses
-progress — `MediaPipeline._build_whisperx_output_handler`, the Canary engine's,
+progress — `MediaPipeline._build_whisperx_output_handler`, `SubprocessEngine`'s,
 the person detector's `stream_progress` — stays installed whatever SSE is
 doing, because `on_progress` drives the session card's gauge; those guard their
 own publish calls, which `publish` no-ops anyway.
@@ -1873,7 +1877,7 @@ beyond what resolving the deployment document already cost.
 `transcriptionEngineOptions` is user-scoped as a key, but not every parameter
 inside it is. `ParameterSpec.deployment_scoped` (published as `deploymentScoped`
 on `GET /api/settings/transcription-engines`) marks the ones that decide what
-the *server* loads or runs: WhisperX `model` and `audioFilters`, Canary `model`
+the *server* loads or runs: WhisperX `model` and `audioFilters`, Cohere `model`
 (a HuggingFace repo or local path), and the ffmpeg filter chain. One rule, in
 `app/pipeline/transcription/registry.py` (`deployment_scoped_options`,
 `strip_deployment_scoped`), is applied twice: `_reject_deployment_scoped` 403s a
@@ -1890,7 +1894,7 @@ allow-listed audio filters ([pipeline/audio_filters.py](fastapi_backend/app/pipe
 no `;`, `[ ]`, quotes, or `movie` / `amovie` / `ladspa`), checked by
 `ParameterSpec.check` at the `validate_options` boundary — a stored invalid
 value degrades to the defaults like any other invalid option. `WHISPERX_AUDIO_FILTERS`
-and `CANARY_AUDIO_FILTERS` are checked at startup and warned about.
+is checked at startup and warned about.
 
 ### Score display
 
@@ -2416,8 +2420,7 @@ commit a filled-in sheet.
 | `TRUSTED_PROXY_COUNT` | `0` | Reverse proxies in front. Must match the hop count or the login rate limit keys on the proxy's address. `scripts/run_api.py` starts uvicorn with `proxy_headers=False` so this app's own resolution (`client_ip()` in `api/dependencies.py`) is the only thing that ever honours `X-Forwarded-For` — uvicorn's own equivalent trusts loopback by default and would otherwise rewrite the client address *before* this setting is even consulted |
 | `TRUSTED_PROXY_IPS` | — (count-only) | The proxy's own address(es)/CIDRs, verified against the immediate TCP peer before `X-Forwarded-For` is trusted at all — hop-counting alone cannot tell a header the proxy added from one forged by a client reaching the API port directly, since both are the same length. Unset with `TRUSTED_PROXY_COUNT > 0`: a startup warning outside production; `ENVIRONMENT=production` refuses to start |
 | `TRUSTED_CLIENT_IP_HEADER` | — (off) | A header a trusted proxy *overwrites* with the real visitor address — `CF-Connecting-IP` behind a Cloudflare Tunnel, where the TCP peer is always loopback. Honoured only when the immediate peer is in `TRUSTED_PROXY_IPS` and the value parses as an IP; otherwise `client_ip()` falls through to the `X-Forwarded-For` logic. Set without `TRUSTED_PROXY_IPS`: a startup warning; `ENVIRONMENT=production` refuses to start. See [docs/deployment-self-hosted-pc.md](docs/deployment-self-hosted-pc.md) |
-| `TRANSCRIPTION_ENGINE` | `whisperx` | Fallback engine when Settings has no stored selection (`whisperx` \| `canary-qwen`) |
-| `CANARY_MODEL` | `nvidia/canary-qwen-2.5b` | NeMo SALM checkpoint for the Canary engine (`uv sync --group canary`) |
+| `TRANSCRIPTION_ENGINE` | `whisperx` | Fallback engine when Settings has no stored selection (`whisperx` \| `cohere-transcribe`) |
 | `TRANSCRIPTION_PREFETCH_MODELS` | `true` | Download the selected engine's weights in the background at startup; false = fetch on first run |
 | `TRANSCRIPT_CORRECTION_MIN_RATIO` | `0.84` | Orthographic (difflib) threshold for corpus-term correction |
 | `TRANSCRIPT_CORRECTION_PHONETIC` | `true` | Double Metaphone matching channel — corrects ASR renderings that sound right but are spelled as other words |
@@ -2429,7 +2432,7 @@ commit a filled-in sheet.
 | `TRANSCRIPT_HALLUCINATION_MIN_AVG_LOGPROB` | `-1.0` | Segments below this decoder confidence are flagged (only engines that report one) |
 | `TRANSCRIPT_HALLUCINATION_MAX_COMPRESSION_RATIO` | `2.4` | gzip ratio above this = verbatim repetition |
 | `TRANSCRIPT_HALLUCINATION_MAX_NGRAM_REPEATS` | `2` | Consecutive repeats of one n-gram tolerated before flagging |
-| `CANARY_CHUNK_SECONDS` | `30` | Canary decodes in overlapping windows; the model was trained on ≤40 s. The script then stitches them (`stitch_windows`): words an overlap decoded twice are kept once, and the text is cut into sentence segments with times interpolated inside the window, so the pyannote overlap assignment labels each sentence rather than a whole window |
+| `COHERE_PYTHON_BIN` | — | Interpreter for the Cohere Transcribe engine. Empty = `engines/cohere-transcribe/.venv` (`uv sync --frozen --project engines/cohere-transcribe`) |
 | `DIARIZATION_MODEL` | `pyannote/speaker-diarization-community-1` | Standalone diarisation for engines that cannot label speakers |
 | `WHISPERX_MIN_SPEAKERS` / `WHISPERX_MAX_SPEAKERS` | `2` / `2` | Known cast of an OSCE station; 0 lets clustering estimate |
 | `WHISPERX_CHUNK_SIZE` | `20` | Seconds of VAD audio merged into one decode |
@@ -2488,7 +2491,7 @@ commit a filled-in sheet.
 | `LLM_TOTAL_TIMEOUT_SECONDS` | derived | Deadline for one whole router call (every target, mode, retry). Unset = `max(900, 2 x per-request timeout)` (`ChatRequest.deadline_seconds`), so the communication scorer's longer `timeout_seconds` is never cut by it and a fallback keeps time; set explicitly it is respected, and a value below the per-request timeout is a startup warning |
 | `LLM_CIRCUIT_FAILURE_THRESHOLD` / `LLM_CIRCUIT_COOLDOWN_SECONDS` | `6` / `60` | Consecutive failures before a provider is skipped, and for how long |
 | `LLM_TEMPERATURE` / `LLM_TOP_P` / `LLM_MAX_TOKENS` / `LLM_REQUEST_TIMEOUT_SECONDS` | `0.2` / `0.9` / `24576` / `360` | Sampling, shared by all providers — except that `max_tokens` is the *requested* budget: each target clamps it to its model's declared `ModelSpec.max_output_tokens` (`LLMProvider.output_budget`). The `NVIDIA_*` spellings still work |
-| `WHISPERX_HF_TOKEN` | — | HuggingFace token for the gated weights: handed to WhisperX (`--hf_token`), the pyannote diarisation pass and the Canary-Qwen run and prefetch, and to no other subprocess. An `HF_TOKEN` in the API's own environment is not inherited by any child (`inherited_env()` withholds credential-named variables) |
+| `WHISPERX_HF_TOKEN` | — | HuggingFace token for the gated weights: handed to WhisperX (`--hf_token`), the pyannote diarisation pass and any engine whose class sets `needs_hf_token`, and to no other subprocess. An `HF_TOKEN` in the API's own environment is not inherited by any child (`inherited_env()` withholds credential-named variables) |
 | `ENVIRONMENT` | `development` | Declares the deployment shape rather than any one behaviour. Most insecure config here stays a startup *warning* either way (`collect_runtime_warnings`) so a local checkout is never surprised by a hard crash over a default it did not touch; `production` additionally refuses to **start** with the handful of combinations in `Settings.startup_fatal_errors()` — currently just `PROTECT_MEDIA_ENDPOINTS=false` — where starting anyway would be actively unsafe. Never set this in local development |
 | `PROTECT_MEDIA_ENDPOINTS` | `true` | Auth-gate `/media/*`. `ENVIRONMENT=production` refuses to start with this off |
 | `API_DOCS_ENABLED` | `false` | Serve `/docs`, `/redoc`, `/openapi.json` — the whole API surface, admin routes included, with no auth of their own. Local-dev convenience only |
@@ -2505,7 +2508,7 @@ commit a filled-in sheet.
 ```bash
 # Python environment (uv owns it; pip is not used anywhere)
 uv sync                          # base + dev, exactly as pinned in uv.lock
-uv sync --group canary           # ...plus the optional Canary-Qwen/NeMo engine
+uv sync --frozen --project engines/cohere-transcribe   # Cohere Transcribe's own environment
 uv sync --group debug            # ...plus what debug_scripts/ need (openpyxl)
 uv sync --no-dev                 # deployment install, no test tooling
 uv lock                          # re-resolve after editing pyproject.toml
@@ -2555,8 +2558,7 @@ part, buffered SSE, untrusted `X-Forwarded-For`). Full recipe:
 filesystem — a worker on a second machine needs `STORAGE_BACKEND=gcs`.
 
 **Dependencies:** `pyproject.toml` + `uv.lock` (both committed) are the single
-source of truth; the old `requirements.txt` / `requirements-canary.txt` /
-`fastapi_backend/requirements.txt` files are gone. `.python-version` pins 3.12,
+source of truth; the old `requirements.txt` files are gone. `.python-version` pins 3.12,
 which uv downloads if the machine lacks it. `[tool.uv.sources]` routes
 `torch`/`torchaudio`/`torchvision` to PyTorch's cu128 index, so `uv sync`
 installs the CUDA builds directly — the pip-era "reinstall torch from the CUDA
@@ -2567,58 +2569,59 @@ and `WHISPERX_BIN` auto-detection in `config.py` is unchanged.
 **A `uv sync` is exact, not additive — the one behavioural change from pip
 that bites.** `pip install -r` only ever added; `uv sync` makes `.venv` match
 the lock *for the groups named on that command line* and uninstalls everything
-else. So on a host that installed the optional engine with
-`uv sync --group canary`, the next plain `uv sync` (or `npm run py:sync`)
-removes `nemo_toolkit` and `peft` again, silently, while Settings still names
-Canary-Qwen. That is exactly what produced `Canary-Qwen transcription failed
-with exit code 3. The NeMo toolkit is not installed` on a session that had
-transcribed fine the week before. Every later sync on such a host must repeat
-`--group canary` (`npm run py:sync:canary`). A bare `uv run` is *inexact* — it
-installs what is missing and removes nothing — so it is not the culprit, but
-every npm script and `scripts/dev.mjs` still invoke `uv run --no-sync`: an
+else. That once removed an optional speech engine installed as a dependency
+group while Settings still named it, which is one reason each optional engine
+now has a project of its own under [engines/](engines/README.md) that no
+backend sync touches. A bare `uv run` is *inexact* — it installs what is missing
+and removes nothing — but every npm script and `scripts/dev.mjs` still invoke `uv run --no-sync`: an
 environment step should be explicit, not a side effect of starting the dev
 server. `PYTHON_BIN` still overrides the interpreter in `dev.mjs` for a
 hand-managed environment.
 
-The pipeline no longer loses a session to that mistake. `TranscriptionRouter`
+A missing environment does not cost a session. `TranscriptionRouter`
 asks the selected engine's own `availability()` — the probe the settings screen
 reads — *before* running it, and an engine that is not installed here is
-handled like one the host cannot hold in memory: the run goes to the default
-engine (WhisperX) once, loudly, with `fallbackFrom` / `fallbackReason` on the
-step metadata. Both are `HOST_CANNOT_RUN_ENGINE_ERRORS`
+handled like one the host cannot hold in memory: the run goes to the configured
+default engine, then to WhisperX (`TRANSCRIPTION_ENGINE` may itself name an
+optional engine that cannot run here), loudly, with `fallbackFrom` /
+`fallbackReason` on the step metadata. Both are `HOST_CANNOT_RUN_ENGINE_ERRORS`
 (`TranscriptionResourceError`, `TranscriptionEngineUnavailableError`) — typed,
 non-retryable, so the queue does not spend its attempts spawning an interpreter
-that exits at once. The Canary engine also classifies the script's exit code 3
-itself, for the minute the availability answer is cached.
+that exits at once. `SubprocessEngine` also classifies the script's exit code 3
+(not installed: the minute the availability answer is cached, or a half-built
+environment that fails on an import) and 4 (weights neither cached nor
+downloadable).
 
-**How the Canary checkpoint is loaded, and the one invariant that follows it.**
-`scripts/canary_qwen_transcribe.py` builds SALM in the checkpoint's own
-bfloat16 (`built_in_dtype`, displacing both torch's default and
-`load_pretrained_hf`'s float32 signature default) and streams the safetensors
-file straight into the parameters that already exist (`streamed_checkpoint_load`)
-instead of materialising a second full copy — together the difference between
-~9.7 GB and ~4.6 GB of peak host commit, which is what decides whether a
-Windows machine with an ordinary pagefile loads it or dies with an access
-violation. Neither step is complete on its own: NeMo hard-codes float32 in
-places that ignore the dtype default (`torch.FloatTensor(h, d_k)` for every
-Conformer attention layer's relative-position biases; PEFT upcasts the LoRA
-adapters deliberately), and `copy_` keeps the destination's dtype, so those
-parameters came out of the load float32 with bfloat16 values in them. The
-mismatch only surfaced in the first forward — `expected scalar type Float but
-found BFloat16`, ten seconds after a five-minute load — and it cost three
-identical retries and the session, because a dtype bug is indistinguishable from
-a transient failure to the queue. So the load is followed by
-`align_model_dtype`, which enforces one rule rather than a patch per module:
-every floating-point **parameter** outside the mel front-end is in the load
-dtype (the front-end stays float32 — an STFT over the waveform returns float32
-regardless — and casts once at its boundary; buffers are left as their owners
-made them, because transformers keeps the rotary `inv_freq` float32 on
-purpose). The names it converted are printed in the run's log, so the next
-hard-coded float32 a NeMo upgrade introduces shows up as a line there, not as a
-traceback under `generate`. The precision is exposed as the engine's advanced
-`dtype` parameter in Settings — `auto` is bfloat16; `float32` doubles the host
-memory and exists only as an escape hatch for a NeMo release that misbehaves in
-reduced precision.
+**Speech models as subprocesses.** Every engine but WhisperX is a script plus a
+[`SubprocessEngine`](fastapi_backend/app/pipeline/transcription/subprocess_engine.py)
+subclass. The base owns the availability probe, the weight download, the
+classification of a run that died of memory, progress, the pyannote pass, the
+subtitles and the artefact; a subclass supplies its settings form, its script's
+flags and its interpreter. The script side of the contract is
+`scripts/transcription_script.py` (standard library only, because interpreters
+that import it share no packages). A model whose packages cannot live beside
+WhisperX's gets a uv project of its own under [engines/](engines/README.md),
+which also lists the steps for adding one. A missing environment makes the
+engine unavailable, and the run goes to WhisperX like any engine that is not
+installed. The token in `WHISPERX_HF_TOKEN` reaches a model only when its class
+sets `needs_hf_token`. Cohere Transcribe is the only such engine shipped; the
+halves of the base it does not use (text `segments`, gated weights, the backend's
+interpreter) are tested through `tests/fixtures/plain_text_engine.py`. Every
+deployment installs an engine by its folder name: `setup.sh --cohere`,
+`build_portable.py --cohere`, or `engines` in `host.config.json`. None of them
+fails when the engine cannot be installed.
+
+A script that returns `words` instead of `segments` is labelled **word by
+word** (`segments_from_words` in
+[diarization.py](fastapi_backend/app/pipeline/transcription/diarization.py)): a
+line ends where the speaker changes, so a short reply inside a decoded window
+keeps its own speaker. Every word the model said must reach the transcript with
+a time: `timed_words` in `scripts/cohere_transcribe.py` puts back what the
+aligner leaves out (a lone symbol, a stretch too fast to align). The Cohere
+processor must be loaded from the checkpoint's folder, never by repo id:
+offline, transformers silently substitutes the text tokenizer for the alignment
+tokenizer and every word time is wrong. The script refuses to run when that
+happened.
 
 The `debug` group (`uv sync --group debug`) carries what only the hand-run
 `debug_scripts/` need — `openpyxl` for the RT-DETR tuning sheets. It was a

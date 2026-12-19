@@ -179,6 +179,7 @@ function Invoke-FullRollback {
         } finally {
             Pop-Location
         }
+        Sync-OsceEngineEnvironments -RepoDir $repoDir -Engines $config.engines
 
         $previousDistDir = Join-Path (Join-Path $config.releasesDir $PreviousState.currentTag) 'dist'
         if (Test-Path -LiteralPath $previousDistDir) {
@@ -517,6 +518,7 @@ try {
     } finally {
         Pop-Location
     }
+    Sync-OsceEngineEnvironments -RepoDir $repoDir -Engines $config.engines
 
     # (g) expand dist zip
     Step 'Expanding frontend dist archive'

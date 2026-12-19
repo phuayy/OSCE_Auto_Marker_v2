@@ -16,7 +16,8 @@ rights, because nothing is installed outside the bundle folder:
     app/                                 git HEAD + the built frontend in dist/
 
 An offline bundle (the default) carries Python and every wheel in
-``uv.lock``, so ``Install.cmd`` runs ``uv sync --offline`` and needs no
+``uv.lock`` (and in the lock of each optional speech engine asked for with
+``--cohere``), so ``Install.cmd`` runs ``uv sync --offline`` and needs no
 network. ``--online`` leaves those two out: a much smaller bundle whose
 install downloads them instead.
 
@@ -44,7 +45,7 @@ from pathlib import Path
 ROOT_DIR = Path(__file__).resolve().parents[1]
 TEMPLATE_DIR = ROOT_DIR / "deploy" / "portable"
 TEMPLATES = ("Install.cmd", "Start.cmd", "README.txt")
-SYNC_GROUP_PLACEHOLDER = "__SYNC_GROUP_ARGS__"
+ENGINES_PLACEHOLDER = "__ENGINES__"
 
 # gyan.dev's "release essentials" build: a static ffmpeg + ffprobe for Windows
 # x64 that needs no installer. Pass --ffmpeg-zip to pin a specific download.
@@ -55,22 +56,15 @@ class BundleError(RuntimeError):
     """A problem worth one line in the terminal, not a traceback."""
 
 
-def sync_group_args(groups: list[str]) -> str:
-    return " ".join(f"--group {group}" for group in groups)
-
-
-def render_template(text: str, groups: list[str]) -> str:
+def render_template(text: str, engines: list[str]) -> str:
     """The template with its placeholder filled, in CRLF as cmd.exe expects."""
-    rendered = text.replace(SYNC_GROUP_PLACEHOLDER, sync_group_args(groups))
-    # A bare "--frozen --no-dev " before the line end is harmless, but tidy it.
-    rendered = "\n".join(line.rstrip() for line in rendered.splitlines())
-    return rendered.replace("\n", "\r\n") + "\r\n"
+    return "\r\n".join(text.replace(ENGINES_PLACEHOLDER, " ".join(engines)).splitlines()) + "\r\n"
 
 
-def write_launchers(bundle: Path, groups: list[str]) -> None:
+def write_launchers(bundle: Path, engines: list[str]) -> None:
     for name in TEMPLATES:
         text = (TEMPLATE_DIR / name).read_text(encoding="utf-8")
-        (bundle / name).write_bytes(render_template(text, groups).encode("utf-8"))
+        (bundle / name).write_bytes(render_template(text, engines).encode("utf-8"))
 
 
 def export_source(bundle_app: Path, commit: str = "HEAD") -> str:
@@ -125,8 +119,8 @@ def install_uv(bundle: Path, uv_path: Path) -> None:
     shutil.copy2(uv_path, target / "uv.exe")
 
 
-def populate_offline_payload(bundle: Path, uv_path: Path, groups: list[str]) -> None:
-    """Fill python/ and uv-cache/ by doing one real install and throwing the venv away."""
+def populate_offline_payload(bundle: Path, uv_path: Path, engines: list[str]) -> None:
+    """Fill python/ and uv-cache/ by doing each install for real and throwing the venv away."""
     env = dict(os.environ)
     env.update(
         {
@@ -139,21 +133,19 @@ def populate_offline_payload(bundle: Path, uv_path: Path, groups: list[str]) -> 
     app = bundle / "app"
     python_version = (app / ".python-version").read_text(encoding="utf-8").strip()
     subprocess.run([str(uv_path), "python", "install", "--no-bin", python_version], env=env, check=True)
-    group_args = [arg for group in groups for arg in ("--group", group)]
-    subprocess.run(
-        [str(uv_path), "sync", "--project", str(app), "--frozen", "--no-dev", *group_args],
-        env=env,
-        check=True,
-    )
-    shutil.rmtree(bundle / "_build-venv", ignore_errors=True)
+    for project in (app, *(app / "engines" / engine for engine in engines)):
+        subprocess.run(
+            [str(uv_path), "sync", "--project", str(project), "--frozen", "--no-dev"], env=env, check=True
+        )
+        shutil.rmtree(bundle / "_build-venv", ignore_errors=True)
 
 
-def write_manifest(bundle: Path, *, commit: str, groups: list[str], offline: bool) -> dict:
+def write_manifest(bundle: Path, *, commit: str, engines: list[str], offline: bool) -> dict:
     manifest = {
         "commit": commit,
         "builtAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "offline": offline,
-        "groups": groups,
+        "engines": engines,
     }
     (bundle / "bundle.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return manifest
@@ -186,16 +178,16 @@ def build(args: argparse.Namespace) -> Path:
         shutil.rmtree(bundle)
     bundle.mkdir(parents=True)
 
-    groups = ["canary"] if args.canary else []
+    engines = ["cohere-transcribe"] if args.cohere else []
     dist = build_frontend(args.dist)
     commit = export_source(bundle / "app")
     shutil.copytree(dist, bundle / "app" / "dist")
     install_uv(bundle, uv_path)
     install_ffmpeg(bundle, args.ffmpeg_zip)
     if offline:
-        populate_offline_payload(bundle, uv_path, groups)
-    write_launchers(bundle, groups)
-    write_manifest(bundle, commit=commit, groups=groups, offline=offline)
+        populate_offline_payload(bundle, uv_path, engines)
+    write_launchers(bundle, engines)
+    write_manifest(bundle, commit=commit, engines=engines, offline=offline)
     print(f"Bundle ready: {bundle} (commit {commit[:12]}, {'offline' if offline else 'online'} install)")
     if args.zip:
         print(f"Zip ready: {zip_bundle(bundle)}")
@@ -209,7 +201,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ffmpeg-zip", default=DEFAULT_FFMPEG_URL, help="Windows ffmpeg build zip: URL or local path.")
     parser.add_argument("--uv", default=None, help="uv.exe to bundle (default: the one on PATH).")
     parser.add_argument("--online", action="store_true", help="Leave Python and wheels out; Install.cmd downloads them.")
-    parser.add_argument("--canary", action="store_true", help="Include the optional Canary-Qwen engine (--group canary).")
+    parser.add_argument("--cohere", action="store_true", help="Include the optional Cohere Transcribe engine (a few GB more).")
     parser.add_argument("--zip", action="store_true", help="Also write <out>.zip.")
     parser.add_argument("--force", action="store_true", help="Replace --out if it exists.")
     return parser.parse_args(argv)

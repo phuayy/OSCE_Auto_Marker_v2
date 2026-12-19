@@ -34,7 +34,7 @@ def build_dependencies(tmp_path: Path, **overrides) -> registry.EngineDependenci
 
 
 def test_the_registry_ships_the_expected_engines(tmp_path: Path) -> None:
-    assert registry.engine_ids() == ["whisperx", "canary-qwen"]
+    assert registry.engine_ids() == ["whisperx", "cohere-transcribe"]
     assert registry.DEFAULT_ENGINE_ID == "whisperx"
 
 
@@ -65,13 +65,11 @@ def test_defaults_track_the_environment_settings(tmp_path: Path) -> None:
         tmp_path,
         whisperx_model="distil-large-v3",
         whisperx_chunk_size=15,
-        canary_chunk_seconds=25.0,
     )
     engines = registry.build_all(dependencies)
 
     assert engines["whisperx"].default_options()["model"] == "distil-large-v3"
     assert engines["whisperx"].default_options()["chunkSize"] == 15
-    assert engines["canary-qwen"].default_options()["chunkSeconds"] == 25.0
 
 
 def test_resolve_options_layers_overrides_on_deployment_defaults(tmp_path: Path) -> None:
@@ -89,7 +87,7 @@ def test_only_whisperx_claims_to_diarize(tmp_path: Path) -> None:
     engines = registry.build_all(build_dependencies(tmp_path))
 
     assert engines["whisperx"].descriptor.capabilities.diarization is True
-    assert engines["canary-qwen"].descriptor.capabilities.diarization is False
+    assert engines["cohere-transcribe"].descriptor.capabilities.diarization is False
 
 
 def test_build_engine_rejects_an_unknown_id(tmp_path: Path) -> None:

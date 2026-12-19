@@ -182,7 +182,7 @@ D:\osce\releases\<tag>\     <- downloaded release assets per tag (dist zip, rele
 D:\osce\current-dist        <- directory JUNCTION -> D:\osce\releases\<tag>\dist  (FRONTEND_DIST_DIR points here)
 D:\osce\state\              <- deploy-state.json + deployments.jsonl (append-only deploy log)
 D:\osce\data\storage        <- STORAGE_ROOT: uploaded videos, transcripts, scores, the SQLite/objects tree
-D:\osce\data\cache\hf       <- HF_HOME: HuggingFace model cache (WhisperX / Canary-Qwen weights)
+D:\osce\data\cache\hf       <- HF_HOME: HuggingFace model cache (WhisperX / Cohere weights)
 E:\osce-backups             <- backupsDir: DB dumps + storage mirror, ideally a different drive letter
 ```
 
@@ -221,7 +221,8 @@ copy, no service restart needed for that half of it.
 | `hatchetComposeFile` | Path (relative to `repoDir`) to the compose file naming `hatchet-postgres` / `hatchet-lite`. Default `docker-compose.hatchet.yml`. |
 | `hatchetHealthTimeoutSeconds` | How long to wait for Hatchet's gRPC and dashboard ports to answer after `docker compose up`. |
 | `hatchetGrpcPort` / `hatchetServerPort` | Hatchet's gRPC port (workers connect here) and its dashboard/HTTP port. Both must stay loopback-only — `Preflight.ps1` checks the gRPC port. |
-| `uvGroups` | Extra `uv sync --group <name>` groups this deployment needs, applied on every sync. **Put `"canary"` here if this deployment uses the Canary-Qwen transcription engine** — CLAUDE.md "Development": a plain `uv sync` is *exact, not additive* and silently **removes** `nemo_toolkit`/`peft` if they were installed by a one-off `uv sync --group canary` that this config does not know about. Leave `[]` for WhisperX-only deployments. |
+| `uvGroups` | Extra `uv sync --group <name>` groups this deployment needs, applied on every sync (a `uv sync` is *exact*: a group left out is uninstalled). Normally `[]`; speech engines go in `engines`. `"canary"` from an older config is ignored with a warning. |
+| `engines` | Optional speech models with an environment of their own, by folder name under `engines/` (for example `["cohere-transcribe"]`). Each is synced on every deploy and rollback. A failed sync is logged and the deploy goes on: runs that select that engine fall back to WhisperX. |
 | `localHealthUrl` | Polled after every service start, from the box itself, bypassing the tunnel. Use the `/api/health/ready` readiness endpoint (checks the DB and change-tracking, not just liveness). |
 | `publicHealthUrl` | Polled through Cloudflare after the local check passes, to catch a tunnel/DNS problem a loopback check cannot see. Skippable with `-SkipPublicCheck` (e.g. tunnel not yet wired up on first install). |
 | `healthTimeoutSeconds` | How long to wait for each health check before treating the deploy as failed and rolling back. |

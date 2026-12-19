@@ -141,9 +141,9 @@ def test_no_stored_selection_uses_the_deployment_default(tmp_path: Path) -> None
 
 
 def test_the_deployment_default_is_configurable(tmp_path: Path) -> None:
-    router, _ = build_router(tmp_path, StubAppSettings(), transcription_engine="canary-qwen")
+    router, _ = build_router(tmp_path, StubAppSettings(), transcription_engine="cohere-transcribe")
 
-    assert router.default_engine_id() == "canary-qwen"
+    assert router.default_engine_id() == "cohere-transcribe"
 
 
 def test_an_unconfigurable_default_falls_back_to_whisperx(tmp_path: Path) -> None:
@@ -231,19 +231,19 @@ def test_a_diarized_result_raises_no_warning(tmp_path: Path) -> None:
 
 
 def test_describe_lists_every_engine_with_its_availability(tmp_path: Path) -> None:
-    router, _ = build_router(tmp_path, StubAppSettings(engine_id="canary-qwen"))
+    router, _ = build_router(tmp_path, StubAppSettings(engine_id="cohere-transcribe"))
 
     async def unavailable() -> EngineAvailability:
         return EngineAvailability(False, "not installed")
 
-    router.engines["canary-qwen"].availability = unavailable  # type: ignore[method-assign]
+    router.engines["cohere-transcribe"].availability = unavailable  # type: ignore[method-assign]
     description = asyncio.run(router.describe())
 
     engines = {engine["id"]: engine for engine in description["engines"]}
     assert set(engines) == set(registry.engine_ids())
-    assert engines["canary-qwen"]["availability"] == {"available": False, "reason": "not installed"}
+    assert engines["cohere-transcribe"]["availability"] == {"available": False, "reason": "not installed"}
     assert engines["whisperx"]["defaults"]["model"]
-    assert description["selected"]["engineId"] == "canary-qwen"
+    assert description["selected"]["engineId"] == "cohere-transcribe"
     assert description["defaultEngineId"] == "whisperx"
 
 
@@ -275,22 +275,26 @@ class PrefetchEngine(RecordingEngine):
         super().__init__()
         self.ready = ready
         self.prefetch_calls = 0
+        self.prefetched_options: dict | None = None
 
-    async def prefetch(self) -> PrefetchResult:
+    async def prefetch(self, options: dict | None = None) -> PrefetchResult:
         self.prefetch_calls += 1
+        self.prefetched_options = options
         if self.ready:
             return PrefetchResult(True, "cached")
         raise RuntimeError("the network is down")
 
 
-def test_startup_prefetches_the_selected_engine(tmp_path: Path) -> None:
-    router, _ = build_router(tmp_path, StubAppSettings(engine_id="recording"))
+def test_startup_prefetches_the_selected_engine_as_it_would_run(tmp_path: Path) -> None:
+    # With its saved options: an administrator may have chosen another checkpoint.
+    router, _ = build_router(tmp_path, StubAppSettings("recording", {"batchSize": 4}))
     engine = PrefetchEngine()
     router.engines["recording"] = engine
 
     asyncio.run(router.prefetch_selected_engine())
 
     assert engine.prefetch_calls == 1
+    assert engine.prefetched_options == engine.resolve_options({"batchSize": 4})
 
 
 def test_a_prefetch_failure_does_not_break_startup(tmp_path: Path) -> None:

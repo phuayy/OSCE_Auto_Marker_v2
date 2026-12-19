@@ -84,11 +84,11 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: ${{ env.UV_LOCK_GLOB }}
-      # Base + dev group (pytest, ruff) — never --group canary, which needs
-      # NeMo/PEFT that nothing in CI exercises (Canary-Qwen is opt-in, and a
-      # bare `uv sync` correctly leaves it uninstalled; see CLAUDE.md's "A uv
-      # sync is exact, not additive").
+      # Base + dev group (pytest, ruff).
       - run: uv sync --frozen
+      # The optional engines' own environments are not installed here (no GPU);
+      # this only proves each committed lock still matches its pyproject.
+      - run: for project in engines/*/; do uv lock --check --project "$project"; done
       - run: uv run --no-sync ruff check fastapi_backend/app scripts
       - run: uv run --no-sync python scripts/generate_enums.py --check
       # No apt-installed ffmpeg here on purpose: every fastapi_backend/tests

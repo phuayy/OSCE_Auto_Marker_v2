@@ -684,7 +684,7 @@ class Settings:
 
     # --- hallucination screening ----------------------------------------
     # The WhisperX CLI is invoked without --logprob_threshold /
-    # --compression_ratio_threshold, and Canary-Qwen has no equivalent, so the
+    # --compression_ratio_threshold, and Cohere Transcribe has no equivalent, so the
     # classic Whisper hallucination signature is checked after normalization
     # instead. Flagging is the default; dropping removes the segment before any
     # scorer reads it, which matters most for the communication branch, where a
@@ -715,19 +715,10 @@ class Settings:
     # still downloads on demand when it is first run.
     transcription_prefetch_models: bool = read_bool_env("TRANSCRIPTION_PREFETCH_MODELS", True)
 
-    # --- Canary-Qwen (NVIDIA NeMo SALM) ---------------------------------
-    canary_model: str = os.getenv("CANARY_MODEL", "nvidia/canary-qwen-2.5b").strip() or "nvidia/canary-qwen-2.5b"
-    # The model was trained on segments of at most 40 s; longer chunks degrade
-    # accuracy, so long recordings are decoded in overlapping windows.
-    canary_chunk_seconds: float = read_float_env("CANARY_CHUNK_SECONDS", 30.0)
-    canary_overlap_seconds: float = read_float_env("CANARY_OVERLAP_SECONDS", 2.0)
-    canary_batch_size: int = read_int_env("CANARY_BATCH_SIZE", 1)
-    canary_device: str = os.getenv("CANARY_DEVICE", "auto").strip() or "auto"
-    # Canary returns text only. Diarisation is on by default because the
-    # scorers read speaker-tagged dialogue.
-    canary_diarize: bool = read_bool_env("CANARY_DIARIZE", True)
-    canary_prompt: str = os.getenv("CANARY_PROMPT", "Transcribe the following:").strip() or "Transcribe the following:"
-    canary_audio_filters: str = os.getenv("CANARY_AUDIO_FILTERS", "highpass=f=80").strip()
+    # --- Cohere Transcribe ------------------------------------------------
+    # Interpreter of this engine's own environment. Empty means
+    # engines/cohere-transcribe/.venv, where its uv project installs it.
+    cohere_python_bin: str = os.getenv("COHERE_PYTHON_BIN", "").strip()
 
     # --- standalone diarisation (engines that cannot label speakers) -----
     diarization_model: str = (
@@ -964,9 +955,15 @@ class Settings:
     def human_detector_script_path(self) -> Path:
         return self.root_dir / "scripts" / "detect_human_segments.py"
 
-    @property
-    def canary_script_path(self) -> Path:
-        return self.root_dir / "scripts" / "canary_qwen_transcribe.py"
+    def transcription_script_path(self, model: str) -> Path:
+        """The subprocess script of one speech model (see ``SubprocessEngine``)."""
+        return self.root_dir / "scripts" / f"{model}_transcribe.py"
+
+    def engine_python_bin(self, project: str) -> str:
+        """The interpreter of a speech model that has an environment of its own,
+        built by ``uv sync --frozen --project engines/<project>``."""
+        venv = self.root_dir / "engines" / project / ".venv"
+        return str(venv / "Scripts" / "python.exe" if os.name == "nt" else venv / "bin" / "python")
 
     @property
     def diarization_script_path(self) -> Path:
@@ -1090,17 +1087,13 @@ class Settings:
         handful of combinations production refuses to start with instead.
         """
         warnings: list[str] = []
-        for variable, chain in (
-            ("WHISPERX_AUDIO_FILTERS", self.whisperx_audio_filters),
-            ("CANARY_AUDIO_FILTERS", self.canary_audio_filters),
-        ):
-            try:
-                validate_filter_chain(chain)
-            except ValueError as error:
-                warnings.append(
-                    f"{variable} is not a safe ffmpeg filter chain and is passed to ffmpeg as "
-                    f"written: {error}"
-                )
+        try:
+            validate_filter_chain(self.whisperx_audio_filters)
+        except ValueError as error:
+            warnings.append(
+                "WHISPERX_AUDIO_FILTERS is not a safe ffmpeg filter chain and is passed to ffmpeg as "
+                f"written: {error}"
+            )
         if self.playback_encoder not in {encoder.value for encoder in PlaybackEncoder}:
             warnings.append(
                 f"PLAYBACK_ENCODER={self.playback_encoder!r} is not one of "

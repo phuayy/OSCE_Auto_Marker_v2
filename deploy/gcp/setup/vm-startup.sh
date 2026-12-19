@@ -17,8 +17,8 @@
 #   osce-admin-email    DEFAULT_ADMIN_EMAIL (optional)
 #   osce-admin-secret   Secret Manager name holding the first admin's password
 #   osce-hf-secret      Secret Manager name holding the HuggingFace token (optional)
-#   osce-uv-groups      optional uv dependency groups, space-separated (e.g. "canary" for the
-#                       Canary-Qwen engine); installed on every install, update and rollback
+#   osce-engines        optional speech models to install beside WhisperX: folder names under
+#                       engines/, space-separated (e.g. "cohere-transcribe")
 #
 #   osce-watchdog-minutes        boot grace before the watchdog powers off a VM whose
 #                                app never became ready (default 60)
@@ -43,7 +43,6 @@ LOG="${OSCE_LOG:-/var/log/osce-install.log}"
 APP_DIR="${OSCE_APP_DIR:-/opt/osce-marker}"
 DATA_DIR="${OSCE_DATA_DIR:-/var/lib/osce-marker}"
 STATE_FILE="$DATA_DIR/installed-bundle"
-GROUPS_STATE_FILE="$DATA_DIR/installed-uv-groups"  # optional uv groups the installed .venv carries
 SECRETS_FILE="$DATA_DIR/secrets.env"      # generated once, never replaced
 EXTRA_ENV="$DATA_DIR/extra.env"            # operator overrides, appended last
 SYSTEMD_DIR="${OSCE_SYSTEMD_DIR:-/etc/systemd/system}"
@@ -63,8 +62,7 @@ FAIL_GRACE_MIN=15          # replaced from metadata once that has been read
 WATCHDOG_GRACE_MIN=60
 UPDATING=0                 # 1 when a working version is installed and being replaced
 OLD_BUNDLE=""
-UV_GROUPS=""               # optional uv dependency groups to install (osce-uv-groups), e.g. "canary"
-OLD_UV_GROUPS=""           # the groups the version being replaced was installed with
+ENGINES=""                 # optional speech models to install (osce-engines)
 PRE_UPDATE_BACKUP=""
 MIGRATION_ATTEMPTED=0      # 1 once the new app may have run Alembic
 
@@ -110,22 +108,6 @@ apt_install() {
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=900 install -y --no-install-recommends "$@"
 }
 
-# "canary debug" -> " --group canary --group debug". A uv sync is exact: a group
-# left off the command line is uninstalled, so every sync passes the groups.
-uv_group_flags() {
-  local group flags=""
-  for group in $1; do flags+=" --group $group"; done
-  printf '%s' "$flags"
-}
-
-# Groups are written into a `bash -c` string, so only plain names are accepted.
-valid_uv_groups() {
-  local re='^([a-z0-9][a-z0-9_-]*( |$))*$'
-  [[ "$1" =~ $re ]]
-}
-
-installed_uv_groups() { cat "$GROUPS_STATE_FILE" 2>/dev/null || true; }
-
 as_user() {
   sudo -u "$SERVICE_USER" -H env \
     HOME="$DATA_DIR/home" \
@@ -133,6 +115,25 @@ as_user() {
     UV_PYTHON_INSTALL_DIR=/opt/osce-python \
     PATH="/opt/node/bin:/usr/local/bin:/usr/bin:/bin" \
     "$@"
+}
+
+# Bring the optional speech models' own environments (engines/<name>/.venv) in
+# line with osce-engines. It runs once the app is serving, on every boot: an
+# environment that is already right costs about a second, one that failed is
+# tried again, and the app never waits for it. Never fails: without its
+# environment an engine shows as unavailable and runs go to WhisperX.
+sync_engines() {
+  local project name
+  for project in "$APP_DIR"/engines/*/; do
+    name="$(basename "$project")"
+    if [[ " $ENGINES " != *" $name "* ]]; then
+      rm -rf "${project}.venv" || true
+      continue
+    fi
+    echo "$(date -Is) syncing the $name environment"
+    as_user "$UV_BIN" sync --frozen --project "${project%/}" ||
+      echo "!!! Could not install the $name engine; runs use WhisperX. The next start tries again."
+  done
 }
 
 # ---------------------------------------------------------------------------
@@ -283,7 +284,6 @@ swap_in_new_app() {
 # Only after the new app answered ready.
 commit_update() {
   echo "$BUNDLE" >"$STATE_FILE"
-  echo "$UV_GROUPS" >"$GROUPS_STATE_FILE"
   rm -rf "$APP_DIR.old" "$APP_DIR.failed"
   prune_backups
 }
@@ -332,9 +332,8 @@ rollback_update() {
     done
     mv "$APP_DIR.old" "$APP_DIR" || return 1
     own -R "$APP_DIR" || return 1
-    # The shared .venv was synced to the new lock; put it back on the old one,
-    # with the optional groups the old version was installed with.
-    as_user bash -c "cd '$APP_DIR' && '$UV_BIN' sync --frozen --no-dev$(uv_group_flags "$OLD_UV_GROUPS")" || return 1
+    # The shared .venv was synced to the new lock; put it back on the old one.
+    as_user bash -c "cd '$APP_DIR' && '$UV_BIN' sync --frozen --no-dev" || return 1
   fi
   if [[ "$MIGRATION_ATTEMPTED" == 1 ]]; then
     if [[ -z "$PRE_UPDATE_BACKUP" ]]; then
@@ -393,8 +392,7 @@ ADMIN_SECRET="$(attr osce-admin-secret)"
 HF_SECRET="$(attr osce-hf-secret)"
 FAIL_GRACE_MIN="$(attr osce-failure-grace-minutes)"; FAIL_GRACE_MIN="${FAIL_GRACE_MIN:-15}"
 WATCHDOG_GRACE_MIN="$(attr osce-watchdog-minutes)"; WATCHDOG_GRACE_MIN="${WATCHDOG_GRACE_MIN:-60}"
-read -r -a _uv_groups <<<"$(attr osce-uv-groups)"
-UV_GROUPS="${_uv_groups[*]}"   # one space between names
+ENGINES="$(attr osce-engines)"
 
 if [[ -z "$BUNDLE" || -z "$DOMAIN" ]]; then
   echo "No osce-bundle/osce-domain metadata: nothing to install."
@@ -405,24 +403,17 @@ fi
 # ones): the host-level net that powers the VM off if the app never gets healthy.
 install_boot_watchdog
 
-if ! valid_uv_groups "$UV_GROUPS"; then
-  echo "!!! osce-uv-groups metadata '$UV_GROUPS' is not a list of dependency group names; not installing."
-  report "failed bad-uv-groups"
-  report_boot failed
-  exit 1
-fi
-
-if [[ -f "$STATE_FILE" && "$(cat "$STATE_FILE")" == "$BUNDLE" && "$(installed_uv_groups)" == "$UV_GROUPS" ]] &&
+if [[ -f "$STATE_FILE" && "$(cat "$STATE_FILE")" == "$BUNDLE" ]] &&
     systemctl is-enabled osce-marker >/dev/null 2>&1; then
-  echo "$(date -Is) bundle unchanged ($BUNDLE${UV_GROUPS:+, groups: $UV_GROUPS}); nothing to do."
+  echo "$(date -Is) bundle unchanged ($BUNDLE); nothing to do."
   report "done unchanged"
+  sync_engines
   exit 0
 fi
 
 if [[ -f "$STATE_FILE" && -d "$APP_DIR" ]]; then
   UPDATING=1
   OLD_BUNDLE="$(cat "$STATE_FILE")"
-  OLD_UV_GROUPS="$(installed_uv_groups)"
 fi
 if [[ "$UPDATING" == 1 && -f "$NEEDS_OPERATOR" ]]; then
   echo "!!! An earlier update and its rollback both failed ($(cat "$NEEDS_OPERATOR"))."
@@ -433,7 +424,7 @@ if [[ "$UPDATING" == 1 && -f "$NEEDS_OPERATOR" ]]; then
   exit 1
 fi
 
-echo "=== $(date -Is) installing $BUNDLE for https://$DOMAIN${UV_GROUPS:+ with groups: $UV_GROUPS}${OLD_BUNDLE:+ (replacing $OLD_BUNDLE)}"
+echo "=== $(date -Is) installing $BUNDLE for https://$DOMAIN${OLD_BUNDLE:+ (replacing $OLD_BUNDLE)}"
 
 # ---------------------------------------------------------------------------
 stage "system-packages"
@@ -575,7 +566,7 @@ chown "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/.env"
 chmod 600 "$APP_DIR/.env"
 
 stage "python-dependencies"
-as_user bash -c "cd '$APP_DIR' && /usr/local/bin/uv sync --frozen --no-dev$(uv_group_flags "$UV_GROUPS")"
+as_user bash -c "cd '$APP_DIR' && /usr/local/bin/uv sync --frozen --no-dev"
 
 stage "frontend-build"
 as_user bash -c "cd '$APP_DIR' && npm ci --no-audit --no-fund && npm run build"
@@ -638,3 +629,4 @@ finish_install
 trap - ERR
 report "done $GPU_DEVICE"
 echo "=== $(date -Is) installed and ready at https://$DOMAIN"
+sync_engines

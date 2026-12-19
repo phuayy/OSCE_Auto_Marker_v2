@@ -1,0 +1,38 @@
+# The environment of one speech model, Cohere Transcribe 2.0. Nothing else is
+# installed in it and the backend never imports from it: the engine starts
+# scripts/cohere_transcribe.py with this environment's interpreter.
+#
+#   uv sync --frozen --project engines/cohere-transcribe
+#
+# It is separate because the model needs transformers >= 5.27, which needs a
+# huggingface-hub release that WhisperX excludes. See engines/README.md.
+
+[project]
+name = "osce-engine-cohere-transcribe"
+version = "0.1.0"
+description = "Isolated environment for the Cohere Transcribe engine"
+requires-python = "==3.12.*"
+
+dependencies = [
+    "transformers==5.27.1",
+    # device_map= in from_pretrained.
+    "accelerate==1.16.0",
+    "soundfile==0.14.0",
+    # The same CUDA build as the backend's own environment, so one driver
+    # serves both. torchaudio does the forced alignment behind the word times.
+    "torch==2.8.0",
+    "torchaudio==2.8.0",
+]
+
+[tool.uv]
+required-version = ">=0.6.0"
+package = false
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu128" }]
+torchaudio = [{ index = "pytorch-cu128" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true

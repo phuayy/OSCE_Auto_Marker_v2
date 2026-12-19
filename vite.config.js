@@ -45,7 +45,7 @@ export default defineConfig({
     watch: {
       // Vite's watcher ignores only .git, node_modules and the build output,
       // so on this repo chokidar walked the Python virtualenv (~59k files in
-      // ~9.3k directories once torch and NeMo are installed) and the runtime
+      // ~9.3k directories once torch is installed) and the runtime
       // artefact store before the dev server was usable: measured 256 s and
       // ~780 MB of watcher state, against 2 s with these out. None of them
       // holds anything Vite serves. Same scoping run_api.py applies to its own

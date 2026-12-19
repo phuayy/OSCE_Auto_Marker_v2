@@ -129,6 +129,7 @@ try {
 } finally {
     Pop-Location
 }
+Sync-OsceEngineEnvironments -RepoDir $repoDir -Engines $config.engines
 
 $distDir = Join-Path $targetReleaseDir 'dist'
 if (-not (Test-Path -LiteralPath $distDir)) {

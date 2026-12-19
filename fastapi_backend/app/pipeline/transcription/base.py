@@ -7,8 +7,8 @@ deliberately narrow: an engine is handed one audio file and a validated option
 bag, and returns the three artifacts the rest of the pipeline already consumes
 (a WhisperX-shaped JSON transcript, an SRT and a VTT).
 
-Engines differ in what they can do — Canary-Qwen produces text with no speaker
-labels at all, WhisperX diarises and aligns — so each declares its
+Engines differ in what they can do — Cohere Transcribe produces timed words with
+no speaker labels, WhisperX diarises and aligns — so each declares its
 capabilities and the router fills the gaps rather than every caller
 special-casing engines.
 """
@@ -300,8 +300,9 @@ class TranscriptionEngine:
         resolved.update(validate_options(self.descriptor, overrides))
         return resolved
 
-    async def prefetch(self) -> PrefetchResult:
-        """Download the engine's weights ahead of the first run.
+    async def prefetch(self, options: dict[str, Any] | None = None) -> PrefetchResult:
+        """Download the engine's weights ahead of the first run, for the options
+        that run would use (``None`` for this deployment's defaults).
 
         Called at startup for the selected engine, in the background, so the
         first assessment does not pay for a multi-gigabyte download while an

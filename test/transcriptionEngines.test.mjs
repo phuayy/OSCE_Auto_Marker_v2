@@ -35,12 +35,12 @@ const WHISPERX = {
   ],
 };
 
-const CANARY = {
-  id: 'canary-qwen',
-  label: 'Canary-Qwen 2.5B',
-  vendor: 'NVIDIA',
+const PLAIN = {
+  id: 'plain-text',
+  label: 'Plain Text 1B',
+  vendor: 'Example',
   capabilities: { diarization: false, wordTimestamps: false, subtitles: false, progress: true },
-  availability: { available: false, reason: 'The NeMo toolkit is not installed.' },
+  availability: { available: false, reason: 'Its environment is not installed.' },
   defaults: { chunkSeconds: 30, device: 'auto', diarize: true },
   parameters: [
     { name: 'chunkSeconds', label: 'Chunk length', type: 'float', default: 30, minimum: 5, maximum: 40, advanced: false },
@@ -50,13 +50,13 @@ const CANARY = {
 };
 
 const DESCRIPTION = {
-  engines: [WHISPERX, CANARY],
-  selected: { engineId: 'canary-qwen', options: { chunkSeconds: 25 } },
+  engines: [WHISPERX, PLAIN],
+  selected: { engineId: 'plain-text', options: { chunkSeconds: 25 } },
   defaultEngineId: 'whisperx',
 };
 
 test('the stored selection wins when the engine still exists', () => {
-  assert.equal(resolveSelectedEngineId(DESCRIPTION), 'canary-qwen');
+  assert.equal(resolveSelectedEngineId(DESCRIPTION), 'plain-text');
 });
 
 test('an unknown stored selection falls back to the deployment default', () => {
@@ -66,7 +66,7 @@ test('an unknown stored selection falls back to the deployment default', () => {
 });
 
 test('no selection at all falls back to the first engine', () => {
-  const bare = { engines: [WHISPERX, CANARY] };
+  const bare = { engines: [WHISPERX, PLAIN] };
 
   assert.equal(resolveSelectedEngineId(bare), 'whisperx');
   assert.equal(resolveSelectedEngineId({ engines: [] }), '');
@@ -98,7 +98,7 @@ test('numeric bounds are checked before a round trip', () => {
 });
 
 test('an enum only accepts its options', () => {
-  const device = CANARY.parameters[1];
+  const device = PLAIN.parameters[1];
 
   assert.equal(validateParameter(device, 'cuda'), '');
   assert.match(validateParameter(device, 'tpu'), /auto, cuda, cpu/);
@@ -117,8 +117,8 @@ test('validation reports every bad field at once', () => {
 
 test('values are coerced to the type the API declares', () => {
   assert.equal(coerceParameterValue(WHISPERX.parameters[1], '8'), 8);
-  assert.equal(coerceParameterValue(CANARY.parameters[0], '25.5'), 25.5);
-  assert.equal(coerceParameterValue(CANARY.parameters[2], true), true);
+  assert.equal(coerceParameterValue(PLAIN.parameters[0], '25.5'), 25.5);
+  assert.equal(coerceParameterValue(PLAIN.parameters[2], true), true);
   assert.equal(coerceParameterValue(WHISPERX.parameters[0], 'large-v3-turbo'), 'large-v3-turbo');
   assert.equal(coerceParameterValue(WHISPERX.parameters[1], ''), undefined);
 });
@@ -137,10 +137,10 @@ test('an empty payload is sent when nothing was changed', () => {
 });
 
 test('an engine that cannot diarise warns about the extra pass', () => {
-  const warnings = engineWarnings(CANARY);
+  const warnings = engineWarnings(PLAIN);
 
   assert.equal(warnings.length, 2);
-  assert.match(warnings[0], /NeMo toolkit/);
+  assert.match(warnings[0], /environment is not installed/);
   assert.match(warnings[1], /speaker labels/);
 });
 
@@ -158,28 +158,28 @@ test('advanced parameters are separated from the everyday ones', () => {
 });
 
 test("the engine patch carries only the engine keys, with every engine's bag coerced", () => {
-  const payload = buildTranscriptionPatch(DESCRIPTION, 'canary-qwen', {
+  const payload = buildTranscriptionPatch(DESCRIPTION, 'plain-text', {
     whisperx: { batchSize: '8' },
-    'canary-qwen': { chunkSeconds: '25' },
+    'plain-text': { chunkSeconds: '25' },
   });
 
   assert.deepEqual(Object.keys(payload).sort(), ['transcriptionEngine', 'transcriptionEngineOptions']);
-  assert.equal(payload.transcriptionEngine, 'canary-qwen');
+  assert.equal(payload.transcriptionEngine, 'plain-text');
   assert.deepEqual(payload.transcriptionEngineOptions, {
     whisperx: { batchSize: 8 },
-    'canary-qwen': { chunkSeconds: 25 },
+    'plain-text': { chunkSeconds: 25 },
   });
 });
 
 test('an engine this build no longer ships is left out of the engine patch', () => {
-  const payload = buildTranscriptionPatch(DESCRIPTION, 'canary-qwen', {
+  const payload = buildTranscriptionPatch(DESCRIPTION, 'plain-text', {
     'retired-engine': { foo: '1' },
   });
 
   // The retired engine's bag is dropped entirely, and the selected engine is
   // still present — with an empty bag, since no overrides were given for it.
-  assert.deepEqual(Object.keys(payload.transcriptionEngineOptions).sort(), ['canary-qwen']);
-  assert.deepEqual(payload.transcriptionEngineOptions['canary-qwen'], {});
+  assert.deepEqual(Object.keys(payload.transcriptionEngineOptions).sort(), ['plain-text']);
+  assert.deepEqual(payload.transcriptionEngineOptions['plain-text'], {});
 });
 
 // --- deployment-scoped parameters -------------------------------------------

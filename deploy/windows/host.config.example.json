@@ -11,6 +11,7 @@
   "tunnelServiceName": "cloudflared",
   "githubRepo": "<owner>/<repo>",
   "uvGroups": [],
+  "engines": [],
   "localHealthUrl": "http://127.0.0.1:8787/api/health/ready",
   "publicHealthUrl": "https://osce.example.edu/api/health",
   "healthTimeoutSeconds": 300,
