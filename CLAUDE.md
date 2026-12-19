@@ -2398,6 +2398,12 @@ are there and blank. The rules the code does not make obvious:
 * **The overall statistics are computed from the student rows**, never from the
   session lines. An incomplete student is in none of them except the critical
   count.
+* **Each part has a result and statistics of its own** (`StudentMarks.analytical_result`,
+  `communication_result`), drawn on the Summary: which part a cohort fails on is
+  invisible in the final score. A part counts every student who has its score,
+  so a student with only one result is in that part's `n` and not in the final
+  one's. The communication result compares with the student's own tab's pass-mark
+  cell, because one Summary can hold rubrics with different pass marks.
 * It is built whole in memory, so it has a lower cap, `MAX_MARK_SHEET_ROWS`; an
   empty selection is a 422, not an empty workbook.
 
