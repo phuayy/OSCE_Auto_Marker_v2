@@ -178,9 +178,9 @@ class TranscriptionRouter:
         if not self.settings.transcription_prefetch_models:
             return
         try:
-            engine_id, _ = await self.selection()
+            engine_id, stored_options = await self.selection()
             engine = self.engines[engine_id]
-            result = await engine.prefetch()
+            result = await engine.prefetch(self.safe_options(engine, stored_options))
         except Exception:
             logger.exception("Transcription model prefetch failed.")
             return
@@ -279,75 +279,74 @@ class TranscriptionRouter:
         error: AppError,
         user_id: str | None = None,
     ) -> TranscriptionResult:
-        """Run the default engine when the selected one cannot run on this host.
+        """Run another engine when the selected one cannot run on this host.
 
         Neither failure this handles says anything about the recording: the
-        machine is too small for that model, or the model's toolkit is not
-        installed here, and both will be just as true on every retry. The
-        deployment default (WhisperX) is a far smaller model with no optional
-        dependencies, so trying it turns a dead session into a transcript
-        instead of an error the operator only sees the next morning.
+        machine is too small for that model, or the model is not installed
+        here, and both will be just as true on every retry. WhisperX is a far
+        smaller model with no optional dependencies, so trying it turns a dead
+        session into a transcript instead of an error the operator only sees
+        the next morning.
 
         Deliberately narrow: only the error classes in
-        ``HOST_CANNOT_RUN_ENGINE_ERRORS``, only the default engine (the
-        built-in one when the configured default is what failed), only when
-        that engine reports itself runnable, and never a second hop. The
-        substitution is announced in the run log and recorded on the step
-        metadata, because a transcript produced by an engine nobody selected
-        must never look like the selected engine's work. If nothing can stand
-        in, the original failure is raised untouched.
+        ``HOST_CANNOT_RUN_ENGINE_ERRORS``, and only the configured default,
+        then the built-in engine (``TRANSCRIPTION_ENGINE`` may itself name an
+        optional engine that cannot run here). The substitution is announced
+        in the run log and recorded on the step metadata, because a transcript
+        produced by an engine nobody selected must never look like the
+        selected engine's work. If nothing can stand in, the original failure
+        is raised untouched.
         """
         session_id = request.session_id
-        fallback_id = self.default_engine_id()
-        if fallback_id == failed_engine_id:
-            # TRANSCRIPTION_ENGINE names the engine that just failed.
-            fallback_id = registry.DEFAULT_ENGINE_ID
         await self.events.publish(
             session_id,
             "log",
             {"source": "transcription", "message": f"{failed_engine_id} could not run here: {error.message}"},
         )
-        if fallback_id == failed_engine_id or fallback_id not in self.engines:
-            raise error
+        for fallback_id in dict.fromkeys((self.default_engine_id(), registry.DEFAULT_ENGINE_ID)):
+            fallback = self.engines.get(fallback_id)
+            if fallback is None or fallback_id == failed_engine_id:
+                continue
+            availability = await fallback.availability()
+            if not availability.available:
+                logger.error(
+                    "Engine '%s' cannot run here and the fallback '%s' is unavailable: %s",
+                    failed_engine_id,
+                    fallback_id,
+                    availability.reason,
+                )
+                continue
 
-        fallback = self.engines[fallback_id]
-        availability = await fallback.availability()
-        if not availability.available:
-            logger.error(
-                "Engine '%s' cannot run here and the fallback '%s' is unavailable: %s",
+            logger.warning(
+                "Engine '%s' cannot run here (%s); transcribing with '%s' instead.",
                 failed_engine_id,
+                error.message,
                 fallback_id,
-                availability.reason,
             )
-            raise error
-
-        logger.warning(
-            "Engine '%s' cannot run here (%s); transcribing with '%s' instead.",
-            failed_engine_id,
-            error.message,
-            fallback_id,
-        )
-        await self.events.publish(
-            session_id,
-            "log",
-            {
-                "source": "transcription",
-                "message": (
-                    f"Falling back to {fallback.descriptor.label} ({fallback_id}) for this run. "
-                    "The engine selection in Settings is unchanged."
-                ),
-            },
-        )
-        fallback_request = replace(
-            request, options=self.safe_options(fallback, await self.stored_options(fallback_id, user_id))
-        )
-        result = await fallback.transcribe(fallback_request)
-        result.metadata = {
-            **result.metadata,
-            "fallbackFrom": failed_engine_id,
-            "fallbackReason": error.message,
-        }
-        return result
+            await self.events.publish(
+                session_id,
+                "log",
+                {
+                    "source": "transcription",
+                    "message": (
+                        f"Falling back to {fallback.descriptor.label} ({fallback_id}) for this run. "
+                        "The engine selection in Settings is unchanged."
+                    ),
+                },
+            )
+            options = self.safe_options(fallback, await self.stored_options(fallback_id, user_id))
+            try:
+                result = await fallback.transcribe(replace(request, options=options))
+            except HOST_CANNOT_RUN_ENGINE_ERRORS as fallback_error:
+                logger.error("The fallback '%s' could not run here either: %s", fallback_id, fallback_error.message)
+                continue
+            result.metadata = {
+                **result.metadata,
+                "fallbackFrom": failed_engine_id,
+                "fallbackReason": error.message,
+            }
+            return result
+        raise error
 
     def describe_result(self, result: TranscriptionResult) -> dict[str, Any]:
         """Provenance for a finished run, with the engine's display label."""

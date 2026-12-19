@@ -653,7 +653,7 @@ def test_an_engine_that_cannot_be_installed_never_fails_the_deploy(tmp_path: Pat
         "$ErrorActionPreference = 'Stop'; "
         f"Import-Module '{DEPLOY_WINDOWS / 'OsceDeploy.psm1'}'; "
         f"$env:PATH = '{tmp_path};' + $env:PATH; "
-        f"Sync-OsceEngineEnvironments -RepoDir '{tmp_path}' -Engines @('broken', 'from-a-newer-version', 'good'); "
+        f"Sync-OsceEngineEnvironments -RepoDir '{tmp_path}' -Engines @('broken', '<typo>', 'from-a-newer-version', 'good'); "
         "Write-Output 'deploy went on'"
     )
     result = subprocess.run(

@@ -93,7 +93,7 @@ class CohereTranscribeEngine(SubprocessEngine):
     descriptor = DESCRIPTOR
     schema = "cohere-words-v1"
     ready_token = "cohere-ready"
-    not_installed_reason = f"Its environment (engines/{PROJECT}) is not installed."
+    not_installed_reason = f"Its environment (engines/{PROJECT}) is not installed, or not completely."
 
     @property
     def script_path(self) -> Path:

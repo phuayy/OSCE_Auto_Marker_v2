@@ -13,6 +13,7 @@ Standard library only: it is imported by interpreters that share no packages.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -38,6 +39,10 @@ _MEMORY_ERROR_SIGNATURES = (
     "insufficient memory",
     "bad_alloc",
 )
+
+
+class WeightsUnavailable(RuntimeError):
+    """The checkpoint is not cached here and could not be downloaded."""
 
 
 class InsufficientMemory(RuntimeError):
@@ -106,6 +111,34 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--language", default="en")
 
 
+def download_model(model: str) -> str:
+    """The checkpoint's folder on disk, fetched into the HuggingFace cache if
+    it is not there. Nothing is loaded. ``model`` may be a local folder."""
+    if Path(model).is_dir():
+        return model
+    from huggingface_hub import snapshot_download
+
+    # Only an engine whose weights are gated is started with a token.
+    return snapshot_download(repo_id=model, token=os.getenv("HF_TOKEN") or os.getenv("WHISPERX_HF_TOKEN") or None)
+
+
+def cached_model(model: str) -> str:
+    """As ``download_model``, but a cached copy is used without asking the hub,
+    and a checkpoint this host cannot get raises ``WeightsUnavailable``."""
+    if Path(model).is_dir():
+        return model
+    from huggingface_hub import snapshot_download
+
+    try:
+        return snapshot_download(repo_id=model, local_files_only=True)
+    except Exception:  # not cached, or only partly
+        pass
+    try:
+        return download_model(model)
+    except Exception as error:
+        raise WeightsUnavailable(f"{type(error).__name__}: {error}") from error
+
+
 def report_progress(done: int, total: int) -> None:
     """Parsed by the engine's output handler into live step progress."""
     print(f"Progress: {(done / total) * 100:.2f}%...", flush=True)
@@ -147,9 +180,16 @@ def run_script(
         # failure the queue will not waste attempts re-running.
         print(f"{INSUFFICIENT_MEMORY_TOKEN} {error}", file=sys.stderr, flush=True)
         return EXIT_INSUFFICIENT_MEMORY
+    except WeightsUnavailable as error:
+        print(f"model-download-failed: {error}", file=sys.stderr, flush=True)
+        return EXIT_DOWNLOAD_FAILED
     except BaseException as error:  # noqa: BLE001 - classified, then re-raised
         if not is_memory_exhaustion(error):
-            raise
+            if not isinstance(error, ImportError):
+                raise
+            # A half-built environment passes the probe and stops here.
+            print(f"{install_hint}\n{type(error).__name__}: {error}", file=sys.stderr, flush=True)
+            return EXIT_NOT_INSTALLED
         # Exhaustion outside the load — a decode window, or an allocation the
         # toolkit makes on its own — reads the same to the operator and is just
         # as permanent on this host.

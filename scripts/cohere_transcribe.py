@@ -18,10 +18,9 @@ import importlib.util
 import json
 import os
 from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Any
 
-from transcription_script import add_common_arguments, report_progress, run_script
+from transcription_script import add_common_arguments, cached_model, download_model, report_progress, run_script
 
 # A refused commit on Windows kills the interpreter before any handler runs;
 # the crashing stack on stderr is then the only evidence.
@@ -33,8 +32,10 @@ os.environ["USE_HUB_KERNELS"] = "0"
 SCHEMA = "cohere-words-v1"
 SAMPLE_RATE = 16000
 FRAME_SECONDS = 0.01  # one step of the model's attention mask
-# Written without spaces, so a "word" is whatever the aligner timed.
-UNSPACED_LANGUAGES = frozenset({"zh", "ja"})
+PACKAGES = ("torch", "torchaudio", "transformers", "accelerate", "soundfile")
+# The most time one word without a time of its own may be given. A lone symbol
+# must not stretch over a pause and make it look like speech.
+MAX_UNTIMED_WORD_SECONDS = 1.0
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -48,50 +49,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def installed() -> bool:
-    """Whether this interpreter's transformers knows the model. Imports nothing heavy."""
-    return (
-        importlib.util.find_spec("torch") is not None
-        and importlib.util.find_spec("torchaudio") is not None
-        and importlib.util.find_spec("transformers") is not None
-        and importlib.util.find_spec("transformers.models.cohere_asr_v2") is not None
+    """Whether everything a run imports is here. Imports nothing heavy."""
+    return all(importlib.util.find_spec(package) for package in PACKAGES) and (
+        importlib.util.find_spec("transformers.models.cohere_asr_v2") is not None
     )
 
 
-def download_model(model: str) -> str:
-    """The checkpoint's folder on disk, fetched first if it is not there."""
-    if Path(model).is_dir():
-        return model
-    from huggingface_hub import snapshot_download
-
-    return snapshot_download(repo_id=model)
-
-
-def cached_model(model: str) -> str:
-    """As ``download_model``, but a cached copy is used without asking the hub."""
-    if Path(model).is_dir():
-        return model
-    from huggingface_hub import snapshot_download
-    from huggingface_hub.errors import LocalEntryNotFoundError
-
-    try:
-        return snapshot_download(repo_id=model, local_files_only=True)
-    except LocalEntryNotFoundError:
-        return download_model(model)
-
-
 def timed_words(
-    text: str, chunks: list[dict[str, Any]], start: float, end: float, language: str
+    text: str, chunks: list[dict[str, Any]], start: float, end: float
 ) -> list[dict[str, Any]]:
     """Every word of one stretch of audio, each with a start and an end.
 
     ``chunks`` are the aligner's ``{"text", "timestamp"}``, in seconds from
     ``start``. It leaves out what it cannot time: a lone symbol, or every word
     of a stretch spoken too fast. Those words were still said, so they are put
-    back and share the time between their timed neighbours evenly.
+    back and share the time between their timed neighbours evenly, up to
+    ``MAX_UNTIMED_WORD_SECONDS`` each.
     """
     times = [(start + chunk["timestamp"][0], start + chunk["timestamp"][1]) for chunk in chunks]
     aligned = [chunk["text"] for chunk in chunks]
-    words = aligned if language in UNSPACED_LANGUAGES else text.split()
+    # shortcut: Chinese and Japanese have no spaces, so a decoded stretch stays one line with one
+    # speaker; split on characters, and join lines without spaces, if either is ever marked.
+    words = text.split()
     spans: list[tuple[float, float] | None] = [None] * len(words)
     for at, source, size in SequenceMatcher(None, words, aligned, autojunk=False).get_matching_blocks():
         spans[at : at + size] = times[source : source + size]
@@ -106,7 +85,7 @@ def timed_words(
             stop += 1
         left = spans[index - 1][1] if index else start
         right = max(spans[stop][0] if stop < len(words) else end, left)
-        step = (right - left) / (stop - index)
+        step = min((right - left) / (stop - index), MAX_UNTIMED_WORD_SECONDS)
         for offset in range(stop - index):
             spans[index + offset] = (left + offset * step, left + (offset + 1) * step)
         index = stop
@@ -164,7 +143,7 @@ def run(args: argparse.Namespace) -> int:
         texts = processor.decode(output.sequences, skip_special_tokens=True)
         aligned = processor.align_word_timestamps(texts, output.alignment_logits, mask, language=args.language)
         for text, row, seconds in zip(texts, aligned, (mask.sum(-1) * FRAME_SECONDS).tolist()):
-            words += timed_words(text, row["chunks"], clock, clock + seconds, args.language)
+            words += timed_words(text, row["chunks"], clock, clock + seconds)
             clock += seconds
         del output, batch, mask
         if device == "cuda":

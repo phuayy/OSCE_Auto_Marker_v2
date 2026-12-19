@@ -36,6 +36,8 @@ from typing import Any
 from transcription_script import (
     InsufficientMemory,
     add_common_arguments,
+    cached_model,
+    download_model,
     is_memory_exhaustion,
     report_progress,
     run_script,
@@ -107,24 +109,6 @@ def nemo_available() -> bool:
     import importlib.util
 
     return importlib.util.find_spec("nemo") is not None
-
-
-def download_model(model: str) -> str:
-    """Populate the HuggingFace cache with the checkpoint, then exit.
-
-    The backend calls this at startup so the first assessment does not stall
-    for a ~5 GB download. It deliberately does not construct the model: caching
-    the files is all that is needed, and instantiating a 2.5B-parameter SALM
-    would claim GPU memory the API process has no use for. NeMo's own
-    ``from_pretrained`` resolves the same cache, so the later run finds the
-    weights already on disk.
-    """
-    from huggingface_hub import snapshot_download
-
-    return snapshot_download(
-        repo_id=model,
-        token=os.getenv("HF_TOKEN") or os.getenv("WHISPERX_HF_TOKEN") or None,
-    )
 
 
 def resolve_device(requested: str) -> str:
@@ -782,6 +766,9 @@ def run(args: argparse.Namespace) -> int:
     duration = len(samples) / float(sample_rate or TARGET_SAMPLE_RATE)
     windows = plan_windows(duration, args.chunk_seconds, args.overlap_seconds)
 
+    # Fetched first, so a host that cannot get the weights says so and the
+    # memory check below knows their size.
+    cached_model(args.model)
     shortage = preflight_memory(args.model)
     if shortage is not None:
         raise InsufficientMemory(shortage)

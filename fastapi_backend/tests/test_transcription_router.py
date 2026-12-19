@@ -275,22 +275,26 @@ class PrefetchEngine(RecordingEngine):
         super().__init__()
         self.ready = ready
         self.prefetch_calls = 0
+        self.prefetched_options: dict | None = None
 
-    async def prefetch(self) -> PrefetchResult:
+    async def prefetch(self, options: dict | None = None) -> PrefetchResult:
         self.prefetch_calls += 1
+        self.prefetched_options = options
         if self.ready:
             return PrefetchResult(True, "cached")
         raise RuntimeError("the network is down")
 
 
-def test_startup_prefetches_the_selected_engine(tmp_path: Path) -> None:
-    router, _ = build_router(tmp_path, StubAppSettings(engine_id="recording"))
+def test_startup_prefetches_the_selected_engine_as_it_would_run(tmp_path: Path) -> None:
+    # With its saved options: an administrator may have chosen another checkpoint.
+    router, _ = build_router(tmp_path, StubAppSettings("recording", {"batchSize": 4}))
     engine = PrefetchEngine()
     router.engines["recording"] = engine
 
     asyncio.run(router.prefetch_selected_engine())
 
     assert engine.prefetch_calls == 1
+    assert engine.prefetched_options == engine.resolve_options({"batchSize": 4})
 
 
 def test_a_prefetch_failure_does_not_break_startup(tmp_path: Path) -> None:

@@ -159,12 +159,13 @@ function Sync-OsceEngineEnvironments {
         [string[]]$Engines = @()
     )
     foreach ($engine in $Engines) {
-        $project = Join-Path (Join-Path $RepoDir 'engines') $engine
-        if (-not (Test-Path -LiteralPath (Join-Path $project 'pyproject.toml'))) {
-            Write-OsceLog "Engine '$engine' is not part of this version; skipped." -Level 'WARN'
-            continue
-        }
         try {
+            # Inside the try: a name with a character no path may hold throws.
+            $project = Join-Path (Join-Path $RepoDir 'engines') $engine
+            if (-not (Test-Path -LiteralPath (Join-Path $project 'pyproject.toml'))) {
+                Write-OsceLog "Engine '$engine' is not part of this version; skipped." -Level 'WARN'
+                continue
+            }
             & (Get-OsceUvCommand) sync --frozen --project $project
             if ($LASTEXITCODE -ne 0) { throw "uv sync exited with $LASTEXITCODE" }
             Write-OsceLog "Engine environment ready: $engine"

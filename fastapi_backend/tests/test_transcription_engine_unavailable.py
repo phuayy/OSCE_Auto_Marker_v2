@@ -31,11 +31,16 @@ from app.core.exceptions import (
     TranscriptionResourceError,
 )
 from app.pipeline.transcription.base import EngineAvailability, TranscriptionRequest, TranscriptionResult
-from app.pipeline.transcription.subprocess_engine import EXIT_NOT_INSTALLED
+from app.pipeline.transcription.subprocess_engine import EXIT_DOWNLOAD_FAILED, EXIT_NOT_INSTALLED
 from app.services.job_queue_service import is_retryable_failure
 
 from tests.test_canary_engine import transcribe
-from tests.test_transcription_memory_failure import build_with_failure, canary_script, run_router
+from tests.test_transcription_memory_failure import (
+    ResourceStarvedEngine,
+    build_with_failure,
+    canary_script,
+    run_router,
+)
 from tests.test_transcription_router import RecordingEngine
 
 # The runner's message for the real failure, verbatim.
@@ -152,6 +157,37 @@ def test_the_built_in_engine_stands_in_when_the_configured_default_cannot_run(tm
     assert result.metadata["fallbackFrom"] == "not-installed"
 
 
+def test_the_built_in_engine_stands_in_when_the_configured_default_is_another_missing_engine(tmp_path: Path) -> None:
+    # Two optional engines, neither installed: one selected, one in
+    # TRANSCRIPTION_ENGINE. WhisperX can still do the work.
+    built_in = RecordingEngine()
+    router, _, session, audio_info = run_router(
+        tmp_path,
+        {"not-installed": NotInstalledEngine(), "also-missing": NotInstalledEngine(), "whisperx": built_in},
+        selected="not-installed",
+        default_engine_id="also-missing",
+    )
+
+    result = asyncio.run(router.transcribe(session, audio_info))
+
+    assert len(built_in.requests) == 1
+    assert result.metadata["fallbackFrom"] == "not-installed"
+
+
+def test_the_built_in_engine_stands_in_when_the_configured_default_runs_out_of_memory(tmp_path: Path) -> None:
+    built_in = RecordingEngine()
+    router, _, session, audio_info = run_router(
+        tmp_path,
+        {"not-installed": NotInstalledEngine(), "starved": ResourceStarvedEngine(), "whisperx": built_in},
+        selected="not-installed",
+        default_engine_id="starved",
+    )
+
+    asyncio.run(router.transcribe(session, audio_info))
+
+    assert len(built_in.requests) == 1
+
+
 def test_an_unavailable_fallback_surfaces_the_original_failure(tmp_path: Path) -> None:
     class AlsoMissing(NotInstalledEngine):
         descriptor = replace(NotInstalledEngine.descriptor, id="also-missing", label="Also Missing")
@@ -224,6 +260,16 @@ def test_the_not_installed_message_names_the_fix(tmp_path: Path) -> None:
     assert "Canary-Qwen 2.5B (canary-qwen)" in message
     assert "uv sync --group canary" in message
     assert "removes it" in message
+
+
+def test_weights_that_cannot_be_fetched_are_a_host_failure_too(tmp_path: Path) -> None:
+    engine, _, _ = build_with_failure(
+        tmp_path,
+        f"Canary-Qwen transcription failed with exit code {EXIT_DOWNLOAD_FAILED}.\nmodel-download-failed: offline",
+    )
+
+    with pytest.raises(TranscriptionEngineUnavailableError, match="could not be downloaded"):
+        transcribe(engine, tmp_path)
 
 
 def test_other_exit_codes_are_still_left_alone(tmp_path: Path) -> None:

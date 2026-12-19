@@ -383,6 +383,16 @@ def test_prefetch_downloads_the_configured_checkpoint(tmp_path: Path) -> None:
     assert result.ready is True
 
 
+def test_prefetch_downloads_the_checkpoint_a_run_would_use(tmp_path: Path) -> None:
+    engine, _, _ = build(tmp_path)
+    engine.runner = PrefetchRunner()
+
+    asyncio.run(engine.prefetch(engine.resolve_options({"model": "org/other-checkpoint"})))
+
+    args, _ = engine.runner.download_call()
+    assert args[args.index("--model") + 1] == "org/other-checkpoint"
+
+
 def test_prefetch_is_skipped_when_nemo_is_missing(tmp_path: Path) -> None:
     # Nothing to download into: the settings screen already reports why.
     engine, _, _ = build(tmp_path)

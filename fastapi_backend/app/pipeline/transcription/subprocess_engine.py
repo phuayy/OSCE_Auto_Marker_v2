@@ -95,6 +95,8 @@ _EXIT_CODE_PATTERN = re.compile(r"failed with exit code (-?\d+)")
 # the run still reaches here — and must read as "not installed" rather than as
 # a failure worth three retries.
 EXIT_NOT_INSTALLED = 3
+# ...and with this when the weights are neither cached nor downloadable.
+EXIT_DOWNLOAD_FAILED = 4
 
 # How long an availability answer is reused. Long enough that polling the
 # settings screen does not start an interpreter per request, short enough that
@@ -279,7 +281,7 @@ class SubprocessEngine(TranscriptionEngine):
             return EngineAvailability(True)
         return EngineAvailability(False, self.not_installed_reason)
 
-    async def prefetch(self) -> PrefetchResult:
+    async def prefetch(self, options: dict[str, Any] | None = None) -> PrefetchResult:
         """Cache the checkpoint before anyone asks for a transcript.
 
         Only downloads — the model is never constructed here, so startup claims
@@ -289,7 +291,7 @@ class SubprocessEngine(TranscriptionEngine):
         availability = await self.availability()
         if not availability.available:
             return PrefetchResult(False, availability.reason)
-        model = str(self.default_options()["model"])
+        model = str((options or self.default_options())["model"])
         try:
             result = await self.runner.run(
                 self.python_bin,
@@ -396,6 +398,12 @@ class SubprocessEngine(TranscriptionEngine):
                 raise TranscriptionResourceError(memory_failure_message(model, str(error))) from error
             if subprocess_exit_code(str(error)) == EXIT_NOT_INSTALLED or self._interpreter_missing():
                 raise TranscriptionEngineUnavailableError(self._not_installed_message()) from error
+            if subprocess_exit_code(str(error)) == EXIT_DOWNLOAD_FAILED:
+                raise TranscriptionEngineUnavailableError(
+                    f"{self.descriptor.label} cannot run in this deployment: its weights ({model}) are not on "
+                    "this machine and could not be downloaded. Connect it to the internet once, or select "
+                    "another engine in Settings."
+                ) from error
             crash_reason = native_crash_reason(str(error))
             if crash_reason is not None:
                 raise TranscriptionResourceError(native_crash_message(model, crash_reason)) from error
