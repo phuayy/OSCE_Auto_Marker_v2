@@ -46,6 +46,12 @@ function Get-OsceHostConfig {
     if (-not ($config.PSObject.Properties.Name -contains 'uvGroups')) {
         $config | Add-Member -NotePropertyName 'uvGroups' -NotePropertyValue @()
     }
+    # Canary-Qwen and its uv group are gone; a host that still lists it must not
+    # fail every sync on "group `canary` is not defined".
+    if ($config.uvGroups -contains 'canary') {
+        Write-Warning "uvGroups still lists 'canary', an engine this app no longer has. Ignoring it; remove it from $Path."
+        $config.uvGroups = @($config.uvGroups | Where-Object { $_ -ne 'canary' })
+    }
     if (-not ($config.PSObject.Properties.Name -contains 'engines')) {
         $config | Add-Member -NotePropertyName 'engines' -NotePropertyValue @()
     }

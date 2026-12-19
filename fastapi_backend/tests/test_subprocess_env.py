@@ -54,8 +54,8 @@ def test_nvidia_api_key_is_not_inherited_by_the_nvidia_prefix(monkeypatch) -> No
 
 def test_os_account_identity_is_inherited(monkeypatch) -> None:
     """Not a credential — the OS username `getpass.getuser()` falls back to
-    reading. Withheld, a dependency's import-time getpass call (NeMo's
-    torch.compile-touching import chain, asking Inductor for a cache dir)
+    reading. Withheld, a dependency's import-time getpass call (torch.compile
+    asking Inductor for a cache dir)
     hits the Windows-only absence of the `pwd` module instead of a clean
     username lookup."""
     monkeypatch.setenv("USERNAME", "tester")

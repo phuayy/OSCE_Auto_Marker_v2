@@ -2,7 +2,7 @@
 
 The three scorers read speaker-tagged dialogue: content scoring credits the
 *student's* questions, and communication scoring reads the turn structure. An
-engine that returns plain text (Canary-Qwen and most non-Whisper systems) would
+engine that returns text alone (Cohere Transcribe and most non-Whisper systems) would
 therefore hand the scorers a transcript in which nobody can be told apart, so
 the router runs a standalone pyannote pass and merges its speaker turns onto
 the engine's segments here.

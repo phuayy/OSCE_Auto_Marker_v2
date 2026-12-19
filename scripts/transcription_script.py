@@ -45,10 +45,6 @@ class WeightsUnavailable(RuntimeError):
     """The checkpoint is not cached here and could not be downloaded."""
 
 
-class InsufficientMemory(RuntimeError):
-    """The checkpoint could not be loaded on this machine, on any device."""
-
-
 def _exception_chain(error: BaseException, limit: int = 20) -> list[BaseException]:
     """``error`` and everything it was raised from or during, oldest last.
 
@@ -87,13 +83,9 @@ def is_memory_exhaustion(error: BaseException) -> bool:
     numbers that carry no wording at all (WinError 1455, ENOMEM).
 
     The whole chain is checked, not just the exception in hand, because the
-    wording is routinely thrown away by the layer above. NeMo catches the
-    ``MemoryError`` raised while reading the Qwen vocabulary and re-raises
-    ``ValueError: Unable to instantiate HuggingFace AUTOTOKENIZER for
-    Qwen/Qwen3-1.7B. Exception:`` — with an empty tail, because ``MemoryError``
-    carries no message. Reading only that summary, the script concluded the
-    checkpoint was broken and re-raised, losing both the diagnosis and the
-    non-retryable exit code.
+    wording is routinely thrown away by the layer above: a toolkit catches the
+    ``MemoryError`` and raises its own ``ValueError`` with an empty tail, because
+    ``MemoryError`` carries no message.
     """
     return any(_is_memory_exhaustion_directly(link) for link in _exception_chain(error))
 
@@ -175,11 +167,6 @@ def run_script(
             return EXIT_DOWNLOAD_FAILED
     try:
         return transcribe(args)
-    except InsufficientMemory as error:
-        # One line, one token, no traceback: the engine turns this into a typed
-        # failure the queue will not waste attempts re-running.
-        print(f"{INSUFFICIENT_MEMORY_TOKEN} {error}", file=sys.stderr, flush=True)
-        return EXIT_INSUFFICIENT_MEMORY
     except WeightsUnavailable as error:
         print(f"model-download-failed: {error}", file=sys.stderr, flush=True)
         return EXIT_DOWNLOAD_FAILED
@@ -190,8 +177,7 @@ def run_script(
             # A half-built environment passes the probe and stops here.
             print(f"{install_hint}\n{type(error).__name__}: {error}", file=sys.stderr, flush=True)
             return EXIT_NOT_INSTALLED
-        # Exhaustion outside the load — a decode window, or an allocation the
-        # toolkit makes on its own — reads the same to the operator and is just
-        # as permanent on this host.
+        # One line, one token, no traceback: the engine turns this into a typed
+        # failure the queue will not waste attempts re-running.
         print(f"{INSUFFICIENT_MEMORY_TOKEN} {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         return EXIT_INSUFFICIENT_MEMORY

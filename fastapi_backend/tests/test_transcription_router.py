@@ -141,9 +141,9 @@ def test_no_stored_selection_uses_the_deployment_default(tmp_path: Path) -> None
 
 
 def test_the_deployment_default_is_configurable(tmp_path: Path) -> None:
-    router, _ = build_router(tmp_path, StubAppSettings(), transcription_engine="canary-qwen")
+    router, _ = build_router(tmp_path, StubAppSettings(), transcription_engine="cohere-transcribe")
 
-    assert router.default_engine_id() == "canary-qwen"
+    assert router.default_engine_id() == "cohere-transcribe"
 
 
 def test_an_unconfigurable_default_falls_back_to_whisperx(tmp_path: Path) -> None:
@@ -231,19 +231,19 @@ def test_a_diarized_result_raises_no_warning(tmp_path: Path) -> None:
 
 
 def test_describe_lists_every_engine_with_its_availability(tmp_path: Path) -> None:
-    router, _ = build_router(tmp_path, StubAppSettings(engine_id="canary-qwen"))
+    router, _ = build_router(tmp_path, StubAppSettings(engine_id="cohere-transcribe"))
 
     async def unavailable() -> EngineAvailability:
         return EngineAvailability(False, "not installed")
 
-    router.engines["canary-qwen"].availability = unavailable  # type: ignore[method-assign]
+    router.engines["cohere-transcribe"].availability = unavailable  # type: ignore[method-assign]
     description = asyncio.run(router.describe())
 
     engines = {engine["id"]: engine for engine in description["engines"]}
     assert set(engines) == set(registry.engine_ids())
-    assert engines["canary-qwen"]["availability"] == {"available": False, "reason": "not installed"}
+    assert engines["cohere-transcribe"]["availability"] == {"available": False, "reason": "not installed"}
     assert engines["whisperx"]["defaults"]["model"]
-    assert description["selected"]["engineId"] == "canary-qwen"
+    assert description["selected"]["engineId"] == "cohere-transcribe"
     assert description["defaultEngineId"] == "whisperx"
 
 

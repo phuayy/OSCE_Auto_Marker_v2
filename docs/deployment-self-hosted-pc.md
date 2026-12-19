@@ -22,7 +22,7 @@ mapping in §2 says what we use instead and why, with a pointer to the code.
 | Question | Decision | Why (evidence in §3–§4) |
 |---|---|---|
 | Package the project for GitHub Packages / PyPI? | **No.** | `pyproject.toml` sets `[tool.uv] package = false` — this is an application, not a library; nothing imports it. `uv.lock` already pins byte-identical wheels, so the *source at a commit* plus `uv sync --frozen` **is** the reproducible package. |
-| Docker image in GHCR? | **Not for the Windows GPU host** (kept as a later option for an Ubuntu host). | CUDA torch 2.8 cu128 + WhisperX (+ optional NeMo) makes a ~9–10 GB image; Docker Desktop starts only at user login; WSL2 caps memory at 50 % of RAM by default while Canary-Qwen needs ~12 GB of host commit (`pyproject.toml` canary note); bind-mounting a Windows `STORAGE_ROOT` into a Linux container goes through 9P, slow for 2 GB videos; and every Windows-specific runtime path (Selector loop, Canary dtype handling) is proven natively, not in a container. |
+| Docker image in GHCR? | **Not for the Windows GPU host** (kept as a later option for an Ubuntu host). | CUDA torch 2.8 cu128 + WhisperX makes a ~9–10 GB image; Docker Desktop starts only at user login; WSL2 caps memory at 50 % of RAM by default; bind-mounting a Windows `STORAGE_ROOT` into a Linux container goes through 9P, slow for 2 GB videos; and every Windows-specific runtime path (such as the Selector loop) is proven natively, not in a container. |
 | What *is* the deployable artefact? | **A GitHub Release per green `main` commit**: `osce-marker-dist.zip` (the Vite build), `release.json` (commit, Alembic heads, `uv.lock` hash, …), `SHA256SUMS.txt`. | The frontend build is the only compiled output. Shipping it means the host needs no Node toolchain, and the host's `dist/` is byte-identical to what CI tested. |
 | How does the host get it? | **Pull model.** An operator (or a scheduled task) runs `deploy/windows/Deploy-Release.ps1 -Tag <tag>` on the host. | The handover runbook §42 recommends pull over push for a home/office PC: no inbound admin port, no CI credential that can reach the LAN. |
 | How is the process supervised? | **Windows services via WinSW** running `.venv\Scripts\python.exe` directly (no `uv` at runtime) — see the Hatchet rows below for the two-service split. `cloudflared` as its own native service. | Runs without a login, restarts on failure, graceful stop (Ctrl+C → uvicorn's 10 s graceful shutdown), log rotation. |
@@ -116,7 +116,7 @@ for the production overlay).
 `.env` is loaded into `os.environ` at import (`core/config.py:12–35`), and
 the subprocess allowlist forwards every `HF_*`, `TORCH_*`, `CUDA_*` variable
 (`app/core/subprocess_env.py`). So `HF_HOME=D:\osce\data\cache\hf` in `.env`
-reaches WhisperX/Canary even when the service runs as an account with no
+reaches WhisperX/Cohere even when the service runs as an account with no
 interactive profile.
 
 ### 3.7 RISK (accepted, monitored) — Cloudflare terms on video
@@ -141,7 +141,7 @@ Internet ──HTTPS──> Cloudflare edge (TLS, cache rules, optional Access)
  │    └─ enqueues jobs (API role: migrations check, recovery, redispatch)       │
  │ OsceMarkerWorker (WinSW): .venv\Scripts\python.exe scripts\run_hatchet_worker.py │
  │    └─ runs every job, GPU_SLOTS lease; subprocesses: ffmpeg, WhisperX /      │
- │       Canary, scorers (LLM over HTTPS)                                       │
+ │       Cohere, scorers (LLM over HTTPS)                                       │
  │ WSL2 Ubuntu ─ Docker Engine ─ hatchet-lite (127.0.0.1:7077/8888)             │
  │                              └ hatchet-postgres (127.0.0.1:5433)             │
  │ PostgreSQL 17 native service (app DB, localhost only)                        │
@@ -158,7 +158,7 @@ D:\osce\app\                 git checkout (detached at the deployed commit) + .v
 D:\osce\releases\<tag>\      downloaded assets + unpacked dist\
 D:\osce\current-dist         junction -> releases\<tag>\dist   (FRONTEND_DIST_DIR)
 D:\osce\data\storage\        STORAGE_ROOT (videos, transcripts, scores, SQLite if used)
-D:\osce\data\cache\hf\       HF_HOME (WhisperX / pyannote / Canary weights)
+D:\osce\data\cache\hf\       HF_HOME (WhisperX / pyannote / Cohere weights)
 D:\osce\state\               deploy-state.json, deployments.jsonl
 E:\osce-backups\             db\ + storage\ mirror (a different physical disk)
 ```
@@ -209,8 +209,9 @@ switches it to the named tunnel with no reinstall.
    needed on the host. `gh auth login` with a fine-grained token scoped to
    *read* contents/releases of this repo only.
 5. **Checkout:** `git clone <repo> D:\osce\app`; `uv sync --frozen --no-dev`
-   (add `--group canary` **and record `"canary"` in `uvGroups`** if that engine
-   is used — CLAUDE.md "A `uv sync` is exact, not additive").
+   (for the optional Cohere Transcribe engine also
+   `uv sync --frozen --project engines/cohere-transcribe`, **and record
+   `"cohere-transcribe"` in `engines`** so every deploy keeps it).
 6. **`.env`:** start from `.env.example`, overlay
    `deploy/windows/production.env.example`; generate `AUTH_SECRET` and
    `CREDENTIAL_ENCRYPTION_KEY`, store both in the password manager too (§8).

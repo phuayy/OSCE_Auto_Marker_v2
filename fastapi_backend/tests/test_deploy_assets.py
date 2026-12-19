@@ -12,6 +12,7 @@ Run: cd fastapi_backend && uv run --no-sync pytest tests/test_deploy_assets.py -
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -668,6 +669,25 @@ def test_an_engine_that_cannot_be_installed_never_fails_the_deploy(tmp_path: Pat
     assert [line.split("engines")[-1].strip("\\ \"") for line in calls.read_text().splitlines()] == ["broken", "good"]
     assert "'broken' could not be installed" in result.stdout
     assert "'from-a-newer-version' is not part of this version" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="Windows PowerShell only")
+def test_a_host_that_still_lists_the_canary_group_can_be_deployed(tmp_path: Path) -> None:
+    # The group is gone, and "uv sync --group canary" would fail every deploy.
+    config = json.loads((DEPLOY_WINDOWS / "host.config.example.json").read_text(encoding="utf-8"))
+    path = tmp_path / "host.config.json"
+    path.write_text(json.dumps({**config, "uvGroups": ["canary", "debug"]}), encoding="utf-8")
+    command = f"Import-Module '{DEPLOY_WINDOWS / 'OsceDeploy.psm1'}'; (Get-OsceHostConfig -Path '{path}').uvGroups"
+
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "debug" and "\ncanary" not in result.stdout
 
 
 @pytest.mark.parametrize("script", ["Deploy-Release.ps1", "Rollback-Release.ps1"])

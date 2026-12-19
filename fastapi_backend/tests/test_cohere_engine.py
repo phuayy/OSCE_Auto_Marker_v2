@@ -1,8 +1,8 @@
 """The Cohere Transcribe engine: what it adds to ``SubprocessEngine``.
 
-It is the first engine with an environment of its own and the first whose
-script times every word, so those two are what is checked here. The shared
-behaviour is covered through Canary-Qwen's suites.
+It has an environment of its own and its script times every word, so those two
+are what is checked here. The shared behaviour is covered in
+``test_subprocess_engine``.
 """
 from __future__ import annotations
 

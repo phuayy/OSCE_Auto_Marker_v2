@@ -34,7 +34,7 @@ flowchart TD
     EXPORT["Clip export job<br/>plan identity, atomic MP4s, checkpoints"]
     CHILD["Child sessions + assessment jobs"]
     AUDIO["ffmpeg audio extraction"]
-    ASR["WhisperX / Canary transcription"]
+    ASR["WhisperX / Cohere transcription"]
     TX["Normalize transcript<br/>empty-speech gate, hallucination/corpus checks"]
     PRE["Optional LLM cleanup<br/>failure keeps original transcript"]
     AP["Audio professionalism"]
@@ -201,7 +201,7 @@ operations. No database schema change is required by this PR.
 | --- | --- | --- |
 | High | Artifact storage and the database are separate durability domains. Metadata cannot reconstruct a lost source video or rubric. | Back up and restore-test both; ensure API and worker see the same artifact storage. Do not garbage-collect files still referenced by sessions/jobs. |
 | High | Name locks and transaction guards were exercised with SQLite, not a live PostgreSQL deployment. Real GCS resumable CORS/header behavior and Hatchet retries were substituted in tests. | Run the deployment matrix with PostgreSQL, GCS and Hatchet before rolling out to those configurations. |
-| High | GPU memory pressure, WhisperX/Canary downloads, ffmpeg behavior on Windows, and vendor streaming/rate limits depend on actual hardware and credentials. | Run one standard video and one multi-clip recording on the target worker, then interrupt/restart the worker during transcription/export and verify resume behavior. |
+| High | GPU memory pressure, WhisperX/Cohere downloads, ffmpeg behavior on Windows, and vendor streaming/rate limits depend on actual hardware and credentials. | Run one standard video and one multi-clip recording on the target worker, then interrupt/restart the worker during transcription/export and verify resume behavior. |
 | Medium | Cached transcript validity is not equivalent to existence. Malformed legacy files may require an explicit full rerun. | Validate cached transcript schema and source/config identity; do not reuse results after changing the source/rubric/model without invalidating the relevant cache. |
 | ~~Medium~~ **Fixed** | Some tests left SQLAlchemy/aiosqlite resources alive across separate `asyncio.run()` loops, producing connection-finalizer warnings at teardown. | Fixed in `tests/conftest.py`: an autouse fixture wraps `OrmDatabase.__init__` for the duration of each test and disposes every engine the test created, so the discipline holds for tests not yet written rather than being remembered file by file. The suite now ends with no unraisable-exception warnings. |
 | Medium | The frontend remains a large component and the production bundle exceeds Vite's 500 KB warning threshold. | Extract settings, clip workspace and results views behind stable interfaces; use route-level lazy loading and measure bundle/interaction changes. Request deduplication alone does not solve rendering cost. |

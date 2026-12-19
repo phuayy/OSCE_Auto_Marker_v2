@@ -14,7 +14,6 @@ from app.core.process import CommandRunner
 from app.pipeline.media import MediaPipeline
 from app.pipeline.transcription import whisperx_engine
 from app.pipeline.transcription.base import EngineDescriptor, TranscriptionEngine
-from app.pipeline.transcription.canary_qwen_engine import CanaryQwenEngine
 from app.pipeline.transcription.cohere_transcribe_engine import CohereTranscribeEngine
 from app.pipeline.transcription.diarization import PyannoteDiarizer
 from app.pipeline.transcription.subprocess_engine import SubprocessEngine
@@ -64,7 +63,7 @@ def _subprocess_factory(engine: type[SubprocessEngine]) -> EngineFactory:
 
 
 # Ordered: the UI lists engines in this order, most-supported first.
-SUBPROCESS_ENGINES: tuple[type[SubprocessEngine], ...] = (CanaryQwenEngine, CohereTranscribeEngine)
+SUBPROCESS_ENGINES: tuple[type[SubprocessEngine], ...] = (CohereTranscribeEngine,)
 
 ENGINE_FACTORIES: dict[str, EngineFactory] = {
     whisperx_engine.ENGINE_ID: _build_whisperx,

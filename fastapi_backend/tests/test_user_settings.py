@@ -75,9 +75,9 @@ def test_an_override_layers_over_the_deployment_default_without_changing_it(tmp_
     first, second = _account(users, "marker-1"), _account(users, "marker-2")
     asyncio.run(preferences.app_settings.set_values({"transcriptionEngine": "whisperx"}))
 
-    asyncio.run(preferences.set_overrides(first, {"transcriptionEngine": "canary-qwen"}))
+    asyncio.run(preferences.set_overrides(first, {"transcriptionEngine": "cohere-transcribe"}))
 
-    assert asyncio.run(preferences.effective_for(first))["transcriptionEngine"] == "canary-qwen"
+    assert asyncio.run(preferences.effective_for(first))["transcriptionEngine"] == "cohere-transcribe"
     assert asyncio.run(preferences.defaults())["transcriptionEngine"] == "whisperx"
     # A second account, with no override of its own, still sees the deployment default.
     assert asyncio.run(preferences.effective_for(second))["transcriptionEngine"] == "whisperx"
@@ -86,8 +86,8 @@ def test_an_override_layers_over_the_deployment_default_without_changing_it(tmp_
 def test_clearing_an_override_reverts_to_the_deployment_default(tmp_path: Path) -> None:
     preferences, users = _build(tmp_path)
     marker = _account(users, "marker-1")
-    asyncio.run(preferences.set_overrides(marker, {"transcriptionEngine": "canary-qwen"}))
-    assert asyncio.run(preferences.effective_for(marker))["transcriptionEngine"] == "canary-qwen"
+    asyncio.run(preferences.set_overrides(marker, {"transcriptionEngine": "cohere-transcribe"}))
+    assert asyncio.run(preferences.effective_for(marker))["transcriptionEngine"] == "cohere-transcribe"
 
     asyncio.run(preferences.clear_override(marker, "transcriptionEngine"))
 
@@ -111,7 +111,7 @@ def test_a_deployment_scoped_stray_in_the_overrides_table_is_ignored(tmp_path: P
 def test_forget_clears_every_override(tmp_path: Path) -> None:
     preferences, users = _build(tmp_path)
     marker = _account(users, "marker-1")
-    asyncio.run(preferences.set_overrides(marker, {"transcriptionEngine": "canary-qwen", "llmMarkingMode": "panel"}))
+    asyncio.run(preferences.set_overrides(marker, {"transcriptionEngine": "cohere-transcribe", "llmMarkingMode": "panel"}))
 
     asyncio.run(preferences.forget(marker))
 
@@ -152,10 +152,10 @@ def test_two_markers_change_only_their_own_transcription_engine(tmp_path: Path) 
     second_token = _second_marker_token(client, admin_token)
 
     saved = client.patch(
-        "/api/settings", json={"transcriptionEngine": "canary-qwen"}, headers=_headers(first_token)
+        "/api/settings", json={"transcriptionEngine": "cohere-transcribe"}, headers=_headers(first_token)
     )
     assert saved.status_code == 200, saved.text
-    assert saved.json()["settings"]["transcriptionEngine"] == "canary-qwen"
+    assert saved.json()["settings"]["transcriptionEngine"] == "cohere-transcribe"
 
     # The second marker's own read is untouched by the first marker's save.
     second_view = client.get("/api/settings", headers=_headers(second_token)).json()
@@ -163,8 +163,8 @@ def test_two_markers_change_only_their_own_transcription_engine(tmp_path: Path) 
     assert second_view["overrides"] == {}
 
     first_view = client.get("/api/settings", headers=_headers(first_token)).json()
-    assert first_view["settings"]["transcriptionEngine"] == "canary-qwen"
-    assert first_view["overrides"] == {"transcriptionEngine": "canary-qwen"}
+    assert first_view["settings"]["transcriptionEngine"] == "cohere-transcribe"
+    assert first_view["overrides"] == {"transcriptionEngine": "cohere-transcribe"}
     assert first_view["userScopedKeys"] == sorted(USER_SCOPED_KEYS)
 
 
@@ -174,7 +174,7 @@ def test_clearing_a_setting_reverts_to_the_deployment_default_over_http(tmp_path
     _activate_marker(client, admin_token, MARKER_EMAIL)
     marker_token = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
 
-    client.patch("/api/settings", json={"transcriptionEngine": "canary-qwen"}, headers=_headers(marker_token))
+    client.patch("/api/settings", json={"transcriptionEngine": "cohere-transcribe"}, headers=_headers(marker_token))
     cleared = client.delete("/api/settings/transcriptionEngine", headers=_headers(marker_token))
 
     assert cleared.status_code == 200, cleared.text
@@ -211,7 +211,7 @@ def test_a_marker_cannot_write_deployment_settings(tmp_path: Path) -> None:
     marker_token = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
 
     forbidden = client.patch(
-        "/api/admin/settings", json={"transcriptionEngine": "canary-qwen"}, headers=_headers(marker_token)
+        "/api/admin/settings", json={"transcriptionEngine": "cohere-transcribe"}, headers=_headers(marker_token)
     )
     assert forbidden.status_code == 403, forbidden.text
 
@@ -222,14 +222,14 @@ def test_an_admins_deployment_default_edit_does_not_touch_a_markers_override(tmp
     _activate_marker(client, admin_token, MARKER_EMAIL)
     marker_token = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
 
-    client.patch("/api/settings", json={"transcriptionEngine": "canary-qwen"}, headers=_headers(marker_token))
+    client.patch("/api/settings", json={"transcriptionEngine": "cohere-transcribe"}, headers=_headers(marker_token))
     admin_set = client.patch(
         "/api/admin/settings", json={"transcriptionEngine": "whisperx"}, headers=_headers(admin_token)
     )
     assert admin_set.status_code == 200, admin_set.text
 
     marker_view = client.get("/api/settings", headers=_headers(marker_token)).json()
-    assert marker_view["settings"]["transcriptionEngine"] == "canary-qwen"  # the marker's own override survives
+    assert marker_view["settings"]["transcriptionEngine"] == "cohere-transcribe"  # the marker's own override survives
     assert marker_view["defaults"]["transcriptionEngine"] == "whisperx"  # and now reflects the admin's change
 
     # An account with no override of its own picks up the new default.
@@ -242,7 +242,7 @@ def test_deleting_an_account_takes_its_overrides_with_it(tmp_path: Path) -> None
     admin_token = _token(client)
     marker = _activate_marker(client, admin_token, MARKER_EMAIL)
     marker_token = _token(client, MARKER_EMAIL, GOOD_PASSWORD)
-    client.patch("/api/settings", json={"transcriptionEngine": "canary-qwen"}, headers=_headers(marker_token))
+    client.patch("/api/settings", json={"transcriptionEngine": "cohere-transcribe"}, headers=_headers(marker_token))
 
     container = client.app.state.container
     assert asyncio.run(container.user_settings.overrides_for(marker["id"])) != {}

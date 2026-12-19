@@ -10,7 +10,7 @@ another model.
 |---|---|---|
 | `cohere-transcribe` | Cohere Transcribe 2.0 | Its `transformers` needs a `huggingface-hub` release that WhisperX excludes |
 
-WhisperX and the optional Canary-Qwen engine use the backend's own environment.
+WhisperX, the default engine, uses the backend's own environment.
 
 ## Install one
 
@@ -25,7 +25,10 @@ Settings → Transcription. Until then a run that selects it goes to WhisperX an
 says so on the session.
 
 Run the same command after an update that changes `uv.lock`. A plain `uv sync`
-for the backend never touches these environments. To use an interpreter from
+for the backend never touches these environments. The deployments do it for
+you once the engine is named: `setup.sh --cohere` (Google Cloud),
+`build_portable.py --cohere` (portable bundle), `engines` in `host.config.json`
+(Windows server). To use an interpreter from
 somewhere else, set `COHERE_PYTHON_BIN`.
 
 ## Add a model

@@ -75,7 +75,7 @@ _MEMORY_ERROR_SIGNATURES = (
 #
 # The access violation is the one this table was written for: with the commit
 # limit exhausted, torch's CPU allocator writes to a buffer Windows never gave
-# it, inside ``torch.nn.Linear.__init__`` while the Conformer encoder is being
+# it, inside ``torch.nn.Linear.__init__`` while a model is being
 # built. It is fatal, it is silent, and it is identical on every attempt.
 FATAL_EXIT_CODES = {
     3221225477: "0xC0000005 access violation",

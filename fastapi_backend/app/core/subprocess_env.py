@@ -24,8 +24,8 @@ routing/credential env builders, and each engine's own ``python_env()``.
 No credential is ever inherited, whichever list would admit it. A credential
 reaches the subprocess that needs it from the caller that resolved it: an LLM
 key through ``credential_env_for``, the HuggingFace token through
-``PyannoteDiarizer.python_env`` (diarisation, Canary transcription and
-prefetch) and WhisperX's ``--hf_token``.
+``PyannoteDiarizer.python_env`` (diarisation, and any speech engine whose
+weights are gated) and WhisperX's ``--hf_token``.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ INHERITED_NAMES: frozenset[str] = frozenset(
         # these (in this order) before falling back to the POSIX-only `pwd`
         # module — a fallback that does not exist on Windows. Nothing in this
         # codebase calls getpass directly; a dependency's import-time code
-        # does (NeMo's transformer_encoder pulls in torch.compile, which asks
+        # does (a toolkit that pulls in torch.compile, which asks
         # Inductor for its cache dir, which calls getpass.getuser() to name
         # it). Withholding these vars turns "the account has no username set"
         # into "ModuleNotFoundError: No module named 'pwd'" on Windows, for a

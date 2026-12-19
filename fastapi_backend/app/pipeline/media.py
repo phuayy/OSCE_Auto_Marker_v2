@@ -283,8 +283,8 @@ class MediaPipeline:
                     "text": text,
                 }
                 # Carried through so hallucination screening can use the
-                # decoder's own confidence. Engines that report none (Canary-
-                # Qwen) simply omit the field and are screened on text alone.
+                # decoder's own confidence. Engines that report none (Cohere
+                # Transcribe) omit the field and are screened on text alone.
                 avg_logprob = raw_segment.get("avg_logprob")
                 if isinstance(avg_logprob, (int, float)) and not isinstance(avg_logprob, bool):
                     segment["avgLogprob"] = float(avg_logprob)
@@ -1843,7 +1843,7 @@ class MediaPipeline:
     async def prepare_transcription_wav(self, audio_info: dict[str, Any], filters: str | None = None) -> Path:
         """Derive the dedicated ASR input WAV (16 kHz mono, filtered).
 
-        Shared by every engine: WhisperX, Canary-Qwen and the standalone
+        Shared by every engine: WhisperX, Cohere Transcribe and the standalone
         diarisation pass all want 16 kHz mono, and deriving it once per session
         means a second engine never re-transcodes the same audio.
 

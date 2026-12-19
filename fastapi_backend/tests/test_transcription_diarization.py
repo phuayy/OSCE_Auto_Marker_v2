@@ -193,7 +193,7 @@ def stub_script_root(tmp_path: Path) -> Path:
     """
     scripts_dir = tmp_path / "scripts"
     scripts_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("pyannote_diarize.py", "canary_qwen_transcribe.py"):
+    for name in ("pyannote_diarize.py", "plain_text_transcribe.py", "cohere_transcribe.py"):
         (scripts_dir / name).write_text("# test stub", encoding="utf-8")
     return tmp_path
 

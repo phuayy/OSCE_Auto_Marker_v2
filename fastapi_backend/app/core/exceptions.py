@@ -57,10 +57,9 @@ class TranscriptionResourceError(AppError):
 class TranscriptionEngineUnavailableError(AppError):
     """The selected transcription engine cannot run in this deployment at all.
 
-    Raised when the engine's own availability probe says no — its optional
-    dependency group is not installed (``uv sync`` without ``--group canary``
-    removes NeMo, because a uv sync is exact rather than additive), its
-    subprocess script is missing, or its binary is not configured. Unlike
+    Raised when the engine's own availability probe says no — its own
+    environment (``engines/<name>``) was never installed, its subprocess script
+    is missing, or its binary is not configured. Unlike
     :class:`TranscriptionResourceError` this has nothing to do with the host's
     memory: the engine is simply not here, and it will be just as absent on the
     next attempt, so it is a 503 that is **not retryable**. The message carries

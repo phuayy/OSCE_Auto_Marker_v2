@@ -13,13 +13,12 @@ Two rules keep a bad selection from costing a run:
 * stored options that no longer validate are dropped rather than failing the
   run — the engine's own defaults are always a valid configuration;
 * an engine that cannot run on this host at all — a checkpoint too large for
-  the machine's memory, or an optional dependency group that is not installed
+  the machine's memory, or an environment that is not installed
   here — hands the run to the default engine once, loudly, rather than failing
   a session over a machine the recording had nothing to do with. The
   "not installed" case is asked *before* the engine runs, from the same
-  availability probe the settings screen reads, so a stored selection that a
-  ``uv sync`` without ``--group canary`` has since made unrunnable never costs
-  a job its retry budget spawning an interpreter that exits immediately.
+  availability probe the settings screen reads, so a stored selection
+  this machine can no longer run never costs a job its retry budget spawning an interpreter that exits immediately.
 """
 from __future__ import annotations
 
@@ -59,7 +58,7 @@ class TranscriptionRouter:
         self.events = events
         self.preferences = preferences
         self.engines: dict[str, TranscriptionEngine] = registry.build_all(dependencies)
-        # Every engine loads a model into the accelerator (WhisperX, Canary,
+        # Every engine loads a model into the accelerator (WhisperX, Cohere,
         # and the pyannote pass behind either), so the lease is taken here,
         # once, around whichever engine runs — engines stay lease-unaware.
         # Falls back to the media pipeline's lease so the two GPU consumers in

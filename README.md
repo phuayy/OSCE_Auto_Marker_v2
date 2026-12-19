@@ -15,7 +15,7 @@ Examiners record OSCE stations (one student, or a long multi-student video). The
 
 1. **Ingests** the video plus the station's case-study PDF (which embeds the marking rubric as an "Analytical Checklist" section).
 2. **Splits** long multi-student recordings into one clip per student — by **bell detection** (audio) or **human detection** (RT-DETR computer vision, tuned per camera angle by an **occupancy preset**).
-3. **Transcribes** each clip with a pluggable engine — **WhisperX** (default, word-level timestamps + speaker diarisation) **NVIDIA Canary-Qwen 2.5B** (optional, no word timestamps) or **Cohere Transcribe 2.0** (optional, word-level timestamps) — chosen in Settings.
+3. **Transcribes** each clip with a pluggable engine — **WhisperX** (default, word-level timestamps + speaker diarisation) or **Cohere Transcribe 2.0** (optional, word-level timestamps) — chosen in Settings.
 4. **Corrects** the transcript against an operator-maintained clinical term corpus (orthographic + phonetic matching) and screens it for ASR hallucinations.
 5. **Scores** the transcript with three AI branches:
    - **Content** — an LLM marks the transcript against the case-study checklist (yes/no per criterion, critical criteria, pass/fail). Marked by **one model** or by a **panel** of models with adjudicated disputes (operator's choice).
@@ -36,7 +36,7 @@ The end product: an examiner uploads a video, walks away, and comes back to a pe
 | Frontend | React 18 + Vite, Tailwind CSS, shadcn/ui patterns, plain JS (hash routing, no react-router). Code-split into a dashboard entry chunk and a lazily-loaded session workspace, settings pages, and analytics page |
 | Backend | FastAPI (Python 3.12), uvicorn, SQLAlchemy async |
 | Databases | SQLAlchemy async ORM throughout — sessions, assessments, rubrics, videos, provider credentials and the job queue on one engine, with Alembic as the single schema source. SQLite by default, PostgreSQL optional |
-| Transcription | Pluggable engines behind a router: **WhisperX** CLI (default, diarises; large-v3, CUDA float16 or CPU int8) **NVIDIA Canary-Qwen 2.5B** (optional, NeMo, text-only) or **Cohere Transcribe 2.0** (optional, own environment in `engines/`), both with a separate pyannote diarisation pass — subprocess either way |
+| Transcription | Pluggable engines behind a router: **WhisperX** CLI (default, diarises; large-v3, CUDA float16 or CPU int8) or **Cohere Transcribe 2.0** (optional, own environment in `engines/`), with a separate pyannote diarisation pass — subprocess either way |
 | Vision segmentation | RT-DETRv2-R18 (`PekingU/rtdetr_v2_r18vd`) via HuggingFace `transformers` — subprocess, ~1.5 GB VRAM fp16, tuned by occupancy preset (pair / pair_strict / solo / custom) |
 | Audio segmentation | librosa bell + silence detection — subprocess |
 | LLM scoring | Pluggable providers behind a router — **NVIDIA, OpenAI, Anthropic, DeepSeek, Gemini, OpenRouter** shipped, plus operator-defined custom providers (any OpenAI-compatible or Anthropic-shaped endpoint) — all OpenAI-compatible traffic shares one adapter; API keys are AES-256-GCM encrypted at rest and settable live from Settings |
@@ -45,7 +45,7 @@ The end product: an examiner uploads a video, walks away, and comes back to a pe
 | Auth | HS256-signed bearer tokens + short-lived stream tickets for SSE/`<video>` URLs |
 | Media | ffmpeg / ffprobe |
 
-**Design rule:** every heavy job (WhisperX/Canary, RT-DETR, bell detector, all scorers) runs as an **isolated subprocess** spawned from `scripts/`. Subprocess exit releases all memory/VRAM, so the GPU is never shared between the vision model and the transcription engine — segmentation always finishes before transcription starts, and a `ResourceLease` semaphore serialises the two GPU-bound steps per process.
+**Design rule:** every heavy job (WhisperX/Cohere, RT-DETR, bell detector, all scorers) runs as an **isolated subprocess** spawned from `scripts/`. Subprocess exit releases all memory/VRAM, so the GPU is never shared between the vision model and the transcription engine — segmentation always finishes before transcription starts, and a `ResourceLease` semaphore serialises the two GPU-bound steps per process.
 
 ---
 
@@ -81,7 +81,7 @@ Per-clip "Run assessment" ─────────► /sessions/{id}/clips/{c
                                                                           │
 Standard workflow: job = process_session                                  ▼
                                                           1. audio_extraction   (ffmpeg → mp3)
-                                                          2. transcription      (WhisperX or Canary-Qwen)
+                                                          2. transcription      (WhisperX or Cohere)
                                                           3. transcript_normalization
                                                              (hallucination screen + corpus term correction)
                                                           ┌─ 4. audio_professionalism ─┐  parallel with
@@ -154,14 +154,13 @@ OSCE_Auto_Marker_v2/
 │   ├── nvidia_osce_communication.py  # Communication scorer
 │   ├── audio_professionalism_extractor.py  # Audio metrics
 │   ├── case_study_rubric.py          # Rubric extraction, content-addressed cache
-│   ├── canary_qwen_transcribe.py     # Canary-Qwen transcription subprocess
 │   ├── cohere_transcribe.py          # Cohere Transcribe subprocess (runs in engines/cohere-transcribe)
 │   └── llm_bootstrap.py              # Puts fastapi_backend on sys.path; re-exports the LLM router
 ├── docs/                             # Design docs (multi-model marking plan, pipeline audit)
 ├── storage/                          # Runtime data (gitignored): inputs, outputs, DB, auth secrets
 ├── docker-compose.postgres.yml       # Optional: app PostgreSQL
 ├── docker-compose.hatchet.yml        # Optional: app PG + Hatchet PG + hatchet-lite server
-├── pyproject.toml / uv.lock          # Python deps (uv): base, dev group, canary group, debug group
+├── pyproject.toml / uv.lock          # Python deps (uv): base, dev group, debug group
 ├── package.json                      # npm scripts (dev, dev:api, dev:worker, db:*, test:api, lint)
 └── .env.example                      # Copy to .env — every knob documented
 ```
@@ -226,36 +225,21 @@ from `pyproject.toml` and re-run `uv lock`.
 > once pyannote diarisation shares the device — set `WHISPERX_COMPUTE_TYPE=int8`
 > (~1.5 GB, near-identical accuracy) in `.env` if it does.
 
-### 6.3 (Optional) Install the Canary-Qwen transcription engine
+### 6.3 (Optional) Install the Cohere Transcribe engine
 
 WhisperX is the default engine and needs nothing extra. Install this only to make
-**NVIDIA Canary-Qwen 2.5B** selectable in *Settings → Transcription*:
+**Cohere Transcribe 2.0** selectable in *Settings → Transcription*. It has an
+environment of its own, so it never conflicts with the backend's, and a plain
+`uv sync` never touches it:
 
 ```powershell
-uv sync --group canary
-uv run python scripts\canary_qwen_transcribe.py --check   # prints "nemo-ready"
+uv sync --frozen --project engines/cohere-transcribe   # or: npm run py:sync:cohere
 ```
 
-A plain `uv sync` afterwards **removes** the `canary` group again — pass
-`--group canary` every time on a host that wants the engine
-(`npm run py:sync:canary`). If the engine isn't installed, `TranscriptionRouter`
-automatically falls back to WhisperX rather than failing the run.
-
-The ~5 GB checkpoint downloads into the HuggingFace cache in the background at
-startup when Canary-Qwen is selected (`TRANSCRIPTION_PREFETCH_MODELS=true`). To
-pre-seed it by hand: `uv run python scripts\canary_qwen_transcribe.py --download`.
-
-> **Host RAM:** loading Canary-Qwen needs roughly 12 GB of free system RAM at
-> load time; a bfloat16-first load path plus an in-place checkpoint stream keeps
-> the peak commit near ~4.6 GB rather than ~9.7 GB. See [CLAUDE.md](CLAUDE.md)
-> for the load/dtype-alignment details if you're debugging this path.
-
-**Cohere Transcribe 2.0** is a second optional engine. It times every word and
-has an environment of its own, so it never conflicts with the backend's:
-
-```powershell
-uv sync --frozen --project engines/cohere-transcribe
-```
+If the engine isn't installed, `TranscriptionRouter` falls back to WhisperX
+rather than failing the run. The checkpoint downloads into the HuggingFace cache
+in the background at startup when Cohere Transcribe is selected
+(`TRANSCRIPTION_PREFETCH_MODELS=true`), and on first use otherwise.
 
 [engines/README.md](engines/README.md) explains these environments and how to
 add another model.
@@ -531,7 +515,7 @@ Keep it fresh after a batch of edits with `codegraph sync .` (seconds, increment
 | CUDA out-of-memory during transcription | `WHISPERX_COMPUTE_TYPE=int8` in `.env` (~1.5 GB, near-identical accuracy) |
 | "Could not locate rubric section in case-study PDF" | The uploaded PDF has no embedded "Analytical Checklist" section — wrong file or a scanned/image-only PDF |
 | Human detection job says fallback to bells | First run needs internet for the ~80 MB RT-DETR weights, or torch/transformers missing — check `GET /api/health/ready` → `humanDetector` |
-| `Canary-Qwen transcription failed ... NeMo toolkit is not installed` | A plain `uv sync` removed the `canary` group — re-run `uv sync --group canary` (`npm run py:sync:canary`) |
+| A session that selected Cohere Transcribe was transcribed with WhisperX | Its environment is missing or incomplete: `uv sync --frozen --project engines/cohere-transcribe` (`npm run py:sync:cohere`) |
 | Hatchet jobs sit queued | Ensure the worker is running (`npm run dev:worker`) and `HATCHET_CLIENT_TOKEN` is valid; the worker's redispatch loop recovers undispatched jobs |
 | Backend edits not applied | `npm run dev:api` runs without auto-reload by default — Ctrl+C and rerun, or use `uv run python scripts/run_api.py --reload` |
 

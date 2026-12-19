@@ -2,7 +2,7 @@
 
 Whisper's own decode-time guards (``logprob_threshold``,
 ``compression_ratio_threshold``, ``no_speech_threshold``) never fire here: the
-WhisperX CLI is invoked without them, and Canary-Qwen has no equivalent at all.
+WhisperX CLI is invoked without them, and Cohere Transcribe has no equivalent at all.
 The same signature is therefore checked after the fact, against the normalized
 segments, where it is also explainable: every flagged segment is recorded in
 ``transcript["hallucinations"]`` the way corpus substitutions are recorded in
@@ -16,7 +16,7 @@ Four independent tests, any one of which flags a segment:
   compresses far better than speech does.
 * an n-gram repeated consecutively more than ``max_ngram_repeats_allowed``
   times.
-* an exact match against the known Whisper / Canary-Qwen filler set.
+* an exact match against the known filler set.
 
 The failure this prevents is specific: a hallucinated "I understand, that must
 be difficult for you" is scored by the communication branch as genuine empathy
@@ -28,9 +28,9 @@ import gzip
 import re
 from typing import Any
 
-# Phrases both engines emit over silence, music or crosstalk. Whisper's come
+# Phrases speech models emit over silence, music or crosstalk. Whisper's come
 # from subtitle-scraped training data (YouTube outros, subtitle-house credits);
-# Canary-Qwen's are its degenerate short outputs. Matched against the whole
+# the rest are degenerate short outputs. Matched against the whole
 # normalized segment only — "thank you for coming in today" is real speech and
 # must survive.
 FILLER_PHRASES: frozenset[str] = frozenset(

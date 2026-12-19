@@ -23,7 +23,7 @@ serves the built frontend.
 ## Steps
 
 1. **Install** — as in [LOCAL_SETUP.md](../LOCAL_SETUP.md): `uv sync`
-   (`uv sync --group canary` for the optional engine), `npm ci`, ffmpeg on PATH
+   (and `uv sync --frozen --project engines/cohere-transcribe` for the optional engine), `npm ci`, ffmpeg on PATH
    or in `FFMPEG_BIN`.
 
 2. **Build the frontend once**: `npm run build` → `dist/`. Rebuild after every
