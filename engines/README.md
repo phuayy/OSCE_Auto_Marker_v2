@@ -33,7 +33,7 @@ somewhere else, set `COHERE_PYTHON_BIN`.
 1. `engines/<name>/pyproject.toml`, then `uv lock --project engines/<name>`.
    Skip this if the model runs in the backend's environment.
 2. `scripts/<model>_transcribe.py`, built on `scripts/transcription_script.py`
-   (`--check`, `--download`, exit codes, memory failures). It writes
+   (`--check`, `--download`, `cached_model`, exit codes, memory failures). It writes
    `{"schema": ..., "words": [{"text", "start", "end"}]}` if the model times its
    words, or `segments` of the same shape if it does not.
 3. A `SubprocessEngine` subclass in

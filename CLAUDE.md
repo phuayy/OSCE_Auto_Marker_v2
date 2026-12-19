@@ -2591,13 +2591,16 @@ hand-managed environment.
 The pipeline no longer loses a session to that mistake. `TranscriptionRouter`
 asks the selected engine's own `availability()` — the probe the settings screen
 reads — *before* running it, and an engine that is not installed here is
-handled like one the host cannot hold in memory: the run goes to the default
-engine (WhisperX) once, loudly, with `fallbackFrom` / `fallbackReason` on the
-step metadata. Both are `HOST_CANNOT_RUN_ENGINE_ERRORS`
+handled like one the host cannot hold in memory: the run goes to the configured
+default engine, then to WhisperX (`TRANSCRIPTION_ENGINE` may itself name an
+optional engine that cannot run here), loudly, with `fallbackFrom` /
+`fallbackReason` on the step metadata. Both are `HOST_CANNOT_RUN_ENGINE_ERRORS`
 (`TranscriptionResourceError`, `TranscriptionEngineUnavailableError`) — typed,
 non-retryable, so the queue does not spend its attempts spawning an interpreter
 that exits at once. `SubprocessEngine` also classifies the script's exit code 3
-itself, for the minute the availability answer is cached.
+(not installed: the minute the availability answer is cached, or a half-built
+environment that fails on an import) and 4 (weights neither cached nor
+downloadable).
 
 **Speech models as subprocesses.** Every engine but WhisperX is a script plus a
 [`SubprocessEngine`](fastapi_backend/app/pipeline/transcription/subprocess_engine.py)
