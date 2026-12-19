@@ -135,6 +135,23 @@ def test_no_fallback_when_the_default_engine_is_the_missing_one(tmp_path: Path) 
     assert excinfo.value.retryable is False
 
 
+def test_the_built_in_engine_stands_in_when_the_configured_default_cannot_run(tmp_path: Path) -> None:
+    # TRANSCRIPTION_ENGINE names the engine that cannot run, so "the default"
+    # is no fallback at all. Seen in a real run 0.3 GB short of memory.
+    built_in = RecordingEngine()
+    router, _, session, audio_info = run_router(
+        tmp_path,
+        {"not-installed": NotInstalledEngine(), "whisperx": built_in},
+        selected="not-installed",
+        default_engine_id="not-installed",
+    )
+
+    result = asyncio.run(router.transcribe(session, audio_info))
+
+    assert len(built_in.requests) == 1
+    assert result.metadata["fallbackFrom"] == "not-installed"
+
+
 def test_an_unavailable_fallback_surfaces_the_original_failure(tmp_path: Path) -> None:
     class AlsoMissing(NotInstalledEngine):
         descriptor = replace(NotInstalledEngine.descriptor, id="also-missing", label="Also Missing")

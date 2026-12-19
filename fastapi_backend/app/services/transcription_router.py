@@ -289,7 +289,8 @@ class TranscriptionRouter:
         instead of an error the operator only sees the next morning.
 
         Deliberately narrow: only the error classes in
-        ``HOST_CANNOT_RUN_ENGINE_ERRORS``, only the default engine, only when
+        ``HOST_CANNOT_RUN_ENGINE_ERRORS``, only the default engine (the
+        built-in one when the configured default is what failed), only when
         that engine reports itself runnable, and never a second hop. The
         substitution is announced in the run log and recorded on the step
         metadata, because a transcript produced by an engine nobody selected
@@ -298,12 +299,15 @@ class TranscriptionRouter:
         """
         session_id = request.session_id
         fallback_id = self.default_engine_id()
+        if fallback_id == failed_engine_id:
+            # TRANSCRIPTION_ENGINE names the engine that just failed.
+            fallback_id = registry.DEFAULT_ENGINE_ID
         await self.events.publish(
             session_id,
             "log",
             {"source": "transcription", "message": f"{failed_engine_id} could not run here: {error.message}"},
         )
-        if fallback_id == failed_engine_id:
+        if fallback_id == failed_engine_id or fallback_id not in self.engines:
             raise error
 
         fallback = self.engines[fallback_id]
