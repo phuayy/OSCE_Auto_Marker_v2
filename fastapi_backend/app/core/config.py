@@ -729,6 +729,11 @@ class Settings:
     canary_prompt: str = os.getenv("CANARY_PROMPT", "Transcribe the following:").strip() or "Transcribe the following:"
     canary_audio_filters: str = os.getenv("CANARY_AUDIO_FILTERS", "highpass=f=80").strip()
 
+    # --- Cohere Transcribe ------------------------------------------------
+    # Interpreter of this engine's own environment. Empty means
+    # engines/cohere-transcribe/.venv, where its uv project installs it.
+    cohere_python_bin: str = os.getenv("COHERE_PYTHON_BIN", "").strip()
+
     # --- standalone diarisation (engines that cannot label speakers) -----
     diarization_model: str = (
         os.getenv("DIARIZATION_MODEL", "pyannote/speaker-diarization-community-1").strip()
@@ -964,9 +969,15 @@ class Settings:
     def human_detector_script_path(self) -> Path:
         return self.root_dir / "scripts" / "detect_human_segments.py"
 
-    @property
-    def canary_script_path(self) -> Path:
-        return self.root_dir / "scripts" / "canary_qwen_transcribe.py"
+    def transcription_script_path(self, model: str) -> Path:
+        """The subprocess script of one speech model (see ``SubprocessEngine``)."""
+        return self.root_dir / "scripts" / f"{model}_transcribe.py"
+
+    def engine_python_bin(self, project: str) -> str:
+        """The interpreter of a speech model that has an environment of its own,
+        built by ``uv sync --frozen --project engines/<project>``."""
+        venv = self.root_dir / "engines" / project / ".venv"
+        return str(venv / "Scripts" / "python.exe" if os.name == "nt" else venv / "bin" / "python")
 
     @property
     def diarization_script_path(self) -> Path:

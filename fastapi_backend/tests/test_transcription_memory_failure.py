@@ -53,16 +53,16 @@ from app.pipeline.transcription.base import (
     TranscriptionRequest,
     TranscriptionResult,
 )
-from app.pipeline.transcription.canary_qwen_engine import (
+from app.pipeline.transcription.canary_qwen_engine import CanaryQwenEngine
+from app.pipeline.transcription.diarization import PyannoteDiarizer
+from app.pipeline.transcription.subprocess_engine import (
     FATAL_EXIT_CODES,
     INSUFFICIENT_MEMORY_TOKEN,
-    CanaryQwenEngine,
     is_memory_exhaustion,
     memory_failure_message,
     native_crash_message,
     native_crash_reason,
 )
-from app.pipeline.transcription.diarization import PyannoteDiarizer
 from app.services.job_queue_service import is_retryable_failure
 
 from tests.test_canary_engine import FakeEvents, FakeRunner, transcribe
@@ -70,6 +70,8 @@ from tests.test_transcription_diarization import stub_script_root
 from tests.test_transcription_router import RecordingEngine, StubAppSettings, build_router
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "canary_qwen_transcribe.py"
+sys.path.insert(0, str(_SCRIPT.parent))  # the script imports its neighbour, transcription_script
+import transcription_script  # noqa: E402
 _spec = importlib.util.spec_from_file_location("canary_qwen_transcribe", _SCRIPT)
 canary_script = importlib.util.module_from_spec(_spec)
 assert _spec.loader is not None
@@ -547,9 +549,9 @@ def test_the_script_exits_with_the_memory_code_and_one_token(
         ["--audio", str(tmp_path / "a.wav"), "--output", str(tmp_path / "a.json")]
     )
 
-    assert exit_code == canary_script.EXIT_INSUFFICIENT_MEMORY
+    assert exit_code == transcription_script.EXIT_INSUFFICIENT_MEMORY
     stderr = capsys.readouterr().err
-    assert canary_script.INSUFFICIENT_MEMORY_TOKEN in stderr
+    assert transcription_script.INSUFFICIENT_MEMORY_TOKEN in stderr
     assert "Traceback" not in stderr
 
 
@@ -569,8 +571,8 @@ def test_exhaustion_outside_the_load_is_classified_too(
         ["--audio", str(tmp_path / "a.wav"), "--output", str(tmp_path / "a.json")]
     )
 
-    assert exit_code == canary_script.EXIT_INSUFFICIENT_MEMORY
-    assert canary_script.INSUFFICIENT_MEMORY_TOKEN in capsys.readouterr().err
+    assert exit_code == transcription_script.EXIT_INSUFFICIENT_MEMORY
+    assert transcription_script.INSUFFICIENT_MEMORY_TOKEN in capsys.readouterr().err
 
 
 def test_unrelated_script_failures_still_propagate(
@@ -590,7 +592,7 @@ def test_unrelated_script_failures_still_propagate(
 def test_the_engine_and_the_script_agree_on_the_token() -> None:
     # The engine greps stderr for this string; a drift on either side would
     # silently restore the retry-until-exhausted behaviour.
-    assert canary_script.INSUFFICIENT_MEMORY_TOKEN == INSUFFICIENT_MEMORY_TOKEN
+    assert transcription_script.INSUFFICIENT_MEMORY_TOKEN == INSUFFICIENT_MEMORY_TOKEN
 
 
 # --- the engine: a typed failure instead of a traceback ----------------------
@@ -885,9 +887,9 @@ def test_a_preflight_refusal_exits_with_the_memory_code(
         ["--audio", str(tmp_path / "a.wav"), "--output", str(tmp_path / "a.json")]
     )
 
-    assert exit_code == canary_script.EXIT_INSUFFICIENT_MEMORY
+    assert exit_code == transcription_script.EXIT_INSUFFICIENT_MEMORY
     stderr = capsys.readouterr().err
-    assert canary_script.INSUFFICIENT_MEMORY_TOKEN in stderr
+    assert transcription_script.INSUFFICIENT_MEMORY_TOKEN in stderr
     assert is_memory_exhaustion(stderr) is True
 
 

@@ -51,7 +51,7 @@ def test_the_engine_list_describes_everything_the_form_renders(tmp_path: Path) -
     body = build_client(tmp_path).get("/api/settings/transcription-engines").json()
 
     engines = {engine["id"]: engine for engine in body["engines"]}
-    assert set(engines) == {"whisperx", "canary-qwen"}
+    assert set(engines) == {"whisperx", "canary-qwen", "cohere-transcribe"}
     whisperx = engines["whisperx"]
     assert whisperx["label"] == "WhisperX"
     assert whisperx["capabilities"]["diarization"] is True

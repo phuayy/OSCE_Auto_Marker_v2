@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "canary_qwen_transcribe.py"
+sys.path.insert(0, str(_SCRIPT.parent))  # the script imports its neighbour, transcription_script
 _spec = importlib.util.spec_from_file_location("canary_qwen_transcribe_stitching", _SCRIPT)
 canary = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault(_spec.name, canary)

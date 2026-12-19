@@ -15,7 +15,7 @@ Examiners record OSCE stations (one student, or a long multi-student video). The
 
 1. **Ingests** the video plus the station's case-study PDF (which embeds the marking rubric as an "Analytical Checklist" section).
 2. **Splits** long multi-student recordings into one clip per student — by **bell detection** (audio) or **human detection** (RT-DETR computer vision, tuned per camera angle by an **occupancy preset**).
-3. **Transcribes** each clip with a pluggable engine — **WhisperX** (default, word-level timestamps + speaker diarisation) or **NVIDIA Canary-Qwen 2.5B** (optional, higher accuracy, no word timestamps) — chosen in Settings.
+3. **Transcribes** each clip with a pluggable engine — **WhisperX** (default, word-level timestamps + speaker diarisation) **NVIDIA Canary-Qwen 2.5B** (optional, no word timestamps) or **Cohere Transcribe 2.0** (optional, word-level timestamps) — chosen in Settings.
 4. **Corrects** the transcript against an operator-maintained clinical term corpus (orthographic + phonetic matching) and screens it for ASR hallucinations.
 5. **Scores** the transcript with three AI branches:
    - **Content** — an LLM marks the transcript against the case-study checklist (yes/no per criterion, critical criteria, pass/fail). Marked by **one model** or by a **panel** of models with adjudicated disputes (operator's choice).
@@ -36,7 +36,7 @@ The end product: an examiner uploads a video, walks away, and comes back to a pe
 | Frontend | React 18 + Vite, Tailwind CSS, shadcn/ui patterns, plain JS (hash routing, no react-router). Code-split into a dashboard entry chunk and a lazily-loaded session workspace, settings pages, and analytics page |
 | Backend | FastAPI (Python 3.12), uvicorn, SQLAlchemy async |
 | Databases | SQLAlchemy async ORM throughout — sessions, assessments, rubrics, videos, provider credentials and the job queue on one engine, with Alembic as the single schema source. SQLite by default, PostgreSQL optional |
-| Transcription | Pluggable engines behind a router: **WhisperX** CLI (default, diarises; large-v3, CUDA float16 or CPU int8) or **NVIDIA Canary-Qwen 2.5B** (optional, NeMo, text-only + a separate pyannote diarisation pass) — subprocess either way |
+| Transcription | Pluggable engines behind a router: **WhisperX** CLI (default, diarises; large-v3, CUDA float16 or CPU int8) **NVIDIA Canary-Qwen 2.5B** (optional, NeMo, text-only) or **Cohere Transcribe 2.0** (optional, own environment in `engines/`), both with a separate pyannote diarisation pass — subprocess either way |
 | Vision segmentation | RT-DETRv2-R18 (`PekingU/rtdetr_v2_r18vd`) via HuggingFace `transformers` — subprocess, ~1.5 GB VRAM fp16, tuned by occupancy preset (pair / pair_strict / solo / custom) |
 | Audio segmentation | librosa bell + silence detection — subprocess |
 | LLM scoring | Pluggable providers behind a router — **NVIDIA, OpenAI, Anthropic, DeepSeek, Gemini, OpenRouter** shipped, plus operator-defined custom providers (any OpenAI-compatible or Anthropic-shaped endpoint) — all OpenAI-compatible traffic shares one adapter; API keys are AES-256-GCM encrypted at rest and settable live from Settings |
@@ -135,7 +135,7 @@ OSCE_Auto_Marker_v2/
 │       ├── pipeline/
 │       │   ├── media.py              # ffmpeg, transcription dispatch, bell/person detection, clip crop
 │       │   ├── scoring.py            # Scorer subprocess wrappers, marking-strategy dispatch
-│       │   ├── transcription/        # Engine contract + WhisperX / Canary-Qwen adapters + diarization
+│       │   ├── transcription/        # Engine contract + one adapter per model + diarization
 │       │   ├── marking/              # single.py / panel.py marking strategies + reconciliation logic
 │       │   └── person_presets.py     # Occupancy preset table (pair / pair_strict / solo / custom)
 │       ├── storage/                  # ObjectStorage contract: local.py, gcs.py, factory.py
@@ -155,6 +155,7 @@ OSCE_Auto_Marker_v2/
 │   ├── audio_professionalism_extractor.py  # Audio metrics
 │   ├── case_study_rubric.py          # Rubric extraction, content-addressed cache
 │   ├── canary_qwen_transcribe.py     # Canary-Qwen transcription subprocess
+│   ├── cohere_transcribe.py          # Cohere Transcribe subprocess (runs in engines/cohere-transcribe)
 │   └── llm_bootstrap.py              # Puts fastapi_backend on sys.path; re-exports the LLM router
 ├── docs/                             # Design docs (multi-model marking plan, pipeline audit)
 ├── storage/                          # Runtime data (gitignored): inputs, outputs, DB, auth secrets
@@ -248,6 +249,16 @@ pre-seed it by hand: `uv run python scripts\canary_qwen_transcribe.py --download
 > load time; a bfloat16-first load path plus an in-place checkpoint stream keeps
 > the peak commit near ~4.6 GB rather than ~9.7 GB. See [CLAUDE.md](CLAUDE.md)
 > for the load/dtype-alignment details if you're debugging this path.
+
+**Cohere Transcribe 2.0** is a second optional engine. It times every word and
+has an environment of its own, so it never conflicts with the backend's:
+
+```powershell
+uv sync --frozen --project engines/cohere-transcribe
+```
+
+[engines/README.md](engines/README.md) explains these environments and how to
+add another model.
 
 ### 6.4 Install ffmpeg (if not present)
 

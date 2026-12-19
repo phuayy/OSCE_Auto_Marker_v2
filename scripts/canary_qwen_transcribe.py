@@ -33,6 +33,14 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
+from transcription_script import (
+    InsufficientMemory,
+    add_common_arguments,
+    is_memory_exhaustion,
+    report_progress,
+    run_script,
+)
+
 # A checkpoint this size is loaded a byte away from the machine's commit limit,
 # and when Windows refuses the charge torch's CPU allocator does not always get
 # an error it can raise: it writes to the null buffer it was handed and the
@@ -74,91 +82,9 @@ MAX_NEW_TOKENS_PER_WINDOW = 256
 # Losing that race costs a crash rather than an error, so a little is added.
 HEADROOM_RATIO = 1.8
 
-# Exit codes: 2 bad arguments, 3 NeMo missing, 4 download failed, 5 the host
-# could not give the checkpoint the memory it needs.
-EXIT_INSUFFICIENT_MEMORY = 5
-# The engine greps stderr for this token and turns the run into a typed,
-# non-retryable failure instead of a 200-line traceback.
-INSUFFICIENT_MEMORY_TOKEN = "canary-insufficient-memory:"
-
-# Substrings every allocator failure this script must survive prints somewhere
-# in its message. Windows reports a commit-limit refusal as OS error 1455 with
-# the "paging file" wording; Linux raises ENOMEM; torch has its own two.
-_MEMORY_ERROR_SIGNATURES = (
-    "paging file is too small",
-    "os error 1455",
-    "winerror 1455",
-    "cannot allocate memory",
-    "not enough memory",
-    "out of memory",
-    "insufficient memory",
-    "bad_alloc",
-)
-
-
-class InsufficientMemory(RuntimeError):
-    """The checkpoint could not be loaded on this machine, on any device."""
-
-
-def _exception_chain(error: BaseException, limit: int = 20) -> list[BaseException]:
-    """``error`` and everything it was raised from or during, oldest last.
-
-    Both links are followed. ``__cause__`` is an explicit ``raise ... from``;
-    ``__context__`` is the exception that was already being handled — which is
-    the one that matters here, because a library that catches a failure and
-    re-raises its own summary sets only the implicit link.
-    """
-    chain: list[BaseException] = []
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen and len(chain) < limit:
-        seen.add(id(current))
-        chain.append(current)
-        current = current.__cause__ or current.__context__
-    return chain
-
-
-def _is_memory_exhaustion_directly(error: BaseException) -> bool:
-    if isinstance(error, MemoryError):
-        return True
-    if isinstance(error, OSError):
-        if getattr(error, "winerror", None) == 1455 or error.errno == 12:
-            return True
-    text = f"{type(error).__name__}: {error}".lower()
-    return any(signature in text for signature in _MEMORY_ERROR_SIGNATURES)
-
-
-def is_memory_exhaustion(error: BaseException) -> bool:
-    """Whether ``error`` is the host running out of memory rather than a bug.
-
-    Matched by signature, not by type: safetensors surfaces the Windows commit
-    limit as a bare ``OSError``, torch raises ``RuntimeError`` for both CUDA and
-    CPU allocator failures, and the C++ allocator raises ``MemoryError``. What
-    they share is the wording, so that is what is checked — plus the two error
-    numbers that carry no wording at all (WinError 1455, ENOMEM).
-
-    The whole chain is checked, not just the exception in hand, because the
-    wording is routinely thrown away by the layer above. NeMo catches the
-    ``MemoryError`` raised while reading the Qwen vocabulary and re-raises
-    ``ValueError: Unable to instantiate HuggingFace AUTOTOKENIZER for
-    Qwen/Qwen3-1.7B. Exception:`` — with an empty tail, because ``MemoryError``
-    carries no message. Reading only that summary, the script concluded the
-    checkpoint was broken and re-raised, losing both the diagnosis and the
-    non-retryable exit code.
-    """
-    return any(_is_memory_exhaustion_directly(link) for link in _exception_chain(error))
-
-
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Transcribe audio with NVIDIA Canary-Qwen.")
-    parser.add_argument("--check", action="store_true", help="Report whether NeMo is importable, then exit.")
-    parser.add_argument(
-        "--download",
-        action="store_true",
-        help="Download the checkpoint into the HuggingFace cache, then exit. Already-cached files are reused.",
-    )
-    parser.add_argument("--audio", type=Path, help="Input audio file (16 kHz mono WAV).")
-    parser.add_argument("--output", type=Path, help="Where to write the segments JSON.")
+    add_common_arguments(parser)
     parser.add_argument("--model", default="nvidia/canary-qwen-2.5b")
     parser.add_argument("--chunk-seconds", type=float, default=30.0)
     parser.add_argument("--overlap-seconds", type=float, default=2.0)
@@ -173,7 +99,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "published checkpoint is stored in; float32 doubles the host memory the load needs."
         ),
     )
-    parser.add_argument("--language", default="en")
     parser.add_argument("--prompt", default="Transcribe the following:")
     return parser.parse_args(argv)
 
@@ -184,7 +109,7 @@ def nemo_available() -> bool:
     return importlib.util.find_spec("nemo") is not None
 
 
-def download_model(model: str) -> int:
+def download_model(model: str) -> str:
     """Populate the HuggingFace cache with the checkpoint, then exit.
 
     The backend calls this at startup so the first assessment does not stall
@@ -196,13 +121,10 @@ def download_model(model: str) -> int:
     """
     from huggingface_hub import snapshot_download
 
-    path = snapshot_download(
+    return snapshot_download(
         repo_id=model,
         token=os.getenv("HF_TOKEN") or os.getenv("WHISPERX_HF_TOKEN") or None,
     )
-    # The engine's prefetch greps for this exact token.
-    print(f"model-ready {path}", flush=True)
-    return 0
 
 
 def resolve_device(requested: str) -> str:
@@ -899,9 +821,7 @@ def run(args: argparse.Namespace) -> int:
                 window_paths.append(window_path)
             texts = transcribe_batch(model, window_paths, args.prompt, generation_config)
             decoded.extend(WindowText(start, end, text) for (start, end), text in zip(batch, texts))
-            # Parsed by the engine's output handler into live step progress.
-            done = min(batch_start + batch_size, len(windows))
-            print(f"Progress: {(done / len(windows)) * 100:.2f}%...", flush=True)
+            report_progress(min(batch_start + batch_size, len(windows)), len(windows))
 
     segments = stitch_windows(decoded, args.overlap_seconds)
 
@@ -926,46 +846,14 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
-    if args.check:
-        # The engine's availability probe greps for this exact token.
-        print("nemo-ready" if nemo_available() else "nemo-missing", flush=True)
-        return 0
-    if args.download:
-        if not nemo_available():
-            print("nemo-missing", flush=True)
-            return 3
-        try:
-            return download_model(args.model)
-        except Exception as error:  # offline, gated repo, bad id
-            # Typed, because hub errors are sometimes raised with no message
-            # and "download failed:" on its own diagnoses nothing.
-            print(f"model-download-failed: {type(error).__name__}: {error}", file=sys.stderr)
-            return 4
-    if args.audio is None or args.output is None:
-        print("--audio and --output are required.", file=sys.stderr)
-        return 2
-    if not nemo_available():
-        print(
-            "The NeMo toolkit is not installed. Install it with: uv sync --group canary",
-            file=sys.stderr,
-        )
-        return 3
-    try:
-        return run(args)
-    except InsufficientMemory as error:
-        # One line, one token, no traceback: the engine turns this into a typed
-        # failure the queue will not waste attempts re-running.
-        print(f"{INSUFFICIENT_MEMORY_TOKEN} {error}", file=sys.stderr, flush=True)
-        return EXIT_INSUFFICIENT_MEMORY
-    except BaseException as error:  # noqa: BLE001 - classified, then re-raised
-        if not is_memory_exhaustion(error):
-            raise
-        # Exhaustion outside the load — a decode window, or an allocation NeMo
-        # makes on its own — reads the same to the operator and is just as
-        # permanent on this host.
-        print(f"{INSUFFICIENT_MEMORY_TOKEN} {type(error).__name__}: {error}", file=sys.stderr, flush=True)
-        return EXIT_INSUFFICIENT_MEMORY
+    return run_script(
+        parse_args(argv),
+        name="nemo",
+        installed=nemo_available(),
+        install_hint="The NeMo toolkit is not installed. Install it with: uv sync --group canary",
+        download=download_model,
+        transcribe=run,
+    )
 
 
 if __name__ == "__main__":

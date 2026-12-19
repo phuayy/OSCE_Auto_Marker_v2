@@ -22,6 +22,7 @@ from app.pipeline.transcription.diarization import (
     PyannoteDiarizer,
     assign_speakers,
     overlap_seconds,
+    segments_from_words,
     write_turns_file,
 )
 from tests.fixtures.events import RecordingEvents as FakeEvents
@@ -100,6 +101,71 @@ def test_a_segment_without_an_end_is_treated_as_an_instant() -> None:
     assign_speakers(segments, TURNS)
 
     assert segments[0].get("speaker") is None or segments[0]["speaker"] == "SPEAKER_01"
+
+
+# --- engines that time their words --------------------------------------------
+
+
+def timed(text: str, start: float, step: float = 0.4) -> list[dict[str, Any]]:
+    """Each word of ``text`` in order, ``step`` apart and nearly touching."""
+    return [
+        {"text": word, "start": round(start + index * step, 2), "end": round(start + index * step + step - 0.1, 2)}
+        for index, word in enumerate(text.split())
+    ]
+
+
+def lines(segments: list[dict[str, Any]]) -> list[tuple[str | None, str]]:
+    return [(segment.get("speaker"), segment["text"]) for segment in segments]
+
+
+def test_one_sentence_spoken_by_two_people_becomes_two_lines() -> None:
+    # What a segment-level label cannot do: the reply starts mid-window.
+    words = timed("any allergies", 4.0) + timed("no none", 5.2)
+
+    assert lines(segments_from_words(words, TURNS)) == [("SPEAKER_00", "any allergies"), ("SPEAKER_01", "no none")]
+
+
+def test_a_line_ends_with_its_sentence() -> None:
+    segments = segments_from_words(timed("Good morning. How are you?", 0.0), TURNS)
+
+    assert lines(segments) == [("SPEAKER_00", "Good morning."), ("SPEAKER_00", "How are you?")]
+    assert (segments[0]["start"], segments[0]["end"]) == (0.0, 0.7)
+
+
+def test_a_long_pause_starts_a_new_line() -> None:
+    words = timed("take this", 0.0) + timed("twice daily", 3.0)
+
+    assert [text for _, text in lines(segments_from_words(words, TURNS))] == ["take this", "twice daily"]
+
+
+def test_unpunctuated_speech_is_still_cut_into_readable_lines() -> None:
+    segments = segments_from_words(timed("word " * 200, 0.0), [{"start": 0, "end": 999, "speaker": "SPEAKER_00"}])
+
+    assert len(segments) > 1
+    assert all(segment["end"] - segment["start"] <= 30.0 for segment in segments)
+
+
+def test_a_word_in_a_short_gap_goes_to_the_nearest_turn_and_one_far_away_to_nobody() -> None:
+    turns = [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}, {"start": 1.6, "end": 3.0, "speaker": "SPEAKER_01"}]
+    words = [{"text": "near", "start": 1.05, "end": 1.15}, {"text": "far", "start": 9.0, "end": 9.2}]
+
+    assert lines(segments_from_words(words, turns)) == [("SPEAKER_00", "near"), (None, "far")]
+
+
+def test_words_without_turns_keep_their_text_and_claim_no_speaker() -> None:
+    assert lines(segments_from_words(timed("Good morning.", 0.0), [])) == [(None, "Good morning.")]
+
+
+def test_a_word_without_times_or_text_never_breaks_the_transcript() -> None:
+    words = [
+        {"text": "take", "start": 0.0, "end": 0.3},
+        {"text": "5", "start": None, "end": None},
+        {"text": "  ", "start": 0.5, "end": 0.6},
+        {"text": "mg", "start": 0.7, "end": 0.9},
+    ]
+
+    # A dose the aligner could not time is still a dose the student said.
+    assert lines(segments_from_words(words, TURNS)) == [("SPEAKER_00", "take 5 mg")]
 
 
 # --- the subprocess wrapper -------------------------------------------------

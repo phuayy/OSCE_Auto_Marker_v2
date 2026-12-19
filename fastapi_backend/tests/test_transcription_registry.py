@@ -34,7 +34,7 @@ def build_dependencies(tmp_path: Path, **overrides) -> registry.EngineDependenci
 
 
 def test_the_registry_ships_the_expected_engines(tmp_path: Path) -> None:
-    assert registry.engine_ids() == ["whisperx", "canary-qwen"]
+    assert registry.engine_ids() == ["whisperx", "canary-qwen", "cohere-transcribe"]
     assert registry.DEFAULT_ENGINE_ID == "whisperx"
 
 
@@ -90,6 +90,7 @@ def test_only_whisperx_claims_to_diarize(tmp_path: Path) -> None:
 
     assert engines["whisperx"].descriptor.capabilities.diarization is True
     assert engines["canary-qwen"].descriptor.capabilities.diarization is False
+    assert engines["cohere-transcribe"].descriptor.capabilities.diarization is False
 
 
 def test_build_engine_rejects_an_unknown_id(tmp_path: Path) -> None:

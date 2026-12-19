@@ -46,6 +46,9 @@ function Get-OsceHostConfig {
     if (-not ($config.PSObject.Properties.Name -contains 'uvGroups')) {
         $config | Add-Member -NotePropertyName 'uvGroups' -NotePropertyValue @()
     }
+    if (-not ($config.PSObject.Properties.Name -contains 'engines')) {
+        $config | Add-Member -NotePropertyName 'engines' -NotePropertyValue @()
+    }
     return $config
 }
 
@@ -139,6 +142,36 @@ function Get-OsceUvCommand {
         throw "uv not found on PATH. uv is only required for this interactive sync step ('uv sync --frozen --no-dev'); install it (https://docs.astral.sh/uv/) or run this step from an account/session that has it on PATH."
     }
     return $cmd.Source
+}
+
+function Sync-OsceEngineEnvironments {
+    <#
+    .SYNOPSIS
+        Brings each optional speech model's own environment (engines/<name>)
+        to the lock file of the checked-out commit.
+    .DESCRIPTION
+        Never throws. These engines are optional and the backend falls back to
+        WhisperX without them, so a failed download must not roll a good
+        release back. A commit from before an engine existed has no such folder.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RepoDir,
+        [string[]]$Engines = @()
+    )
+    foreach ($engine in $Engines) {
+        $project = Join-Path (Join-Path $RepoDir 'engines') $engine
+        if (-not (Test-Path -LiteralPath (Join-Path $project 'pyproject.toml'))) {
+            Write-OsceLog "Engine '$engine' is not part of this version; skipped." -Level 'WARN'
+            continue
+        }
+        try {
+            & (Get-OsceUvCommand) sync --frozen --project $project
+            if ($LASTEXITCODE -ne 0) { throw "uv sync exited with $LASTEXITCODE" }
+            Write-OsceLog "Engine environment ready: $engine"
+        } catch {
+            Write-OsceLog "Engine '$engine' could not be installed and runs will fall back to WhisperX: $_" -Level 'WARN'
+        }
+    }
 }
 
 function Invoke-OscePython {
@@ -562,7 +595,8 @@ function Test-OsceGitTreeClean {
 
 Export-ModuleMember -Function `
     Get-OsceHostConfig, Write-OsceLog, Add-OsceDeployLogEntry, `
-    Read-OsceState, Write-OsceState, Get-OsceVenvPython, Get-OsceUvCommand, Invoke-OscePython, `
+    Read-OsceState, Write-OsceState, Get-OsceVenvPython, Get-OsceUvCommand, `
+    Sync-OsceEngineEnvironments, Invoke-OscePython, `
     Invoke-OsceDeployCheck, Invoke-OsceBackupDatabase, Invoke-OsceRestoreDatabase, `
     Set-OsceDistJunction, Wait-OsceHealth, Test-OsceGitTreeClean, `
     Wait-OsceServiceStatus, Test-OsceServiceStableRunning, Test-OscePortListening, `

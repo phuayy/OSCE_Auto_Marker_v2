@@ -1,8 +1,9 @@
 """The set of transcription engines this build knows about.
 
-Adding an engine is: write the module, add one line here. Nothing else in the
-backend enumerates engines — the settings API, the option validation and the
-router all read this registry, so a new entry appears in the UI automatically.
+Adding an engine is: write the module, add it to ``SUBPROCESS_ENGINES``.
+Nothing else in the backend enumerates engines — the settings API, the option
+validation and the router all read this registry, so a new entry appears in the
+UI automatically.
 """
 from __future__ import annotations
 
@@ -11,9 +12,12 @@ from collections.abc import Callable
 from app.core.config import Settings
 from app.core.process import CommandRunner
 from app.pipeline.media import MediaPipeline
-from app.pipeline.transcription import canary_qwen_engine, whisperx_engine
+from app.pipeline.transcription import whisperx_engine
 from app.pipeline.transcription.base import EngineDescriptor, TranscriptionEngine
+from app.pipeline.transcription.canary_qwen_engine import CanaryQwenEngine
+from app.pipeline.transcription.cohere_transcribe_engine import CohereTranscribeEngine
 from app.pipeline.transcription.diarization import PyannoteDiarizer
+from app.pipeline.transcription.subprocess_engine import SubprocessEngine
 from app.services.auth_service import AuthService
 from app.services.event_service import EventService
 
@@ -49,8 +53,8 @@ def _build_whisperx(dependencies: EngineDependencies) -> TranscriptionEngine:
     return whisperx_engine.WhisperXEngine(dependencies.media)
 
 
-def _build_canary_qwen(dependencies: EngineDependencies) -> TranscriptionEngine:
-    return canary_qwen_engine.CanaryQwenEngine(
+def _subprocess_factory(engine: type[SubprocessEngine]) -> EngineFactory:
+    return lambda dependencies: engine(
         dependencies.settings,
         dependencies.runner,
         dependencies.events,
@@ -60,14 +64,16 @@ def _build_canary_qwen(dependencies: EngineDependencies) -> TranscriptionEngine:
 
 
 # Ordered: the UI lists engines in this order, most-supported first.
+SUBPROCESS_ENGINES: tuple[type[SubprocessEngine], ...] = (CanaryQwenEngine, CohereTranscribeEngine)
+
 ENGINE_FACTORIES: dict[str, EngineFactory] = {
     whisperx_engine.ENGINE_ID: _build_whisperx,
-    canary_qwen_engine.ENGINE_ID: _build_canary_qwen,
+    **{engine.descriptor.id: _subprocess_factory(engine) for engine in SUBPROCESS_ENGINES},
 }
 
 DESCRIPTORS: dict[str, EngineDescriptor] = {
     whisperx_engine.ENGINE_ID: whisperx_engine.DESCRIPTOR,
-    canary_qwen_engine.ENGINE_ID: canary_qwen_engine.DESCRIPTOR,
+    **{engine.descriptor.id: engine.descriptor for engine in SUBPROCESS_ENGINES},
 }
 
 

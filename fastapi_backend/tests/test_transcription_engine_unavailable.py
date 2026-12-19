@@ -31,7 +31,7 @@ from app.core.exceptions import (
     TranscriptionResourceError,
 )
 from app.pipeline.transcription.base import EngineAvailability, TranscriptionRequest, TranscriptionResult
-from app.pipeline.transcription.canary_qwen_engine import EXIT_NEMO_MISSING, not_installed_message
+from app.pipeline.transcription.subprocess_engine import EXIT_NOT_INSTALLED
 from app.services.job_queue_service import is_retryable_failure
 
 from tests.test_canary_engine import transcribe
@@ -194,12 +194,15 @@ def test_the_engine_and_the_script_agree_on_the_exit_code(
 
     code = canary_script.main(["--audio", str(tmp_path / "a.wav"), "--output", str(tmp_path / "o.json")])
 
-    assert code == EXIT_NEMO_MISSING
+    assert code == EXIT_NOT_INSTALLED
     assert "uv sync --group canary" in capsys.readouterr().err
 
 
-def test_the_not_installed_message_names_the_fix() -> None:
-    message = not_installed_message()
+def test_the_not_installed_message_names_the_fix(tmp_path: Path) -> None:
+    engine, _, _ = build_with_failure(tmp_path, NEMO_MISSING_FAILURE)
+    with pytest.raises(TranscriptionEngineUnavailableError) as excinfo:
+        transcribe(engine, tmp_path)
+    message = excinfo.value.message
 
     assert "Canary-Qwen 2.5B (canary-qwen)" in message
     assert "uv sync --group canary" in message

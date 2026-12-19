@@ -83,6 +83,18 @@ HuggingFace cache in the background at startup when Canary-Qwen is selected
 `uv run python scripts\canary_qwen_transcribe.py --download` seeds the cache
 manually.
 
+### Optional: the Cohere Transcribe engine
+
+**Cohere Transcribe 2.0** times every word, so speakers are labelled word by
+word. It has an environment of its own, which a plain `uv sync` never touches:
+
+```powershell
+uv sync --frozen --project engines/cohere-transcribe
+```
+
+Then pick it in *Settings -> Transcription*. See
+[engines/README.md](engines/README.md), which also covers adding another model.
+
 ## 3. Install Frontend Dependencies
 
 ```powershell
