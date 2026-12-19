@@ -104,9 +104,11 @@ def load(model_path: str, device: str) -> tuple[Any, Any]:
     processor = AutoProcessor.from_pretrained(model_path)
     if len(processor.alignment_tokenizer) == len(processor.tokenizer):
         raise RuntimeError("The checkpoint's alignment tokenizer did not load, so no word time would be right.")
-    model = AutoModelForSpeechSeq2Seq.from_pretrained(
-        model_path, device_map=device, dtype=torch.bfloat16 if device == "cuda" else torch.float32
-    )
+    dtype = torch.float32
+    if device == "cuda":
+        # A T4, the cloud VM's second choice of card, only emulates bfloat16.
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported(including_emulation=False) else torch.float16
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(model_path, device_map=device, dtype=dtype)
     return processor, model.eval()
 
 

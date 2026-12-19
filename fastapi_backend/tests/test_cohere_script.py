@@ -6,6 +6,7 @@ import re
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -123,3 +124,32 @@ def test_a_run_this_host_cannot_do_has_its_own_exit_code(monkeypatch, capsys, tm
 
     assert script.main(["--audio", "a.wav", "--output", str(tmp_path / "o.json")]) == code
     assert str(error) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("device", "native_bfloat16", "expected"),
+    [("cuda", True, "bfloat16"), ("cuda", False, "float16"), ("cpu", False, "float32")],
+)
+def test_the_precision_is_one_the_card_really_has(
+    monkeypatch: pytest.MonkeyPatch, device: str, native_bfloat16: bool, expected: str
+) -> None:
+    # A T4 answers "yes" to bfloat16 unless emulation is ruled out.
+    cuda = SimpleNamespace(is_bf16_supported=lambda including_emulation=True: including_emulation or native_bfloat16)
+    torch = SimpleNamespace(cuda=cuda, bfloat16="bfloat16", float16="float16", float32="float32")
+    loaded: dict[str, str] = {}
+
+    def from_pretrained(_path: str, *, device_map: str, dtype: str) -> SimpleNamespace:
+        loaded[device_map] = dtype
+        return SimpleNamespace(eval=lambda: None)
+
+    processor = SimpleNamespace(alignment_tokenizer="a", tokenizer="text")
+    transformers = SimpleNamespace(
+        AutoProcessor=SimpleNamespace(from_pretrained=lambda _path: processor),
+        AutoModelForSpeechSeq2Seq=SimpleNamespace(from_pretrained=from_pretrained),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+    script.load("model-folder", device)
+
+    assert loaded == {device: expected}
