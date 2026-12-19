@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -11,6 +13,7 @@ from app.core.artifacts import read_artifact_payload
 from app.core.csv_export import CSV_BOM, csv_line
 from app.core.exceptions import AppError
 from app.domain.enums import AssessmentResultStatus
+from app.domain.mark_sheet_workbook import MAX_WORKBOOK_RESULTS, assemble_recordings, workbook_bytes
 from app.domain.results_export import (
     LONG_HEADER,
     MAX_EXPORT_ROWS,
@@ -72,6 +75,30 @@ class AssessmentService:
             )
         lines = self._long_lines(export_filter) if layout is ExportLayout.LONG else self._wide_lines(export_filter)
         return self._chunked(lines)
+
+    async def build_mark_sheet_workbook(
+        self, export_filter: ResultsExportFilter, *, generated_at: datetime | None = None
+    ) -> bytes:
+        """The examiners' mark-sheet workbook (``app.domain.mark_sheet_workbook``)
+        for the results the filter keeps: one tab per recording, a summary
+        first when there is more than one.
+
+        Refused with 422 when nothing matches (an empty workbook reads as a
+        broken one) or when it would exceed ``MAX_WORKBOOK_RESULTS``. The
+        layout is CPU work, so it runs off the event loop.
+        """
+        count = await self.repository.count_mark_sheet_results(export_filter)
+        if count == 0:
+            raise AppError("No scored sessions match this filter, so there is nothing to export.", status_code=422)
+        if count > MAX_WORKBOOK_RESULTS:
+            raise AppError(
+                f"This workbook would hold {count:,} scored results; the limit is {MAX_WORKBOOK_RESULTS:,}. "
+                "Narrow the filter (a date range, fewer sessions) and try again.",
+                status_code=422,
+            )
+        rows, clip_positions = await self.repository.read_mark_sheet_rows(export_filter)
+        recordings = assemble_recordings(rows, clip_positions)
+        return await asyncio.to_thread(workbook_bytes, recordings, generated_at or datetime.now(UTC))
 
     async def _long_lines(self, export_filter: ResultsExportFilter) -> AsyncIterator[str]:
         yield csv_line(LONG_HEADER)

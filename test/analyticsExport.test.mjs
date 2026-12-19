@@ -10,7 +10,10 @@ import {
   criteriaExportParams,
   criteriaFileName,
   describeExportBlocker,
+  markSheetFileName,
+  markSheetParams,
   requestCriteriaExport,
+  requestMarkSheetWorkbook,
   resultRowsToCsv,
   resultsFileName,
 } from '../src/lib/analyticsExport.js';
@@ -223,5 +226,39 @@ test('an unreadable failure body falls back, and a gateway error says the server
   await assert.rejects(
     requestCriteriaExport(emptyFilter(), { fetchImpl: fakeFetch(gateway, []) }),
     /Cannot reach the server/,
+  );
+});
+
+test('mark sheets take the same filter as the CSV, without a format', () => {
+  const filter = { ...emptyFilter(), sessionIds: ['r1', 'r2'], studentId: 'stu-Ann' };
+  const csv = criteriaExportParams(filter, { now: NOW });
+  csv.delete('format');
+  assert.equal(markSheetParams(filter, { now: NOW }).toString(), csv.toString());
+  assert.equal(markSheetFileName(NOW), 'osce-mark-sheets-2026-03-10.xlsx');
+});
+
+test('requestMarkSheetWorkbook asks for the workbook and names the file', async () => {
+  const seen = [];
+  const blob = new Blob(['x']);
+  const { blob: got, fileName } = await requestMarkSheetWorkbook(
+    { ...emptyFilter(), sessionIds: ['r1', 'r2'] },
+    { now: NOW, fetchImpl: fakeFetch({ ok: true, status: 200, blob: async () => blob }, seen) },
+  );
+  assert.equal(got, blob);
+  assert.equal(fileName, 'osce-mark-sheets-2026-03-10.xlsx');
+  assert.equal(seen[0].url, '/api/analytics/export/workbook?rootSessionIds=r1&rootSessionIds=r2');
+});
+
+test('an unfiltered mark-sheet request has no query string, and a refusal keeps its words', async () => {
+  const seen = [];
+  await requestMarkSheetWorkbook(emptyFilter(), {
+    now: NOW,
+    fetchImpl: fakeFetch({ ok: true, status: 200, blob: async () => new Blob([]) }, seen),
+  });
+  assert.equal(seen[0].url, '/api/analytics/export/workbook');
+  const refused = { ok: false, status: 422, json: async () => ({ error: 'No scored sessions match this filter.' }) };
+  await assert.rejects(
+    requestMarkSheetWorkbook(emptyFilter(), { now: NOW, fetchImpl: fakeFetch(refused, []) }),
+    /No scored sessions match/,
   );
 });

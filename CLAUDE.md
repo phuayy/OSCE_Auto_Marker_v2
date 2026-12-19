@@ -162,7 +162,8 @@ OSCE-AI-FYP/
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
 │       │   ├── communication_rubric.py  # The communication-rubric-v1 document: scale, max, pass mark, validation of an edited rubric
 │       │   ├── clip_summaries.py  # Pure cohort-summary rows for a long recording's Analytics view
-│       │   └── results_export.py  # Whole-exam CSV export: filter, rows, long/wide layouts (pure)
+│       │   ├── results_export.py  # Whole-exam CSV export: filter, rows, long/wide layouts (pure)
+│       │   └── mark_sheet_workbook.py # Examiners' .xlsx mark sheets: one tab per recording + Summary, live formulas (pure)
 │       ├── mail/               # Outbound email: one contract, one backend per deployment
 │       │   ├── base.py             # EmailMessage, EmailSender Protocol, EmailDeliveryError
 │       │   ├── smtp.py             # SmtpEmailSender (aiosmtplib)
@@ -2275,6 +2276,32 @@ type has more than one. Cells are escaped by `app/core/csv_export.py`, the
 server twin of `csvCell`. Only content and communication results are exported
 (`ScoredResultType`). `apiBlob` in `lib/apiFetch.js` is `apiJson` for a file.
 
+**A third download is the examiners' mark sheets, as Excel.** "Download mark
+sheets (Excel)" calls `GET /api/analytics/export/workbook` with the same filter
+parameters as `/export` (no `format` / `resultType`; same 422s, plus a 422 when
+nothing matches or the filter keeps more than `MAX_WORKBOOK_RESULTS` results).
+[domain/mark_sheet_workbook.py](fastapi_backend/app/domain/mark_sheet_workbook.py)
+lays it out after the school's own mark sheet (PHR1012 "Blue 1 Diarrhoea"): **one
+tab per recording**, criteria down column A, one column per student in clip
+order (`clipSource.clipId` → the parent's `videoClips[].start`, else assessment
+time), rows for Review 1/2 and the examiner's Part 4 left blank. Part 1 is Yes/No,
+Part 2 is the four levels in the sheet's own wording ("ALL performance
+indicators…"), and every score and result is an **Excel formula** over those
+cells (Part 1 = Yes ÷ criteria, pass at ≥ 0.5 with every critical criterion Yes;
+Part 2 = level points from the sheet's `scoring_scale` ÷ the maximum, pass at
+the rubric's `pass_threshold`; final = Part 1 × 50 + Part 2 × 50; overall = both
+pass), with dropdowns, so a reviewer who changes a mark sees everything follow.
+With **more than one recording**, a `Summary` tab comes first: overall
+statistics (count, mean, median, SD, min, max, pass counts and rate), a
+per-session table, and every student's marks as references into their tab —
+marks only, since students on different case studies have different criteria.
+A recording whose clips span two criteria sets gets each set's rows, never one
+criterion's mark beside another's wording. The communication dropdown list sits
+on a hidden `Lists` sheet (a literal list is capped at 255 characters). Free
+text is always written as a string cell, never a formula. The layout runs in
+`asyncio.to_thread`; `test_mark_sheet_workbook.py` recalculates a workbook with
+LibreOffice when it is installed.
+
 
 ---
 
@@ -2380,7 +2407,7 @@ server twin of `csvCell`. Only content and communication results are exported
 # Python environment (uv owns it; pip is not used anywhere)
 uv sync                          # base + dev, exactly as pinned in uv.lock
 uv sync --group canary           # ...plus the optional Canary-Qwen/NeMo engine
-uv sync --group debug            # ...plus what debug_scripts/ need (openpyxl)
+uv sync --group debug            # ...kept for debug_scripts/ (now empty: openpyxl is a base dependency)
 uv sync --no-dev                 # deployment install, no test tooling
 uv lock                          # re-resolve after editing pyproject.toml
 uv add <pkg> / uv remove <pkg>   # edit pyproject.toml and the lock together
@@ -2494,9 +2521,10 @@ traceback under `generate`. The precision is exposed as the engine's advanced
 memory and exists only as an escape hatch for a NeMo release that misbehaves in
 reduced precision.
 
-The `debug` group (`uv sync --group debug`) carries what only the hand-run
-`debug_scripts/` need — `openpyxl` for the RT-DETR tuning sheets. It was a
-manual pip install before and vanished with the rebuild, for the same reason.
+The `debug` group (`uv sync --group debug`) used to carry `openpyxl` for the
+hand-run `debug_scripts/` RT-DETR tuning sheets. The analytics mark-sheet
+workbook now needs it at runtime, so it is a base dependency and the group is
+empty but kept, so the documented command still works.
 
 **Schema:** Alembic owns it; there is no `create_all` script. `scripts/init_db.py`
 used to offer one, which would have built the tables *without stamping a

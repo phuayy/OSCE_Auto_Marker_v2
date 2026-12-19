@@ -26,6 +26,7 @@ import {
   EXPORT_LAYOUTS,
   describeExportBlocker,
   requestCriteriaExport,
+  requestMarkSheetWorkbook,
   resultRowsToCsv,
   resultsFileName,
 } from '@/lib/analyticsExport';
@@ -602,6 +603,7 @@ function ResultsTable({ rows, mode }) {
 function ExportControls({ rows, filter }) {
   const [layout, setLayout] = useState(DEFAULT_EXPORT_LAYOUT);
   const [isBusy, setIsBusy] = useState(false);
+  const [isWorkbookBusy, setIsWorkbookBusy] = useState(false);
   const [error, setError] = useState('');
   const blocker = describeExportBlocker(rows.length);
 
@@ -619,6 +621,19 @@ function ExportControls({ rows, filter }) {
       setError(downloadError.message || 'Failed to download the marks.');
     } finally {
       setIsBusy(false);
+    }
+  }
+
+  async function downloadMarkSheets() {
+    setIsWorkbookBusy(true);
+    setError('');
+    try {
+      const { blob, fileName } = await requestMarkSheetWorkbook(filter);
+      downloadBlob(fileName, blob);
+    } catch (downloadError) {
+      setError(downloadError.message || 'Failed to download the mark sheets.');
+    } finally {
+      setIsWorkbookBusy(false);
     }
   }
 
@@ -648,8 +663,29 @@ function ExportControls({ rows, filter }) {
           )}
           {isBusy ? 'Preparing…' : 'Download per-criterion marks'}
         </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="gap-2"
+          onClick={downloadMarkSheets}
+          disabled={isWorkbookBusy || Boolean(blocker)}
+          aria-describedby={blocker ? 'export-blocker' : 'mark-sheet-hint'}
+        >
+          {isWorkbookBusy ? (
+            <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          ) : (
+            <Download className="h-4 w-4" aria-hidden="true" />
+          )}
+          {isWorkbookBusy ? 'Preparing…' : 'Download mark sheets (Excel)'}
+        </Button>
       </div>
-      {blocker ? <p id="export-blocker" className="text-xs text-slate-500">{blocker}</p> : null}
+      {blocker ? (
+        <p id="export-blocker" className="text-xs text-slate-500">{blocker}</p>
+      ) : (
+        <p id="mark-sheet-hint" className="text-xs text-slate-500">
+          Mark sheets: one tab per session in the filter, with a summary tab first when there is more than one.
+        </p>
+      )}
       {error ? <p role="alert" className="text-sm text-rose-700">{error}</p> : null}
     </div>
   );

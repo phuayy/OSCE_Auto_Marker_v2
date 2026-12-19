@@ -132,6 +132,11 @@ function instantText(date, { endOfMillisecond = false } = {}) {
 export function criteriaExportParams(filter, { layout = DEFAULT_EXPORT_LAYOUT, now = new Date() } = {}) {
   const params = new URLSearchParams();
   params.set('format', layout);
+  appendFilterParams(params, filter, now);
+  return params;
+}
+
+function appendFilterParams(params, filter, now) {
   (filter.sessionIds || []).forEach((id) => params.append('rootSessionIds', id));
   if (filter.studentId) params.append('studentIds', filter.studentId);
 
@@ -140,7 +145,6 @@ export function criteriaExportParams(filter, { layout = DEFAULT_EXPORT_LAYOUT, n
   const toText = instantText(to, { endOfMillisecond: true });
   if (fromText) params.set('from', fromText);
   if (toText) params.set('to', toText);
-  return params;
 }
 
 /**
@@ -154,4 +158,33 @@ export async function requestCriteriaExport(filter, { layout, now = new Date(), 
     fallbackMessage: 'Failed to download the marks.',
   });
   return { blob, fileName: criteriaFileName(now) };
+}
+
+export function markSheetFileName(now = new Date()) {
+  return `${toSafeDownloadName(`osce-mark-sheets-${utcDay(now)}`, 'osce-mark-sheets')}.xlsx`;
+}
+
+/**
+ * The page's filter as `GET /api/analytics/export/workbook` parameters: the
+ * same recordings, student and window as the CSV export, without `format` (a
+ * mark sheet always carries both parts).
+ */
+export function markSheetParams(filter, { now = new Date() } = {}) {
+  const params = new URLSearchParams();
+  appendFilterParams(params, filter, now);
+  return params;
+}
+
+/**
+ * Ask the server for the examiners' mark-sheet workbook — one tab per
+ * recording, and a Summary tab first when the filter covers more than one —
+ * and return `{ blob, fileName }`. A refusal is thrown with the server's words.
+ */
+export async function requestMarkSheetWorkbook(filter, { now = new Date(), fetchImpl } = {}) {
+  const query = markSheetParams(filter, { now }).toString();
+  const blob = await apiBlob(`/api/analytics/export/workbook${query ? `?${query}` : ''}`, {
+    fetchImpl,
+    fallbackMessage: 'Failed to download the mark sheets.',
+  });
+  return { blob, fileName: markSheetFileName(now) };
 }

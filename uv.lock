@@ -3010,6 +3010,7 @@ dependencies = [
     { name = "numpy" },
     { name = "openai" },
     { name = "opensmile" },
+    { name = "openpyxl" },
     { name = "pillow" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pydantic" },
@@ -3032,9 +3033,7 @@ canary = [
     { name = "nemo-toolkit", extra = ["asr"] },
     { name = "peft" },
 ]
-debug = [
-    { name = "openpyxl" },
-]
+debug = []
 dev = [
     { name = "pytest" },
     { name = "ruff" },
@@ -3055,6 +3054,7 @@ requires-dist = [
     { name = "numpy", specifier = "==2.4.6" },
     { name = "openai", specifier = "==3.24.0" },
     { name = "opensmile", specifier = "==2.6.0" },
+    { name = "openpyxl", specifier = "==3.1.5" },
     { name = "pillow", specifier = "==12.3.0" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = "==3.3.6" },
     { name = "pydantic", specifier = "==2.13.5" },
@@ -3077,7 +3077,7 @@ canary = [
     { name = "nemo-toolkit", extras = ["asr"], specifier = "==3.0.0" },
     { name = "peft", specifier = "==0.20.0" },
 ]
-debug = [{ name = "openpyxl", specifier = "==3.1.5" }]
+debug = []
 dev = [
     { name = "pytest", specifier = "==9.1.1" },
     { name = "ruff", specifier = "==0.16.9" },

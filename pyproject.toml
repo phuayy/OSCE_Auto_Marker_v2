@@ -92,6 +92,11 @@ dependencies = [
     # Google Cloud Storage upload backend (STORAGE_BACKEND=gcs only). Imported
     # lazily, so a local-storage deployment never touches it.
     "google-cloud-storage==3.16.0",
+
+    # The examiners' mark-sheet workbook (GET /api/analytics/export/workbook,
+    # app/domain/mark_sheet_workbook.py): .xlsx with formulas, dropdowns and
+    # conditional formatting, written without Excel installed.
+    "openpyxl==3.1.5",
 ]
 
 [dependency-groups]
@@ -101,13 +106,11 @@ dev = [
     "ruff==0.16.9",
 ]
 
-# Hand-run experiments under debug_scripts/ (RT-DETR tuning sheets). Nothing in
-# the app or the pipeline imports these; they were installed by hand in the pip
-# era and vanished when uv rebuilt the environment from the manifest. Install
-# with "uv sync --group debug" before running those scripts.
-debug = [
-    "openpyxl==3.1.5",
-]
+# Hand-run experiments under debug_scripts/ (RT-DETR tuning sheets). Their one
+# extra dependency, openpyxl, is now a base dependency (the analytics workbook
+# export uses it), so the group is empty; it stays so "uv sync --group debug"
+# keeps working for anyone who runs those scripts.
+debug = []
 
 # Optional transcription engine: NVIDIA Canary-Qwen 2.5B (NeMo SALM).
 # WhisperX stays the default engine and needs none of this. Install with

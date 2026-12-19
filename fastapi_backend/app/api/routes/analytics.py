@@ -4,10 +4,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from app.api.dependencies import get_container
 from app.core.exceptions import AppError
+from app.domain.mark_sheet_workbook import XLSX_MEDIA_TYPE
 from app.domain.results_export import (
     MAX_ROOT_SESSION_IDS,
     MAX_SESSION_IDS,
@@ -58,8 +59,57 @@ async def export_criterion_marks(
     inclusive, to the microsecond, on the assessment's creation time.
     """
     export_layout = _parse_layout(layout)
+    export_filter = _export_filter(
+        root_session_ids, session_ids, student_ids, date_from, date_to, _parse_result_types(result_type)
+    )
+
+    body = await container.assessments.open_results_export(export_filter, export_layout)
+    filename = f"osce-criteria-{datetime.now(UTC).date().isoformat()}.csv"
+    return StreamingResponse(
+        body,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/export/workbook")
+async def export_mark_sheet_workbook(
+    root_session_ids: list[str] = Query(default=[], alias="rootSessionIds"),
+    session_ids: list[str] = Query(default=[], alias="sessionIds"),
+    student_ids: list[str] = Query(default=[], alias="studentIds"),
+    date_from: str | None = Query(default=None, alias="from"),
+    date_to: str | None = Query(default=None, alias="to"),
+    container: AppContainer = Depends(get_container),
+) -> Response:
+    """The examiners' mark sheets as an Excel workbook: one tab per recording
+    (its students as columns, laid out like the school's own sheet and scored
+    with live formulas) and, when more than one recording is included, a
+    ``Summary`` tab first with every student's marks and the cohort
+    statistics.
+
+    Takes the same filter as ``/export`` (minus ``format`` and ``resultType``:
+    a mark sheet always carries both parts), with the same 422s.
+    """
+    export_filter = _export_filter(root_session_ids, session_ids, student_ids, date_from, date_to)
+    body = await container.assessments.build_mark_sheet_workbook(export_filter)
+    filename = f"osce-mark-sheets-{datetime.now(UTC).date().isoformat()}.xlsx"
+    return Response(
+        content=body,
+        media_type=XLSX_MEDIA_TYPE,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _export_filter(
+    root_session_ids: list[str],
+    session_ids: list[str],
+    student_ids: list[str],
+    date_from: str | None,
+    date_to: str | None,
+    result_types: tuple[ScoredResultType, ...] = tuple(ScoredResultType),
+) -> ResultsExportFilter:
     export_filter = ResultsExportFilter(
-        result_types=_parse_result_types(result_type),
+        result_types=result_types,
         root_session_ids=_parse_ids(root_session_ids, "rootSessionIds", MAX_ROOT_SESSION_IDS),
         session_ids=_parse_ids(session_ids, "sessionIds", MAX_SESSION_IDS),
         student_ids=_parse_ids(student_ids, "studentIds", MAX_STUDENT_IDS),
@@ -72,14 +122,7 @@ async def export_criterion_marks(
         and export_filter.created_from >= export_filter.created_until
     ):
         raise AppError("'from' must not be after 'to'.", status_code=422)
-
-    body = await container.assessments.open_results_export(export_filter, export_layout)
-    filename = f"osce-criteria-{datetime.now(UTC).date().isoformat()}.csv"
-    return StreamingResponse(
-        body,
-        media_type="text/csv; charset=utf-8",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    return export_filter
 
 
 def _parse_layout(value: str) -> ExportLayout:
