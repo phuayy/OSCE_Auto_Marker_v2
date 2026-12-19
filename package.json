@@ -11,7 +11,6 @@
     "dev:worker": "uv run --no-sync python scripts/run_hatchet_worker.py",
     "py:sync": "uv sync",
     "py:sync:cohere": "uv sync --frozen --project engines/cohere-transcribe",
-    "py:sync:cohere": "uv sync --frozen --project engines/cohere-transcribe",
     "py:lock": "uv lock",
     "db:config": "docker compose -f docker-compose.postgres.yml config",
     "db:up": "docker compose -f docker-compose.postgres.yml up -d",

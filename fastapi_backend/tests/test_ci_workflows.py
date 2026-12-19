@@ -70,6 +70,19 @@ def _all_npm_run_targets(text: str) -> set[str]:
 # --- npm scripts referenced actually exist -----------------------------
 
 
+def test_package_json_defines_every_script_once() -> None:
+    # A JSON parser keeps the last of two equal keys without a word, so editing
+    # the first one would change nothing.
+    names: list[str] = []
+
+    def keep(pairs: list[tuple[str, object]]) -> dict:
+        names.extend(name for name, _ in pairs)
+        return dict(pairs)
+
+    scripts = json.loads(PACKAGE_JSON.read_text(encoding="utf-8"), object_pairs_hook=keep)["scripts"]
+    assert [name for name in scripts if names.count(name) > 1] == []
+
+
 @pytest.mark.parametrize("workflow_path", [CI_YML, PROMOTE_YML])
 def test_every_npm_run_target_exists_in_package_json(workflow_path: Path) -> None:
     if not workflow_path.is_file():
