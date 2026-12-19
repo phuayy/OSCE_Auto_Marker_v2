@@ -17,10 +17,16 @@ import faulthandler
 import importlib.util
 import json
 import os
-from difflib import SequenceMatcher
 from typing import Any
 
-from transcription_script import add_common_arguments, cached_model, download_model, report_progress, run_script
+from transcription_script import (
+    add_common_arguments,
+    cached_model,
+    download_model,
+    importing_packages,
+    report_progress,
+    run_script,
+)
 
 # A refused commit on Windows kills the interpreter before any handler runs;
 # the crashing stack on stderr is then the only evidence.
@@ -66,14 +72,18 @@ def timed_words(
     back and share the time between their timed neighbours evenly, up to
     ``MAX_UNTIMED_WORD_SECONDS`` each.
     """
-    times = [(start + chunk["timestamp"][0], start + chunk["timestamp"][1]) for chunk in chunks]
-    aligned = [chunk["text"] for chunk in chunks]
     # shortcut: Chinese and Japanese have no spaces, so a decoded stretch stays one line with one
     # speaker; split on characters, and join lines without spaces, if either is ever marked.
     words = text.split()
     spans: list[tuple[float, float] | None] = [None] * len(words)
-    for at, source, size in SequenceMatcher(None, words, aligned, autojunk=False).get_matching_blocks():
-        spans[at : at + size] = times[source : source + size]
+    position = 0
+    for chunk in chunks:
+        # The aligner keeps the order, and a word it cannot time is left out everywhere, so a
+        # chunk is always the next word that reads like it.
+        if chunk["text"] in words[position:]:
+            position = words.index(chunk["text"], position)
+            spans[position] = (start + chunk["timestamp"][0], start + chunk["timestamp"][1])
+            position += 1
 
     index = 0
     while index < len(words):
@@ -95,8 +105,9 @@ def timed_words(
 
 
 def load(model_path: str, device: str) -> tuple[Any, Any]:
-    import torch
-    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+    with importing_packages():
+        import torch
+        from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
     # From the folder, never from the repo id: without a network, transformers
     # cannot find the alignment tokenizer's subfolder by id and silently uses
@@ -113,8 +124,9 @@ def load(model_path: str, device: str) -> tuple[Any, Any]:
 
 
 def run(args: argparse.Namespace) -> int:
-    import soundfile
-    import torch
+    with importing_packages():
+        import soundfile
+        import torch
 
     audio, rate = soundfile.read(args.audio, dtype="float32")
     if rate != SAMPLE_RATE or audio.ndim != 1:

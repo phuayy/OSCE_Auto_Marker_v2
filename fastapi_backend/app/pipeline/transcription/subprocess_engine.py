@@ -188,6 +188,8 @@ class SubprocessEngine(TranscriptionEngine):
     # True when the weights are gated on HuggingFace. A model that is not gated
     # never sees the deployment's token.
     needs_hf_token: bool = False
+    # ``WHISPERX_LANGUAGE`` values the model takes. Empty means any.
+    languages: frozenset[str] = frozenset()
 
     def __init__(
         self,
@@ -266,6 +268,9 @@ class SubprocessEngine(TranscriptionEngine):
     async def _probe_availability(self) -> EngineAvailability:
         if not self.script_path.exists():
             return EngineAvailability(False, f"Transcription script missing at {self.script_path}.")
+        language = self.settings.whisperx_language or "en"
+        if self.languages and language not in self.languages:
+            return EngineAvailability(False, f"It cannot transcribe '{language}' (WHISPERX_LANGUAGE).")
         if self._interpreter_missing():
             return EngineAvailability(False, self.not_installed_reason)
         try:
@@ -333,10 +338,10 @@ class SubprocessEngine(TranscriptionEngine):
         if options.get("diarize", True):
             turns = await self._speaker_turns(request, audio_path)
         if words:
-            segments = segments_from_words(words, turns)
+            segments = await asyncio.to_thread(segments_from_words, words, turns)
             labelled = sum(1 for segment in segments if segment.get("speaker"))
         else:
-            labelled = assign_speakers(segments, turns)
+            labelled = await asyncio.to_thread(assign_speakers, segments, turns)
         if turns:
             await self._log(
                 request,

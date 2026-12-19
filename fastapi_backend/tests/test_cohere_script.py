@@ -16,7 +16,13 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import cohere_transcribe as script  # noqa: E402
-from transcription_script import EXIT_DOWNLOAD_FAILED, EXIT_NOT_INSTALLED, EXIT_USAGE, WeightsUnavailable  # noqa: E402
+from transcription_script import (  # noqa: E402
+    EXIT_DOWNLOAD_FAILED,
+    EXIT_INSUFFICIENT_MEMORY,
+    EXIT_NOT_INSTALLED,
+    EXIT_USAGE,
+    WeightsUnavailable,
+)
 
 
 def chunk(text: str, start: float, end: float) -> dict[str, Any]:
@@ -68,6 +74,18 @@ def test_repeated_words_keep_their_order() -> None:
         ("-", 0.2, 0.3),
         ("no", 0.3, 0.5),
         ("pain", 0.6, 0.9),
+    ]
+
+
+def test_a_word_said_again_after_a_symbol_keeps_the_time_it_was_heard_at() -> None:
+    # Two people may have said them, so a moved time is a wrong speaker.
+    chunks = [chunk("no", 1.0, 1.2), chunk("no", 5.0, 5.2), chunk("no", 6.0, 6.2)]
+
+    assert spans(script.timed_words("no - no no", chunks, 0.0, 30.0)) == [
+        ("no", 1.0, 1.2),
+        ("-", 1.2, 2.2),
+        ("no", 5.0, 5.2),
+        ("no", 6.0, 6.2),
     ]
 
 
@@ -124,6 +142,37 @@ def test_a_run_this_host_cannot_do_has_its_own_exit_code(monkeypatch, capsys, tm
 
     assert script.main(["--audio", "a.wav", "--output", str(tmp_path / "o.json")]) == code
     assert str(error) in capsys.readouterr().err
+
+
+def run_with_soundfile(monkeypatch, tmp_path: Path, source: str) -> int:
+    """One run in an environment whose ``soundfile`` module is ``source``."""
+    (tmp_path / "soundfile.py").write_text(source, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "soundfile", raising=False)
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
+    monkeypatch.setattr(script, "installed", lambda: True)
+    try:
+        return script.main(["--audio", "a.wav", "--output", str(tmp_path / "o.json")])
+    finally:
+        sys.modules.pop("soundfile", None)
+
+
+@pytest.mark.parametrize(
+    "error, code",
+    [
+        ("OSError('sndfile library not found')", EXIT_NOT_INSTALLED),
+        ("OSError(12, 'Cannot allocate memory')", EXIT_INSUFFICIENT_MEMORY),
+    ],
+)
+def test_a_package_whose_native_library_will_not_load(monkeypatch, capsys, tmp_path, error: str, code: int) -> None:
+    # The probe finds the package, and only importing it shows it is unusable.
+    assert run_with_soundfile(monkeypatch, tmp_path, f"raise {error}") == code
+    assert error.split("'")[1] in capsys.readouterr().err
+
+
+def test_an_unreadable_recording_is_not_a_missing_package(monkeypatch, tmp_path) -> None:
+    with pytest.raises(OSError, match="no such recording"):
+        run_with_soundfile(monkeypatch, tmp_path, "def read(*a, **k): raise OSError('no such recording')")
 
 
 @pytest.mark.parametrize(

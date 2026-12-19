@@ -36,12 +36,14 @@ somewhere else, set `COHERE_PYTHON_BIN`.
 1. `engines/<name>/pyproject.toml`, then `uv lock --project engines/<name>`.
    Skip this if the model runs in the backend's environment.
 2. `scripts/<model>_transcribe.py`, built on `scripts/transcription_script.py`
-   (`--check`, `--download`, `cached_model`, exit codes, memory failures). It writes
+   (`--check`, `--download`, `cached_model`, `importing_packages`, exit codes,
+   memory failures). It writes
    `{"schema": ..., "words": [{"text", "start", "end"}]}` if the model times its
    words, or `segments` of the same shape if it does not.
 3. A `SubprocessEngine` subclass in
    `fastapi_backend/app/pipeline/transcription/`: the settings form, the script's
-   flags, and `python_bin` if it has its own environment.
+   flags, `python_bin` if it has its own environment, and `languages` if it
+   does not know every one.
 4. Add the class to `SUBPROCESS_ENGINES` in `registry.py`.
 
 Availability, the weight download, speaker labels, subtitles, progress, the

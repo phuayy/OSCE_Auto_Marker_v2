@@ -2603,7 +2603,11 @@ that import it share no packages). A model whose packages cannot live beside
 WhisperX's gets a uv project of its own under [engines/](engines/README.md),
 which also lists the steps for adding one. A missing environment makes the
 engine unavailable, and the run goes to WhisperX like any engine that is not
-installed. The token in `WHISPERX_HF_TOKEN` reaches a model only when its class
+installed. So does a `WHISPERX_LANGUAGE` outside the engine's `languages` (the
+model would refuse it on every attempt), and a package that is installed but
+whose native library does not load: a script imports its packages inside
+`importing_packages()`, because the `OSError` that raises means the recording
+anywhere else. The token in `WHISPERX_HF_TOKEN` reaches a model only when its class
 sets `needs_hf_token`. Cohere Transcribe is the only such engine shipped; the
 halves of the base it does not use (text `segments`, gated weights, the backend's
 interpreter) are tested through `tests/fixtures/plain_text_engine.py`. Every
@@ -2617,7 +2621,10 @@ word** (`segments_from_words` in
 line ends where the speaker changes, so a short reply inside a decoded window
 keeps its own speaker. Every word the model said must reach the transcript with
 a time: `timed_words` in `scripts/cohere_transcribe.py` puts back what the
-aligner leaves out (a lone symbol, a stretch too fast to align). The Cohere
+aligner leaves out (a lone symbol, a stretch too fast to align). It pairs each
+timed word with the next word that reads like it, never by a diff, which can
+move a repeated word to another time and so to another speaker. Labelling is
+words x turns, so the base runs it off the event loop. The Cohere
 processor must be loaded from the checkpoint's folder, never by repo id:
 offline, transformers silently substitutes the text tokenizer for the alignment
 tokenizer and every word time is wrong. The script refuses to run when that

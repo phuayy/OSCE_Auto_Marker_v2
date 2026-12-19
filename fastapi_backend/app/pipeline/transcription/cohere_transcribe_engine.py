@@ -93,6 +93,8 @@ class CohereTranscribeEngine(SubprocessEngine):
     descriptor = DESCRIPTOR
     schema = "cohere-words-v1"
     ready_token = "cohere-ready"
+    # From the checkpoint's own chat_template.jinja, which refuses any other.
+    languages = frozenset("ar de el en es fr it ja ko nl pl pt vi zh".split())
     not_installed_reason = f"Its environment (engines/{PROJECT}) is not installed, or not completely."
 
     @property

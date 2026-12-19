@@ -15,7 +15,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 EXIT_USAGE = 2
@@ -129,6 +130,17 @@ def cached_model(model: str) -> str:
         return download_model(model)
     except Exception as error:
         raise WeightsUnavailable(f"{type(error).__name__}: {error}") from error
+
+
+@contextmanager
+def importing_packages() -> Iterator[None]:
+    """Around a script's imports of its own packages. One whose native library
+    does not load raises ``OSError``, which after the imports would be about the
+    recording, so it becomes an ``ImportError`` here: this host cannot run it."""
+    try:
+        yield
+    except OSError as error:
+        raise ImportError(f"{type(error).__name__}: {error}") from error
 
 
 def report_progress(done: int, total: int) -> None:

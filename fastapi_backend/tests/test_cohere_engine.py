@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,9 +21,10 @@ from app.core.exceptions import EmptyTranscriptError, TranscriptionEngineUnavail
 from app.core.process import CommandResult, CommandRunner
 from app.core.resources import ResourceLease
 from app.pipeline.media import MediaPipeline
+from app.pipeline.transcription import subprocess_engine
 from app.pipeline.transcription.base import TranscriptionRequest
 from app.pipeline.transcription.cohere_transcribe_engine import CohereTranscribeEngine
-from app.pipeline.transcription.diarization import DIARIZATION_SCHEMA, PyannoteDiarizer
+from app.pipeline.transcription.diarization import DIARIZATION_SCHEMA, PyannoteDiarizer, segments_from_words
 from tests.fixtures.events import RecordingEvents
 
 WORDS = [
@@ -189,3 +191,31 @@ def test_the_transcript_mode_reaches_the_script(tmp_path: Path) -> None:
     transcribe(engine, tmp_path, transcriptMode="clean")
     args = runner.call("cohere_transcribe.py")[1]
     assert args[args.index("--transcript-mode") + 1] == "clean"
+
+
+@pytest.mark.parametrize("language, available", [("en", True), ("", True), ("hi", False), ("English", False)])
+def test_a_language_the_model_does_not_know_is_answered_before_a_run(
+    tmp_path: Path, language: str, available: bool
+) -> None:
+    # WhisperX knows more languages, so the router can hand the run to it.
+    install_environment(tmp_path)
+    engine = build(tmp_path, FakeRunner(WORDS), whisperx_language=language)
+
+    answer = asyncio.run(engine.availability())
+
+    assert answer.available is available
+    assert available or f"'{language}'" in answer.reason
+
+
+def test_labelling_the_words_leaves_the_event_loop_free(tmp_path: Path, monkeypatch) -> None:
+    # Every word is compared with every turn: seconds, for an hour of speech.
+    threads: list[int] = []
+
+    def record(words, turns):
+        threads.append(threading.get_ident())
+        return segments_from_words(words, turns)
+
+    monkeypatch.setattr(subprocess_engine, "segments_from_words", record)
+    transcribe(build(tmp_path, FakeRunner(WORDS)), tmp_path)
+
+    assert threads and threading.get_ident() not in threads

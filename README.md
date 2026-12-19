@@ -515,7 +515,7 @@ Keep it fresh after a batch of edits with `codegraph sync .` (seconds, increment
 | CUDA out-of-memory during transcription | `WHISPERX_COMPUTE_TYPE=int8` in `.env` (~1.5 GB, near-identical accuracy) |
 | "Could not locate rubric section in case-study PDF" | The uploaded PDF has no embedded "Analytical Checklist" section — wrong file or a scanned/image-only PDF |
 | Human detection job says fallback to bells | First run needs internet for the ~80 MB RT-DETR weights, or torch/transformers missing — check `GET /api/health/ready` → `humanDetector` |
-| A session that selected Cohere Transcribe was transcribed with WhisperX | Its environment is missing or incomplete: `uv sync --frozen --project engines/cohere-transcribe` (`npm run py:sync:cohere`) |
+| A session that selected Cohere Transcribe was transcribed with WhisperX | Its environment is missing or incomplete: `uv sync --frozen --project engines/cohere-transcribe` (`npm run py:sync:cohere`). Or `WHISPERX_LANGUAGE` is one it does not know; Settings → Transcription says which |
 | Hatchet jobs sit queued | Ensure the worker is running (`npm run dev:worker`) and `HATCHET_CLIENT_TOKEN` is valid; the worker's redispatch loop recovers undispatched jobs |
 | Backend edits not applied | `npm run dev:api` runs without auto-reload by default — Ctrl+C and rerun, or use `uv run python scripts/run_api.py --reload` |
 
