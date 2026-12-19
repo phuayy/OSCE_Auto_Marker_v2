@@ -53,16 +53,18 @@ the script does, for anyone setting it up by hand or debugging it.
 
 Settings that are not secret are saved to `gs://<project>-osce-deploy/config.env`, so a run from another computer finds them. Secrets (first admin password, gate cookie key, HuggingFace token) are in Secret Manager. `AUTH_SECRET`, `CREDENTIAL_ENCRYPTION_KEY` and the database password are generated on the VM once, in `/var/lib/osce-marker/secrets.env`, and never leave it. Put your own `.env` overrides in `/var/lib/osce-marker/extra.env`: they are appended last and survive updates. `setup.sh --update` ships the current commit; the VM applies it on its next start. `setup.sh --no-gate` builds everything except the start page and its Google sign-in client: the VM is created and started as usual, and once it has switched itself off you start it with `gcloud compute instances start osce-marker --zone <zone>`. Run setup again without the flag to add the start page.
 
-### The optional Canary-Qwen engine (`--canary`)
+### The optional Cohere Transcribe engine (`--cohere`)
 
-WhisperX is installed by default. Canary-Qwen needs NVIDIA NeMo, which is its own uv group (`canary` in `pyproject.toml`) because it is a large install that only a deployment choosing that engine needs. Until it is installed, Settings → Transcription says "The NeMo toolkit is not installed in the backend environment." Do not install it by hand on the VM: a `uv sync` is exact, so the next update's `uv sync --frozen --no-dev` removes it again, and runs fall back to WhisperX (the transcription step then records `fallbackFrom`).
+WhisperX is installed by default. Cohere Transcribe has a Python environment of its own (`engines/cohere-transcribe`), because it needs package versions WhisperX cannot use. Until it is installed, Settings → Transcription shows it as unavailable and a run that selects it goes to WhisperX (the transcription step then records `fallbackFrom`).
 
 ```bash
-bash deploy/gcp/setup.sh --update --canary     # existing deployment
-bash deploy/gcp/setup.sh --canary              # or on a first setup
+bash deploy/gcp/setup.sh --update --cohere     # existing deployment
+bash deploy/gcp/setup.sh --cohere              # or on a first setup
 ```
 
-The choice is saved as `UV_GROUPS=canary` in `config.env` and sent to the VM as the `osce-uv-groups` metadata. Every later run and `--update` keeps it, and `--no-canary` removes it. The VM passes `--group canary` to every `uv sync` it runs (install, update and rollback). It records the groups beside the installed bundle in `/var/lib/osce-marker/installed-uv-groups`, so changing them reinstalls even when the code has not changed. Once installed, choose Canary-Qwen in Settings → Transcription. On a T4, set its Parameter precision to `float16` (see [Running on a T4](#running-on-a-t4)). The weights (about 5 GB) are downloaded on the first Canary run, or at boot once Canary is the selected engine. The model load needs about 12 GB of free RAM, which both machine profiles have.
+The choice is saved as `ENGINES=cohere-transcribe` in `config.env` and sent to the VM as the `osce-engines` metadata. Every later run and `--update` keeps it, and `--no-cohere` removes it. The VM brings the environment in line at every start, after the app is serving, so the app never waits for it: right after an install or update the engine takes a few more minutes to become available. If it cannot be installed the app is unaffected, `/var/log/osce-install.log` says why, and the next start tries again. Once installed, choose it in Settings → Transcription. The weights are downloaded on the first Cohere run, or at boot once it is the selected engine.
+
+A deployment that used the former `--canary` option loses that engine at its next update: Canary-Qwen was removed, and a selection that still names it means WhisperX.
 
 ## What counts as "in use"
 
@@ -287,7 +289,7 @@ and one job at a time holds the GPU (`GPU_SLOTS=1`):
 |---|---|---|---|
 | Transcription | WhisperX `large-v3`, `float16` | about 4-5 GB with alignment and diarisation | fits; about 1.5-2x slower than on an L4 |
 | Person detection | RT-DETRv2 r18 | about 1.5 GB | fits |
-| Canary-Qwen (optional engine) | 2.5B parameters | about 5-6 GB in 16-bit | fits, but set its precision to `float16` in Settings: the T4 has no native bfloat16 (the default), so `auto` is slow or fails |
+| Cohere Transcribe (optional engine) | 2.0 | about 4-5 GB in 16-bit | fits; it uses `float16` there, because the T4 has no native bfloat16. Not yet tried on a real T4 |
 
 The CUDA stack carries over: the same NVIDIA driver supports both cards, and
 the PyTorch cu128 wheels and CTranslate2 (WhisperX) include the T4's compute

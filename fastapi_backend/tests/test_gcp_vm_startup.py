@@ -528,67 +528,47 @@ def test_install_order_pins_the_safety_properties() -> None:
     assert helper.index("backup_before_update") < helper.index("swap_in_new_app")
 
 
-# --- optional uv groups (setup.sh --canary) ------------------------------------
-# A uv sync is exact: a group left off the command line is uninstalled. So every
-# sync the installer runs must name the groups the deployment asked for, or an
-# update silently removes the Canary-Qwen engine (NeMo) it installed before.
+# --- optional speech models (setup.sh --cohere) --------------------------------
 
 
-def test_group_flags_name_each_group(sandbox: Sandbox) -> None:
-    result = sandbox.run(
-        """
-        printf '[%s]\\n' "$(uv_group_flags "")" "$(uv_group_flags canary)" "$(uv_group_flags "canary debug")"
-        """
-    )
+def _engine(sandbox: Sandbox, name: str, *, installed: bool = False) -> Path:
+    project = sandbox.app / "engines" / name
+    project.mkdir(parents=True)
+    if installed:
+        (project / ".venv").mkdir()
+    return project
+
+
+def test_only_the_chosen_engine_is_synced_and_one_no_longer_chosen_is_removed(sandbox: Sandbox) -> None:
+    sandbox.installed("v1")
+    chosen = _engine(sandbox, "cohere-transcribe")
+    dropped = _engine(sandbox, "other-model", installed=True)
+
+    result = sandbox.run("ENGINES=cohere-transcribe\nsync_engines")
+
     assert result.returncode == 0, result.stderr
-    assert result.stdout.splitlines() == ["[]", "[ --group canary]", "[ --group canary --group debug]"]
+    assert f"uv sync --frozen --project {chosen.as_posix()}" in sandbox.calls().replace("\\", "/")
+    assert "other-model" not in sandbox.calls()
+    assert not (dropped / ".venv").exists()
 
 
-@pytest.mark.parametrize(
-    ("value", "valid"),
-    [("", True), ("canary", True), ("canary debug", True), ("--frozen", False), ("a;b", False), ("Canary", False)],
-)
-def test_only_plain_group_names_are_accepted(sandbox: Sandbox, value: str, valid: bool) -> None:
-    result = sandbox.run(f"valid_uv_groups '{value}' && echo yes || echo no")
-    assert result.stdout.strip() == ("yes" if valid else "no")
+def test_an_engine_that_cannot_be_installed_leaves_the_app_alone(sandbox: Sandbox) -> None:
+    sandbox.installed("v1")
+    _engine(sandbox, "cohere-transcribe")
+    sandbox.flag("sync_fails")
+
+    result = sandbox.run("trap on_error ERR\nENGINES=cohere-transcribe\nsync_engines\necho reached")
+
+    assert result.returncode == 0, result.stderr
+    assert "reached" in result.stdout and "runs use WhisperX" in result.stdout
+    assert "shutdown" not in sandbox.calls() and "stop osce-marker" not in sandbox.calls()
 
 
-def test_a_committed_update_records_the_groups_it_installed(sandbox: Sandbox) -> None:
-    sandbox.installed("old")
-    sandbox.new_tree("new", good=True)
-
-    result = sandbox.run("UV_GROUPS=canary\n" + UPDATE)
-
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert (sandbox.data / "installed-uv-groups").read_text().strip() == "canary"
-
-
-def test_a_rollback_resyncs_the_old_version_with_its_own_groups(sandbox: Sandbox) -> None:
-    sandbox.installed("old")
-    (sandbox.data / "installed-uv-groups").write_text("canary\n")
-    sandbox.new_tree("new", good=False)
-
-    body = UPDATE.replace(
-        'OLD_BUNDLE="$(cat "$OSCE_DATA_DIR/installed-bundle")"',
-        'OLD_BUNDLE="$(cat "$OSCE_DATA_DIR/installed-bundle")"; OLD_UV_GROUPS="$(installed_uv_groups)"',
-    )
-    result = sandbox.run("UV_GROUPS=\n" + body)
-
-    assert result.returncode != 0
-    assert (sandbox.app / "VERSION").read_text() == "old"
-    assert "uv sync --frozen --no-dev --group canary" in sandbox.calls().splitlines()
-    assert (sandbox.data / "installed-uv-groups").read_text().strip() == "canary", "still the old version's"
-
-
-def test_the_install_passes_the_groups_and_a_group_change_is_not_unchanged() -> None:
+def test_engines_are_synced_after_the_app_is_ready_and_on_an_unchanged_boot() -> None:
     script = SCRIPT.read_text()
     main = script[script.index('BUNDLE="$(attr osce-bundle)"'):]
-    assert "attr osce-uv-groups" in main
-    # The fast path is taken only when the groups match what is installed too.
-    fast_path = main[main.index("if [[ -f \"$STATE_FILE\""):main.index("); nothing to do.")]
-    assert '"$(installed_uv_groups)" == "$UV_GROUPS"' in fast_path
-    assert main.index("valid_uv_groups") < main.index("); nothing to do.")
-    # Every uv sync in the whole script names the groups.
-    syncs = [line for line in script.splitlines() if "sync --frozen --no-dev" in line and not line.lstrip().startswith("#")]
-    assert len(syncs) == 2
-    assert all("$(uv_group_flags " in line for line in syncs), syncs
+    assert main.index("attr osce-engines") < main.index("nothing to do.")
+    unchanged, install = main.split("sync_engines")[:2]
+    assert unchanged.rstrip().endswith('report "done unchanged"')
+    assert install.index("finish_install") < install.index("installed and ready")
+    assert main.count("sync_engines") == 2
