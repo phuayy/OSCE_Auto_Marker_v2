@@ -123,6 +123,7 @@ class _DrawnTab:
     final: int
     missed: int
     verdict: int
+    pass_mark: str  # of the communication part: a cell on the tab, or a number
 
     def cell(self, row: int, index: int) -> str:
         return f"{quote_sheetname(self.name)}!{xl_col_to_name(index + 1)}{row + 1}"
@@ -231,7 +232,8 @@ class _TabDrawer:
         self.canvas.sheet.freeze_panes(4, 1)
         self.canvas.sheet.set_column(0, 0, 73)
         self.canvas.sheet.set_column(1, self.last, 31.38)
-        return _DrawnTab(self.canvas.name, self.last, analytical, communication, final, missed, verdict)
+        pass_mark = f"{quote_sheetname(self.canvas.name)}!{pass_cell}" if self.tab.communication else pass_cell
+        return _DrawnTab(self.canvas.name, self.last, analytical, communication, final, missed, verdict, pass_mark)
 
     def _review_rows(self) -> None:
         review = {**_BOX, "align": "right", "bold": True, "font_color": "#FF0000"}
@@ -414,7 +416,7 @@ def _draw_summary(canvas: _Canvas, drawn: Sequence[tuple[SheetSession, list[_Dra
     sheet = canvas.sheet
     canvas.text(0, 0, SUMMARY_NAME, {"bold": True, "font_size": 14})
     _header(canvas, 2, ("Session", "Topic", "Student", "Analytical", "Communication", "Final score (out of 100)",
-                        "Critical criteria missed", "Pass/fail"))
+                        "Critical criteria missed", "Pass/fail", "Analytical pass/fail", "Communication pass/fail"))
     text, score = _BOX, {**_BOX, "align": "center", "num_format": "0.00"}
     whole = {**score, "num_format": "0"}
     first = row = 3
@@ -436,34 +438,59 @@ def _draw_summary(canvas: _Canvas, drawn: Sequence[tuple[SheetSession, list[_Dra
                     (7, place.verdict, marks.verdict.value, whole),
                 ):
                     canvas.formula(row, column, place.cell(source, index), value, style)
+                here = row + 1
+                for column, part, condition, result in (
+                    (8, "D", f"AND(D{here}>={PART_PASS_SHARE},G{here}=0)", marks.analytical_result),
+                    (9, "E", f"E{here}>={place.pass_mark}", marks.communication_result),
+                ):
+                    canvas.formula(
+                        row, column, f'IF({part}{here}="","",IF({condition},"{Verdict.PASS}","{Verdict.FAIL}"))', result, whole
+                    )
                 row += 1
         graded.append((session, places, session_marks))
     last = row - 1
     for column, condition, color in (
-        ("G", "AND(ISNUMBER(G4),G4>0)", _RED), ("H", f'H4="{Verdict.FAIL}"', _RED), ("H", f'H4="{Verdict.PASS}"', _BLUE),
+        ("G", "AND(ISNUMBER(G4),G4>0)", _RED),
+        *((column, f'{column}4="{result}"', color) for column in "HIJ" for result, color in ((Verdict.FAIL, _RED), (Verdict.PASS, _BLUE))),
     ):
         sheet.conditional_format(
             f"{column}{first + 1}:{column}{last + 1}", {"type": "formula", "criteria": f"={condition}", "format": canvas.fill(color)}
         )
 
+    def students(column: str) -> list[str]:
+        return [f"${column}${first + 1}:${column}${last + 1}"]
+
     row += 1
     canvas.text(row, 0, "Statistics (final score out of 100)", {"bold": True, "font_size": 12})
     row += 1
-    _header(canvas, row, ("Session", "Topic", "n", "Mean", "SD (sample)", "Median", "Min", "Max", "Pass rate",
-                          "Students missing a critical criterion"))
+    _header(canvas, row, ("Session", "Topic", *_STATISTICS, "Students missing a critical criterion"))
     for session, places, marks in graded:
         row += 1
         _statistics_row(
-            canvas, row, session.title, session.topic, marks,
-            final=[place.across(place.final) for place in places],
-            verdict=[place.across(place.verdict) for place in places],
-            missed=[place.across(place.missed) for place in places],
+            canvas, row, session.title, session.topic, [(item.final, item.verdict) for item in marks],
+            scores=[place.across(place.final) for place in places],
+            results=[place.across(place.verdict) for place in places],
         )
+        _critical_count(canvas, row, marks, [place.across(place.missed) for place in places])
     # From the student rows above, never from the session lines.
+    everyone = [item for *_, marks in graded for item in marks]
+    row += 1
     _statistics_row(
-        canvas, row + 1, "All students", "", [item for *_, marks in graded for item in marks],
-        final=[f"$F${first + 1}:$F${last + 1}"], verdict=[f"$H${first + 1}:$H${last + 1}"], missed=[f"$G${first + 1}:$G${last + 1}"],
-        emphasis={"bold": True},
+        canvas, row, "All students", "", [(item.final, item.verdict) for item in everyone],
+        scores=students("F"), results=students("H"), emphasis=_EMPHASIS,
+    )
+    _critical_count(canvas, row, everyone, students("G"), emphasis=_EMPHASIS)
+
+    row += 2
+    canvas.text(row, 0, "Statistics by part, all students (share of full marks)", {"bold": True, "font_size": 12})
+    _header(canvas, row + 1, ("Part", "", *_STATISTICS))
+    _statistics_row(
+        canvas, row + 2, "Analytical", "", [(item.analytical, item.analytical_result) for item in everyone],
+        scores=students("D"), results=students("I"),
+    )
+    _statistics_row(
+        canvas, row + 3, "Communication", "", [(item.communication, item.communication_result) for item in everyone],
+        scores=students("E"), results=students("J"),
     )
     sheet.freeze_panes(3, 3)
     sheet.set_column(0, 1, 34)
@@ -476,25 +503,28 @@ def _header(canvas: _Canvas, row: int, titles: Sequence[str]) -> None:
         canvas.text(row, column, title, _HEADER)
 
 
+_STATISTICS = ("n", "Mean", "SD (sample)", "Median", "Min", "Max", "Pass rate")
+_EMPHASIS: Style = {"bold": True}
+
+
+def _count_if(ranges: list[str], condition: str) -> str:
+    return "+".join(f'COUNTIF({item},"{condition}")' for item in ranges)
+
+
 def _statistics_row(
-    canvas: _Canvas, row: int, title: str, topic: str, marks: Sequence[StudentMarks],
-    *, final: list[str], verdict: list[str], missed: list[str], emphasis: Style | None = None,
+    canvas: _Canvas, row: int, title: str, topic: str, marks: Sequence[tuple[float | None, Verdict | None]],
+    *, scores: list[str], results: list[str], emphasis: Style | None = None,
 ) -> None:
-    """One line of statistics over the given ranges. An incomplete student has
-    no final score, so is in none of the figures except the critical count,
-    which needs only their analytical marks."""
+    """One line of statistics over the given ranges. ``marks`` is the score and
+    result in each of their cells; a student with no score is in no figure."""
     text = {**_BOX, **(emphasis or {})}
     score = {**text, "align": "center", "num_format": "0.00"}
-    whole = {**score, "num_format": "0"}
-    finals = [item.final for item in marks if item.final is not None]
-    everyone, count = ",".join(final), f"$C{row + 1}"
-
-    def counted(ranges: list[str], condition: str) -> str:
-        return "+".join(f'COUNTIF({item},"{condition}")' for item in ranges)
+    known = [value for value, _ in marks if value is not None]
+    everyone, count = ",".join(scores), f"$C{row + 1}"
 
     canvas.text(row, 0, title, text)
     canvas.text(row, 1, topic, text)
-    canvas.formula(row, 2, f"COUNT({everyone})", len(finals), whole)
+    canvas.formula(row, 2, f"COUNT({everyone})", len(known), {**score, "num_format": "0"})
     for column, function, needed, calculate in (
         (3, "AVERAGE", 1, statistics.fmean),
         (4, "STDEV", 2, statistics.stdev),
@@ -504,14 +534,24 @@ def _statistics_row(
     ):
         canvas.formula(
             row, column, f'IF({count}<{needed},"",{function}({everyone}))',
-            calculate(finals) if len(finals) >= needed else None, score,
+            calculate(known) if len(known) >= needed else None, score,
         )
-    passed = sum(1 for item in marks if item.verdict is Verdict.PASS)
+    passed = sum(1 for _, result in marks if result is Verdict.PASS)
     canvas.formula(
-        row, 8, f'IF({count}=0,"",({counted(verdict, Verdict.PASS)})/{count})',
-        passed / len(finals) if finals else None, {**score, "num_format": "0.0%"},
+        row, 8, f'IF({count}=0,"",({_count_if(results, Verdict.PASS)})/{count})',
+        passed / len(known) if known else None, {**score, "num_format": "0.0%"},
     )
-    canvas.formula(row, 9, counted(missed, ">0"), sum(1 for item in marks if item.critical_missed), whole)
+
+
+def _critical_count(
+    canvas: _Canvas, row: int, marks: Sequence[StudentMarks], missed: list[str], *, emphasis: Style | None = None
+) -> None:
+    """Students who missed a critical criterion, the incomplete ones included:
+    it needs only their analytical marks."""
+    canvas.formula(
+        row, 9, _count_if(missed, ">0"), sum(1 for item in marks if item.critical_missed),
+        {**_BOX, "align": "center", "num_format": "0", **(emphasis or {})},
+    )
 
 
 def render_workbook(mark_sheet: MarkSheet) -> bytes:

@@ -267,9 +267,57 @@ def test_one_recording_with_two_rubrics_is_two_tabs_and_one_line_of_statistics()
     workbook = awkward_exam().workbook()
     assert workbook.sheetnames == ["Summary", "=1+1 -run-1-", "=1+1 -RUN-1- (2)", "=1+1 -RUN-1- (3)"]
     summary = workbook["Summary"]
-    start = row_of(summary, "Statistics")
-    lines = [summary.cell(row, 1).value for row in range(start + 2, summary.max_row + 1)]
-    assert lines == ["=1+1 [run/1]", "=1+1 [RUN/1]", "All students"]
+    start, by_part = row_of(summary, "Statistics (final"), row_of(summary, "Statistics by part")
+    lines = [summary.cell(row, 1).value for row in range(start + 2, by_part)]
+    assert lines == ["=1+1 [run/1]", "=1+1 [RUN/1]", "All students", None]
+
+
+def test_each_part_is_passed_or_failed_on_its_own() -> None:
+    (first, second) = awkward_exam().sheet().sessions
+    results = {
+        student.number: (marks.analytical_result, marks.communication_result)
+        for student in first.tabs[0].students
+        for marks in [grade(first.tabs[0], student)]
+    }
+    assert results == {
+        1: (Verdict.FAIL, Verdict.PASS),  # 0.8, but the critical criterion is missed
+        3: (Verdict.PASS, Verdict.PASS),
+        4: (None, None),
+        5: (None, Verdict.PASS),  # no analytical result: that part is blank, the other still counts
+    }
+    (failed, passed) = (grade(tab, tab.students[0]) for tab in second.tabs)
+    assert (failed.communication_result, passed.communication_result) == (Verdict.FAIL, Verdict.PASS)
+
+
+def test_the_summary_says_how_the_cohort_did_on_each_part(tmp_path) -> None:
+    workbook = awkward_exam().workbook()
+    summary = workbook["Summary"]
+    values = recalculate(workbook, tmp_path)["Summary"]
+    assert [summary.cell(3, column).value for column in (9, 10)] == ["Analytical pass/fail", "Communication pass/fail"]
+    # Students 1, 3, 4, 5 of the first recording, then e and f, whose rubric passes at 30 of 40.
+    assert [values[f"I{row}"] or None for row in range(4, 10)] == ["FAIL", "PASS", None, None, "PASS", "PASS"]
+    assert [values[f"J{row}"] or None for row in range(4, 10)] == ["PASS", "PASS", None, "PASS", "FAIL", "PASS"]
+
+    header = row_of(summary, "Statistics by part") + 1
+    assert [summary.cell(header, column).value for column in range(1, 10)] == [
+        "Part", None, "n", "Mean", "SD (sample)", "Median", "Min", "Max", "Pass rate",
+    ]
+    analytical, communication = header + 1, header + 2
+    assert [summary.cell(row, 1).value for row in (analytical, communication)] == ["Analytical", "Communication"]
+    read = {row: [float(values[f"{column}{row}"]) for column in "CDFGHI"] for row in (analytical, communication)}
+    # n, mean, median, min, max, pass rate, over the students who have that part's score.
+    assert read[analytical] == pytest.approx([4, (0.8 + 1 + 1 + 2 / 3) / 4, 0.9, 2 / 3, 1, 3 / 4])
+    assert read[communication] == pytest.approx([5, (3 * 6 / 9 + 16 / 40 + 36 / 40) / 5, 6 / 9, 16 / 40, 36 / 40, 4 / 5])
+
+
+def test_a_score_exactly_at_the_pass_mark_passes_its_part(tmp_path) -> None:
+    exam = Exam()
+    for student, marks in (("at", "AAAMNNN"), ("below", "AAASNNN")):  # 11 and 10 of 21
+        exam.add(student, recording="r1", name="One", content="YN", communication=marks, pass_threshold=11)
+    exam.add("other", recording="r2", name="Two", content="NN", communication="MSS", pass_threshold=4)  # 4 of 9
+    values = recalculate(exam.workbook(), tmp_path)["Summary"]
+    assert [values[f"J{row}"] for row in (4, 5, 6)] == ["PASS", "FAIL", "PASS"]
+    assert [values[f"I{row}"] for row in (4, 5, 6)] == ["PASS", "PASS", "FAIL"]
 
 
 def test_text_that_looks_like_a_formula_stays_text() -> None:

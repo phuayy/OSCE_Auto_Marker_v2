@@ -130,6 +130,8 @@ class StudentMarks:
     communication: float | None
     final: float | None
     critical_missed: int | None
+    analytical_result: Verdict | None  # PASS or FAIL
+    communication_result: Verdict | None
     verdict: Verdict
 
 
@@ -155,26 +157,31 @@ def grade(tab: SheetTab, student: SheetStudent) -> StudentMarks:
     recalculates (Excel's Protected View, a mail preview) shows stored values.
     """
     analytical = critical_missed = communication = None
+    analytical_result = communication_result = None
     if student.content and None not in student.content:
         analytical = sum(map(bool, student.content)) / len(student.content)
         critical_missed = sum(
             1 for met, criterion in zip(student.content, tab.content, strict=True) if criterion.is_critical and not met
         )
+        analytical_result = _pass_or_fail(analytical >= PART_PASS_SHARE and not critical_missed)
     rubric = tab.communication
     if rubric and student.communication and None not in student.communication:
         points = dict(zip(SCORE_LABELS, rubric.points, strict=True))
         communication = sum(points[str(label)] for label in student.communication) / rubric.full_marks
-    if analytical is None or communication is None or rubric is None:
-        return StudentMarks(analytical, communication, None, critical_missed, Verdict.INCOMPLETE)
-    needed, out_of = rubric.pass_share
-    passed = analytical >= PART_PASS_SHARE and communication >= needed / out_of and not critical_missed
+        needed, out_of = rubric.pass_share
+        communication_result = _pass_or_fail(communication >= needed / out_of)
+    if analytical is None or communication is None:
+        final, verdict = None, Verdict.INCOMPLETE
+    else:
+        final = analytical * PART_WEIGHT + communication * PART_WEIGHT
+        verdict = _pass_or_fail(Verdict.FAIL not in (analytical_result, communication_result))
     return StudentMarks(
-        analytical,
-        communication,
-        analytical * PART_WEIGHT + communication * PART_WEIGHT,
-        critical_missed,
-        Verdict.PASS if passed else Verdict.FAIL,
+        analytical, communication, final, critical_missed, analytical_result, communication_result, verdict
     )
+
+
+def _pass_or_fail(passed: bool) -> Verdict:
+    return Verdict.PASS if passed else Verdict.FAIL
 
 
 def topic_of(case_study_file_name: str | None) -> str:
