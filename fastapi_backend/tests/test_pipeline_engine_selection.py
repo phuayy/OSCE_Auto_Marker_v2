@@ -3,7 +3,7 @@
 The unit suites pin each part on its own. This one proves the parts compose:
 the operator's stored selection reaches the router, the router's engine
 produces artifacts the pipeline can normalise, and the session records which
-engine did the work — for WhisperX, which diarises itself, and for Canary-Qwen,
+engine did the work — for WhisperX, which diarises itself, and for Cohere Transcribe,
 which needs the pipeline to add speaker labels and subtitles.
 """
 from __future__ import annotations
@@ -33,9 +33,9 @@ WHISPERX_JSON = {
         {"start": 2.0, "end": 4.0, "speaker": "SPEAKER_01", "text": "Morning."},
     ],
 }
-CANARY_SEGMENTS = [
-    {"start": 0.0, "end": 3.0, "text": "Good morning, I am the medical student."},
-    {"start": 3.0, "end": 6.0, "text": "Morning, my throat hurts."},
+COHERE_WORDS = [
+    {"text": "Morning.", "start": 0.0, "end": 2.0},
+    {"text": "Morning.", "start": 3.5, "end": 5.0},
 ]
 TURNS = [
     {"start": 0.0, "end": 3.0, "speaker": "SPEAKER_00"},
@@ -44,7 +44,7 @@ TURNS = [
 
 
 class ScriptedRunner:
-    """Fakes ffmpeg, the WhisperX CLI, the Canary script and the diariser."""
+    """Fakes ffmpeg, the WhisperX CLI, the Cohere script and the diariser."""
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -68,8 +68,8 @@ class ScriptedRunner:
         script = Path(args[0]).name
         if "--check" in args:
             # The router asks the engine whether it can run before running it;
-            # this environment has NeMo, as far as the pipeline is concerned.
-            return CommandResult(stdout="nemo-ready", stderr="")
+            # its environment is installed, as far as the pipeline is concerned.
+            return CommandResult(stdout="cohere-ready", stderr="")
         output_path = Path(args[args.index("--output") + 1])
         if script == "pyannote_diarize.py":
             output_path.write_text(json.dumps({"schema": DIARIZATION_SCHEMA, "turns": TURNS}), encoding="utf-8")
@@ -77,7 +77,7 @@ class ScriptedRunner:
 
         await self._stream(kwargs.get("on_output"), ["Progress: 50.00%...", "Progress: 100.00%..."])
         output_path.write_text(
-            json.dumps({"schema": "canary-segments-v1", "segments": CANARY_SEGMENTS}), encoding="utf-8"
+            json.dumps({"schema": "cohere-words-v1", "words": COHERE_WORDS}), encoding="utf-8"
         )
         return CommandResult(stdout="", stderr="")
 
@@ -112,6 +112,7 @@ def run_pipeline(tmp_path: Path, engine_id: str) -> tuple[FakeSessions, Scripted
         ffmpeg_bin="ffmpeg",
         ffprobe_bin="ffprobe",
         scorer_python_bin="python",
+        cohere_python_bin="cohere-python",
         whisperx_device="cpu",
         enable_scoring=False,
         enable_audio_professionalism=False,
@@ -173,13 +174,13 @@ def test_whisperx_selection_runs_the_cli_and_no_extra_diarization(tmp_path: Path
     assert final_session(sessions)["transcription"]["engineId"] == "whisperx"
 
 
-def test_canary_selection_runs_the_script_and_the_diarization_pass(tmp_path: Path) -> None:
-    sessions, runner = run_pipeline(tmp_path, "canary-qwen")
+def test_cohere_selection_runs_the_script_and_the_diarization_pass(tmp_path: Path) -> None:
+    sessions, runner = run_pipeline(tmp_path, "cohere-transcribe")
 
-    assert runner.ran("canary_qwen_transcribe.py")
+    assert runner.ran("cohere_transcribe.py")
     assert runner.ran("pyannote_diarize.py")
     assert not any(command.endswith("whisperx") for command, _ in runner.commands)
-    assert final_session(sessions)["transcription"]["engineId"] == "canary-qwen"
+    assert final_session(sessions)["transcription"]["engineId"] == "cohere-transcribe"
 
 
 def test_both_engines_yield_the_same_transcript_schema(tmp_path: Path) -> None:
@@ -187,17 +188,17 @@ def test_both_engines_yield_the_same_transcript_schema(tmp_path: Path) -> None:
     # scorers — reads this document, so the engines must be interchangeable
     # from the normaliser onwards.
     whisperx_sessions, _ = run_pipeline(tmp_path / "a", "whisperx")
-    canary_sessions, _ = run_pipeline(tmp_path / "b", "canary-qwen")
+    cohere_sessions, _ = run_pipeline(tmp_path / "b", "cohere-transcribe")
 
-    for sessions in (whisperx_sessions, canary_sessions):
+    for sessions in (whisperx_sessions, cohere_sessions):
         transcript = transcript_of(sessions)
         assert transcript["schema"] == "whisperx-segments-v1"
         assert transcript["segmentCount"] == 2
         assert [segment["speaker"] for segment in transcript["segments"]] == ["SPEAKER_00", "SPEAKER_01"]
 
 
-def test_canary_runs_produce_the_subtitle_track_the_player_needs(tmp_path: Path) -> None:
-    sessions, _ = run_pipeline(tmp_path, "canary-qwen")
+def test_cohere_runs_produce_the_subtitle_track_the_player_needs(tmp_path: Path) -> None:
+    sessions, _ = run_pipeline(tmp_path, "cohere-transcribe")
 
     outputs = final_session(sessions)["outputs"]
     assert outputs["subtitle"]["fileName"].endswith(".srt")
@@ -206,17 +207,17 @@ def test_canary_runs_produce_the_subtitle_track_the_player_needs(tmp_path: Path)
 
 
 def test_the_step_records_which_engine_and_model_ran(tmp_path: Path) -> None:
-    sessions, _ = run_pipeline(tmp_path, "canary-qwen")
+    sessions, _ = run_pipeline(tmp_path, "cohere-transcribe")
 
     step = final_session(sessions)["pipeline"]["steps"][TRANSCRIPTION_STEP]
     assert step["status"] == "completed"
-    assert step["metadata"]["engineLabel"] == "Canary-Qwen 2.5B"
-    assert step["metadata"]["model"] == "nvidia/canary-qwen-2.5b"
+    assert step["metadata"]["engineLabel"] == "Cohere Transcribe 2.0"
+    assert step["metadata"]["model"] == "CohereLabs/cohere-transcribe-2.0"
     assert step["metadata"]["diarized"] is True
 
 
 def test_live_progress_is_recorded_whichever_engine_runs(tmp_path: Path) -> None:
-    for engine_id in ("whisperx", "canary-qwen"):
+    for engine_id in ("whisperx", "cohere-transcribe"):
         sessions, _ = run_pipeline(tmp_path / engine_id, engine_id)
 
         readings = [

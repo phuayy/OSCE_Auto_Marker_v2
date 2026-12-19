@@ -63,25 +63,18 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 ```
 
-### Optional: the Canary-Qwen transcription engine
+### Optional: the Cohere Transcribe engine
 
-WhisperX is the default and needs nothing more. To also offer **NVIDIA
-Canary-Qwen 2.5B** in *Settings -> Transcription*, sync with the `canary`
-dependency group:
+WhisperX is the default and needs nothing more. **Cohere Transcribe 2.0** is the
+optional second engine. It times every word, so speakers are labelled word by
+word. It has an environment of its own, which a plain `uv sync` never touches:
 
 ```powershell
-uv sync --group canary
-uv run python scripts\canary_qwen_transcribe.py --check   # prints "nemo-ready"
+uv sync --frozen --project engines/cohere-transcribe
 ```
 
-Pass `--group canary` on every later `uv sync` on that machine: a plain
-`uv sync` prunes the environment back to base + dev and removes NeMo again.
-
-The ~5 GB checkpoint downloads itself: the backend fetches it into the
-HuggingFace cache in the background at startup when Canary-Qwen is selected
-(`TRANSCRIPTION_PREFETCH_MODELS=true`, the default), and
-`uv run python scripts\canary_qwen_transcribe.py --download` seeds the cache
-manually.
+Then pick it in *Settings -> Transcription*. See
+[engines/README.md](engines/README.md), which also covers adding another model.
 
 ## 3. Install Frontend Dependencies
 
@@ -403,19 +396,15 @@ python -c "import sys; sys.path.insert(0, 'fastapi_backend'); from app.queue.hat
 
 The root `pyproject.toml` is the canonical Python dependency file, and `uv.lock`
 is the exact resolution it produced. Both are committed; there is no separate
-backend requirements file to drift out of step. Four sets are declared there:
+backend requirements file to drift out of step. Three sets are declared there:
 the base `dependencies`, the `dev` group (`pytest`, `ruff` — installed by
-default, skip with `uv sync --no-dev`), the `canary` group (NeMo, opt in with
-`uv sync --group canary`) and the `debug` group (`openpyxl`, only for the
-hand-run `debug_scripts/`; `uv sync --group debug`). All four are resolved into
-the one lock, so an optional group cannot change what the base install gets.
+default, skip with `uv sync --no-dev`) and the `debug` group (`openpyxl`, only for the
+hand-run `debug_scripts/`; `uv sync --group debug`). All three are resolved into
+the one lock. An optional speech engine has a project and lock of its own under
+[engines/](engines/README.md), so it cannot change what the base install gets.
 
 Remember that `uv sync` is exact: it removes whatever the groups named on that
-command do not cover. If a session fails at transcription with `The NeMo
-toolkit is not installed`, a plain `uv sync` has run on a host that had the
-`canary` group — re-run it with `--group canary`, or pick WhisperX in
-*Settings -> Transcription*. The pipeline itself already falls that run back to
-WhisperX and says so in the step metadata.
+command do not cover.
 
 - `fastapi`: API framework used by `fastapi_backend/app/main.py`.
 - `uvicorn[standard]`: ASGI server and reload/runtime extras for local serving.
@@ -491,7 +480,8 @@ driver (without one `Start.cmd` transcribes on the CPU) and an IT policy that
 blocks running programs from your user folder.
 
 Options: `--online` leaves Python and the wheels out (a far smaller bundle whose
-`Install.cmd` downloads them), `--canary` adds the Canary-Qwen engine,
+`Install.cmd` downloads them), `--cohere` adds the optional
+Cohere Transcribe engine (a few GB more),
 `--dist dist` reuses an existing frontend build, and `--ffmpeg-zip` pins a
 specific ffmpeg download. An offline bundle with CUDA torch is several GB. The
 first transcription still downloads the speech models into the user profile,

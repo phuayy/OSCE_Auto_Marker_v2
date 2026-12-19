@@ -19,6 +19,9 @@ Python install. Everything lives in this folder.
 Good to know
 - The first transcription downloads the speech models (about 3 GB) into
   your user profile, so that run needs internet. Later runs do not.
+- Transcription uses WhisperX. If this bundle was built with Cohere
+  Transcribe, it can be chosen in Settings > Transcription; its model is
+  downloaded the first time it is used.
 - GPU: transcription uses the NVIDIA card if its driver is installed.
   Without it Start.cmd falls back to the CPU, which is much slower.
   Installing a GPU driver is the one thing that does need an administrator.

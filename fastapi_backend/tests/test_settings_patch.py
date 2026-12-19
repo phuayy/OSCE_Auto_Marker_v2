@@ -31,7 +31,7 @@ def test_a_patch_writes_only_the_keys_it_names(tmp_path: Path) -> None:
         "/api/admin/settings",
         json={
             "llmTranscriptPreprocess": False,
-            "transcriptionEngine": "canary-qwen",
+            "transcriptionEngine": "cohere-transcribe",
             "llmPrimary": {"providerId": "openai", "model": "gpt-4.1"},
         },
     )
@@ -41,12 +41,12 @@ def test_a_patch_writes_only_the_keys_it_names(tmp_path: Path) -> None:
     assert patched.status_code == 200, patched.text
     settings = patched.json()["settings"]
     assert settings["llmTranscriptPreprocess"] is True
-    assert settings["transcriptionEngine"] == "canary-qwen"
+    assert settings["transcriptionEngine"] == "cohere-transcribe"
     assert settings["llmPrimary"] == {"providerId": "openai", "model": "gpt-4.1"}
 
     fetched = client.get("/api/settings").json()["settings"]
     assert fetched["llmTranscriptPreprocess"] is True
-    assert fetched["transcriptionEngine"] == "canary-qwen"
+    assert fetched["transcriptionEngine"] == "cohere-transcribe"
     assert fetched["llmPrimary"] == {"providerId": "openai", "model": "gpt-4.1"}
 
 

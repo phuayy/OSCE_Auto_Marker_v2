@@ -64,19 +64,41 @@ def test_online_bundle_layout(inputs):
     assert not (bundle / "uv-cache").exists()
     assert not (bundle / "python").exists()
     manifest = json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))
-    assert manifest["offline"] is False and manifest["groups"] == []
+    assert manifest["offline"] is False and manifest["engines"] == []
     assert len(manifest["commit"]) == 40
     with zipfile.ZipFile(bundle.with_suffix(".zip")) as zf:
         assert "OSCE-Marker/Start.cmd" in zf.namelist()
 
 
 def test_launchers_are_crlf_and_rendered(inputs):
-    assert build_portable.main(_argv(inputs, "--canary")) == 0
+    assert build_portable.main(_argv(inputs)) == 0
     install = (inputs["out"] / "Install.cmd").read_bytes()
     assert b"\r\n" in install and b"\n" not in install.replace(b"\r\n", b"")
     text = install.decode("utf-8")
-    assert build_portable.SYNC_GROUP_PLACEHOLDER not in text
-    assert "--frozen --no-dev --group canary" in text
+    assert build_portable.ENGINES_PLACEHOLDER not in text
+    assert "for %%E in () do (" in text
+
+
+def test_the_optional_engine_is_installed_after_the_app_and_cannot_fail_it(inputs):
+    assert build_portable.main(_argv(inputs, "--cohere")) == 0
+    bundle = inputs["out"]
+    text = (bundle / "Install.cmd").read_text(encoding="utf-8")
+    assert text.index("goto :failed\n\nrem Optional") < text.index("for %%E in (cohere-transcribe) do (")
+    assert (bundle / "app/engines/cohere-transcribe/uv.lock").is_file()
+    assert json.loads((bundle / "bundle.json").read_text(encoding="utf-8"))["engines"] == ["cohere-transcribe"]
+
+
+def test_the_offline_payload_holds_every_chosen_environment(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / ".python-version").write_text("3.12\n", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(build_portable.subprocess, "run", lambda args, **_: calls.append(args[1:]))
+
+    build_portable.populate_offline_payload(tmp_path, Path("uv.exe"), ["cohere-transcribe"])
+
+    synced = [call[call.index("--project") + 1] for call in calls if call[0] == "sync"]
+    assert synced == [str(app), str(app / "engines" / "cohere-transcribe")]
 
 
 def test_existing_output_needs_force(inputs):

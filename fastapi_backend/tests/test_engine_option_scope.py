@@ -74,11 +74,11 @@ def test_unsafe_chains_are_refused(chain: str) -> None:
         validate_filter_chain(chain)
 
 
-def test_the_default_chain_and_both_env_defaults_pass_the_validator() -> None:
+def test_the_default_chain_and_the_env_default_pass_the_validator() -> None:
     spec = WHISPERX.parameter("audioFilters")
     assert spec is not None
     validate_filter_chain(str(spec.default))
-    validate_filter_chain(Settings().canary_audio_filters)
+    validate_filter_chain(Settings().whisperx_audio_filters)
 
 
 def test_the_option_boundary_refuses_a_graph_and_accepts_unfiltered() -> None:
@@ -116,8 +116,8 @@ def test_an_invalid_env_chain_is_flagged_at_startup() -> None:
 
 
 def test_an_env_chain_with_an_embedded_newline_is_flagged_at_startup() -> None:
-    warnings = Settings(canary_audio_filters="highpass=f=80\n,loudnorm").collect_runtime_warnings()
-    assert any("CANARY_AUDIO_FILTERS" in warning for warning in warnings)
+    warnings = Settings(whisperx_audio_filters="highpass=f=80\n,loudnorm").collect_runtime_warnings()
+    assert any("WHISPERX_AUDIO_FILTERS" in warning for warning in warnings)
 
 
 # --- which parameters are deployment-scoped ----------------------------------
@@ -130,10 +130,14 @@ def test_host_affecting_parameters_are_marked_and_tuning_ones_are_not() -> None:
         for spec in descriptor.parameters
         if spec.deployment_scoped
     }
-    assert scoped == {("whisperx", "model"), ("whisperx", "audioFilters"), ("canary-qwen", "model")}
+    assert scoped == {
+        ("whisperx", "model"),
+        ("whisperx", "audioFilters"),
+        ("cohere-transcribe", "model"),
+    }
     assert registry.deployment_scoped_options(
-        {"whisperx": {"audioFilters": "x", "minSpeakers": 3}, "canary-qwen": {"model": "m"}}
-    ) == ["whisperx.audioFilters", "canary-qwen.model"]
+        {"whisperx": {"audioFilters": "x", "minSpeakers": 3}, "cohere-transcribe": {"model": "m"}}
+    ) == ["whisperx.audioFilters", "cohere-transcribe.model"]
     assert registry.strip_deployment_scoped({"whisperx": {"audioFilters": "x", "minSpeakers": 3}, "bad": 1}) == {
         "whisperx": {"minSpeakers": 3}
     }

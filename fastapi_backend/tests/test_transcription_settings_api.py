@@ -51,7 +51,7 @@ def test_the_engine_list_describes_everything_the_form_renders(tmp_path: Path) -
     body = build_client(tmp_path).get("/api/settings/transcription-engines").json()
 
     engines = {engine["id"]: engine for engine in body["engines"]}
-    assert set(engines) == {"whisperx", "canary-qwen"}
+    assert set(engines) == {"whisperx", "cohere-transcribe"}
     whisperx = engines["whisperx"]
     assert whisperx["label"] == "WhisperX"
     assert whisperx["capabilities"]["diarization"] is True
@@ -63,15 +63,15 @@ def test_the_engine_list_describes_everything_the_form_renders(tmp_path: Path) -
 
 def test_parameters_publish_their_type_and_bounds(tmp_path: Path) -> None:
     body = build_client(tmp_path).get("/api/settings/transcription-engines").json()
-    canary = next(engine for engine in body["engines"] if engine["id"] == "canary-qwen")
+    cohere = next(engine for engine in body["engines"] if engine["id"] == "cohere-transcribe")
 
-    chunk = next(parameter for parameter in canary["parameters"] if parameter["name"] == "chunkSeconds")
-    device = next(parameter for parameter in canary["parameters"] if parameter["name"] == "device")
+    batch = next(parameter for parameter in cohere["parameters"] if parameter["name"] == "batchSize")
+    device = next(parameter for parameter in cohere["parameters"] if parameter["name"] == "device")
 
-    assert chunk["type"] == "float" and chunk["maximum"] == 40.0
+    assert batch["type"] == "int" and batch["maximum"] == 32
     assert device["type"] == "enum" and device["options"] == ["auto", "cuda", "cpu"]
-    assert canary["capabilities"]["diarization"] is False
-    assert canary["requirements"]
+    assert cohere["capabilities"]["diarization"] is False
+    assert cohere["requirements"]
 
 
 def test_defaults_reflect_this_deployment_not_the_schema(tmp_path: Path) -> None:
@@ -89,17 +89,17 @@ def test_selecting_an_engine_persists_and_is_reported_back(tmp_path: Path) -> No
 
     response = save(
         client,
-        transcriptionEngine="canary-qwen",
-        transcriptionEngineOptions={"canary-qwen": {"chunkSeconds": 25}},
+        transcriptionEngine="cohere-transcribe",
+        transcriptionEngineOptions={"cohere-transcribe": {"batchSize": 8}},
     )
 
     assert response.status_code == 200
     stored = client.get("/api/settings").json()["settings"]
-    assert stored["transcriptionEngine"] == "canary-qwen"
-    assert stored["transcriptionEngineOptions"]["canary-qwen"]["chunkSeconds"] == 25.0
+    assert stored["transcriptionEngine"] == "cohere-transcribe"
+    assert stored["transcriptionEngineOptions"]["cohere-transcribe"]["batchSize"] == 8
     assert client.get("/api/settings/transcription-engines").json()["selected"] == {
-        "engineId": "canary-qwen",
-        "options": {"chunkSeconds": 25.0},
+        "engineId": "cohere-transcribe",
+        "options": {"batchSize": 8},
     }
 
 
@@ -126,10 +126,10 @@ def test_an_unknown_engine_is_refused(tmp_path: Path) -> None:
 def test_an_out_of_range_option_is_refused_at_the_form(tmp_path: Path) -> None:
     client = build_client(tmp_path)
 
-    response = save(client, transcriptionEngineOptions={"canary-qwen": {"chunkSeconds": 900}})
+    response = save(client, transcriptionEngineOptions={"cohere-transcribe": {"batchSize": 900}})
 
     assert response.status_code == 422
-    assert "Chunk length" in response.text
+    assert "Batch size" in response.text
 
 
 def test_an_unknown_option_name_is_refused(tmp_path: Path) -> None:
@@ -149,19 +149,35 @@ def test_options_for_other_engines_survive_a_switch(tmp_path: Path) -> None:
 
     save(
         client,
-        transcriptionEngine="canary-qwen",
-        transcriptionEngineOptions={"whisperx": {"batchSize": 4}, "canary-qwen": {"batchSize": 2}},
+        transcriptionEngine="cohere-transcribe",
+        transcriptionEngineOptions={"whisperx": {"batchSize": 4}, "cohere-transcribe": {"batchSize": 2}},
     )
 
     stored = client.get("/api/settings").json()["settings"]["transcriptionEngineOptions"]
     assert stored["whisperx"]["batchSize"] == 4
-    assert stored["canary-qwen"]["batchSize"] == 2
+    assert stored["cohere-transcribe"]["batchSize"] == 2
 
 
 def test_an_empty_selection_means_the_deployment_default(tmp_path: Path) -> None:
-    client = build_client(tmp_path, transcription_engine="canary-qwen")
+    client = build_client(tmp_path, transcription_engine="cohere-transcribe")
 
     assert save(client, transcriptionEngine="").status_code == 200
     body = client.get("/api/settings/transcription-engines").json()
-    assert body["selected"]["engineId"] == "canary-qwen"
-    assert body["defaultEngineId"] == "canary-qwen"
+    assert body["selected"]["engineId"] == "cohere-transcribe"
+    assert body["defaultEngineId"] == "cohere-transcribe"
+
+
+def test_a_stored_engine_this_release_dropped_reads_as_the_default_and_can_be_replaced(tmp_path: Path) -> None:
+    # An upgraded deployment still holds "canary-qwen", which earlier releases shipped.
+    client = build_client(tmp_path)
+    stored = {"transcriptionEngine": "canary-qwen", "transcriptionEngineOptions": {"canary-qwen": {"model": "m"}}}
+    asyncio.run(client.app.state.container.app_settings.set_values(stored))
+
+    assert client.get("/api/settings").status_code == 200
+    assert client.get("/api/settings/transcription-engines").json()["selected"]["engineId"] == "whisperx"
+
+    saved = client.patch(
+        "/api/admin/settings", json={"transcriptionEngine": "cohere-transcribe", "transcriptionEngineOptions": {}}
+    )
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["settings"]["transcriptionEngine"] == "cohere-transcribe"

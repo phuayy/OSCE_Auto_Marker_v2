@@ -1,6 +1,6 @@
 """Subtitle rendering for engines that write none of their own.
 
-WhisperX emits SRT and VTT itself. Canary-Qwen returns segments only, so these
+WhisperX emits SRT and VTT itself. Cohere Transcribe returns timed words only, so these
 files are rendered from them — and the workspace video player, the download
 links and the corpus-correction rewrite all read them, so the cue numbering and
 timestamp format have to match what WhisperX would have written.

@@ -2,7 +2,7 @@
 
 The three scorers read speaker-tagged dialogue: content scoring credits the
 *student's* questions, and communication scoring reads the turn structure. An
-engine that returns plain text (Canary-Qwen and most non-Whisper systems) would
+engine that returns text alone (Cohere Transcribe and most non-Whisper systems) would
 therefore hand the scorers a transcript in which nobody can be told apart, so
 the router runs a standalone pyannote pass and merges its speaker turns onto
 the engine's segments here.
@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,16 @@ logger = logging.getLogger(__name__)
 
 DIARIZATION_SCHEMA = "speaker-turns-v1"
 UNKNOWN_SPEAKER = "SPEAKER_UNKNOWN"
+
+# A word in the pause between two turns belongs to the nearer one if it is at
+# most this far away: the diariser closes a turn a little early or opens it a
+# little late. Further out, nobody was heard speaking and nobody is named.
+WORD_TURN_GAP_SECONDS = 0.5
+# Where a run of timed words is cut into transcript lines, besides a change of
+# speaker and the end of a sentence.
+LINE_PAUSE_SECONDS = 1.0
+LINE_MAX_SECONDS = 30.0
+_SENTENCE_END = re.compile(r"[.?!\u2026][\"')\]]*$")
 
 
 def overlap_seconds(start_a: float, end_a: float, start_b: float, end_b: float) -> float:
@@ -48,14 +59,7 @@ def assign_speakers(
     marking than an admitted unknown, because it silently moves a student's
     words onto the simulated patient.
     """
-    usable_turns = [
-        (float(turn["start"]), float(turn["end"]), str(turn["speaker"]))
-        for turn in turns or []
-        if isinstance(turn, dict)
-        and turn.get("speaker")
-        and turn.get("start") is not None
-        and turn.get("end") is not None
-    ]
+    usable_turns = _usable_turns(turns)
     if not usable_turns:
         return 0
 
@@ -66,17 +70,85 @@ def assign_speakers(
         start = float(segment.get("start") or 0.0)
         end_value = segment.get("end")
         end = float(end_value) if end_value is not None else start
-        totals: dict[str, float] = {}
-        for turn_start, turn_end, speaker in usable_turns:
-            overlap = overlap_seconds(start, end, turn_start, turn_end)
-            if overlap > 0:
-                totals[speaker] = totals.get(speaker, 0.0) + overlap
-        if not totals:
+        speaker = _most_overlapped(start, end, usable_turns)
+        if speaker is None:
             continue
-        # Ties break on the label to keep the merge deterministic across runs.
-        segment["speaker"] = max(sorted(totals), key=lambda speaker: totals[speaker])
+        segment["speaker"] = speaker
         labelled += 1
     return labelled
+
+
+def segments_from_words(
+    words: list[dict[str, Any]],
+    turns: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Transcript lines from an engine that times every word.
+
+    The speaker is decided per word, so a reply that starts in the middle of a
+    decoded window becomes its own line instead of being credited to whoever
+    spoke most in that window. A line also ends with its sentence, at a pause,
+    and before it grows too long to read beside the video.
+
+    A word with no time keeps its place in the text: it takes the moment the
+    word before it ended. Lines whose speaker is not known carry no
+    ``speaker`` key.
+    """
+    usable_turns = _usable_turns(turns)
+    lines: list[dict[str, Any]] = []
+    clock = 0.0
+    for word in words or []:
+        text = str(word.get("text") or "").strip()
+        if not text:
+            continue
+        start = float(word["start"]) if word.get("start") is not None else clock
+        end = max(float(word["end"]), start) if word.get("end") is not None else start
+        clock = end
+        speaker = _most_overlapped(start, end, usable_turns) or _nearest(start, end, usable_turns)
+        line = lines[-1] if lines else None
+        if (
+            line is None
+            or line.get("speaker") != speaker
+            or _SENTENCE_END.search(line["text"])
+            or start - line["end"] > LINE_PAUSE_SECONDS
+            or end - line["start"] > LINE_MAX_SECONDS
+        ):
+            lines.append({"start": start, "end": end, "text": text} | ({"speaker": speaker} if speaker else {}))
+        else:
+            line["text"] += f" {text}"
+            line["end"] = max(line["end"], end)
+    return lines
+
+
+_Turn = tuple[float, float, str]
+
+
+def _usable_turns(turns: list[dict[str, Any]]) -> list[_Turn]:
+    return [
+        (float(turn["start"]), float(turn["end"]), str(turn["speaker"]))
+        for turn in turns or []
+        if isinstance(turn, dict)
+        and turn.get("speaker")
+        and turn.get("start") is not None
+        and turn.get("end") is not None
+    ]
+
+
+def _most_overlapped(start: float, end: float, turns: list[_Turn]) -> str | None:
+    totals: dict[str, float] = {}
+    for turn_start, turn_end, speaker in turns:
+        overlap = overlap_seconds(start, end, turn_start, turn_end)
+        if overlap > 0:
+            totals[speaker] = totals.get(speaker, 0.0) + overlap
+    # Ties break on the label to keep the merge deterministic across runs.
+    return max(sorted(totals), key=lambda speaker: totals[speaker]) if totals else None
+
+
+def _nearest(start: float, end: float, turns: list[_Turn]) -> str | None:
+    def distance(turn: _Turn) -> float:
+        return max(turn[0] - end, start - turn[1], 0.0)
+
+    nearest = min(turns, key=lambda turn: (distance(turn), turn[2]), default=None)
+    return nearest[2] if nearest is not None and distance(nearest) <= WORD_TURN_GAP_SECONDS else None
 
 
 class PyannoteDiarizer:

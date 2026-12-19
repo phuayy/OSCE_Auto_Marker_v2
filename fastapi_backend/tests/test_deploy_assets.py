@@ -12,6 +12,7 @@ Run: cd fastapi_backend && uv run --no-sync pytest tests/test_deploy_assets.py -
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -633,3 +634,64 @@ def test_restore_paths_log_backup_and_restore_timestamps() -> None:
     # backup_database.py's JSON) so a restore's JSONL entry can show backup
     # time vs. restore time, per the needs_operator / auto-rollback report.
     assert "backupCreatedAt" in deploy_text or "BackupCreatedAt" in deploy_text
+
+
+# --- optional engine environments (host.config.json "engines") ----------------
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="Windows PowerShell only")
+def test_an_engine_that_cannot_be_installed_never_fails_the_deploy(tmp_path: Path) -> None:
+    # The engines are optional and fall back to WhisperX, so one failed download
+    # must not roll back a good release. Run for real, with a stub uv.
+    for name in ("good", "broken"):
+        (tmp_path / "engines" / name).mkdir(parents=True)
+        (tmp_path / "engines" / name / "pyproject.toml").write_text("", encoding="utf-8")
+    calls = tmp_path / "calls.txt"
+    (tmp_path / "uv.cmd").write_text(
+        f'@echo %*>>"{calls}"\n@echo %* | findstr broken >nul && exit /b 2\n@exit /b 0\n', encoding="utf-8"
+    )
+    command = (
+        "$ErrorActionPreference = 'Stop'; "
+        f"Import-Module '{DEPLOY_WINDOWS / 'OsceDeploy.psm1'}'; "
+        f"$env:PATH = '{tmp_path};' + $env:PATH; "
+        f"Sync-OsceEngineEnvironments -RepoDir '{tmp_path}' -Engines @('broken', '<typo>', 'from-a-newer-version', 'good'); "
+        "Write-Output 'deploy went on'"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "deploy went on" in result.stdout
+    assert [line.split("engines")[-1].strip("\\ \"") for line in calls.read_text().splitlines()] == ["broken", "good"]
+    assert "'broken' could not be installed" in result.stdout
+    assert "'from-a-newer-version' is not part of this version" in result.stdout
+
+
+@pytest.mark.skipif(shutil.which("powershell") is None, reason="Windows PowerShell only")
+def test_a_host_that_still_lists_the_canary_group_can_be_deployed(tmp_path: Path) -> None:
+    # The group is gone, and "uv sync --group canary" would fail every deploy.
+    config = json.loads((DEPLOY_WINDOWS / "host.config.example.json").read_text(encoding="utf-8"))
+    path = tmp_path / "host.config.json"
+    path.write_text(json.dumps({**config, "uvGroups": ["canary", "debug"]}), encoding="utf-8")
+    command = f"Import-Module '{DEPLOY_WINDOWS / 'OsceDeploy.psm1'}'; (Get-OsceHostConfig -Path '{path}').uvGroups"
+
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines()[-1] == "debug" and "\ncanary" not in result.stdout
+
+
+@pytest.mark.parametrize("script", ["Deploy-Release.ps1", "Rollback-Release.ps1"])
+def test_every_backend_sync_is_followed_by_the_engines(script: str) -> None:
+    text = (DEPLOY_WINDOWS / script).read_text(encoding="utf-8")
+
+    assert text.count("Sync-OsceEngineEnvironments -RepoDir $repoDir") == text.count("@(Get-UvSyncArgs)")

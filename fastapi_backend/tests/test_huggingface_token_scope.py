@@ -1,10 +1,10 @@
 """The HuggingFace token reaches exactly the subprocesses that fetch gated
 weights, and no other.
 
-Pyannote diarisation, the Canary-Qwen transcription and the Canary weight
-prefetch are handed the token the deployment resolved
+Pyannote diarisation, and the run and the weight prefetch of a speech engine
+whose weights are gated, are handed the token the deployment resolved
 (``AuthService.runtime.whisperx_hf_token``), explicitly. Everything else the
-pipeline launches (ffmpeg, the scorers, the detectors, the Canary
+pipeline launches (ffmpeg, the scorers, the detectors, an engine's
 availability probe) starts from ``Settings.subprocess_env`` and must not see
 the token, even when this API process holds one in its own environment.
 
@@ -27,9 +27,9 @@ from app.core.config import Settings
 from app.core.process import CommandRunner
 from app.core.resources import ResourceLease
 from app.pipeline.media import MediaPipeline
-from app.pipeline.transcription.canary_qwen_engine import CanaryQwenEngine
 from app.pipeline.transcription.diarization import DIARIZATION_SCHEMA, PyannoteDiarizer
 from tests.fixtures.events import RecordingEvents
+from tests.fixtures.plain_text_engine import PlainTextEngine
 
 RESOLVED_TOKEN = "hf_resolved_by_auth_service"
 
@@ -44,7 +44,7 @@ log = Path(__file__).with_name("env-" + Path(__file__).stem + ".jsonl")
 with log.open("a", encoding="utf-8") as handle:
     handle.write(json.dumps({"argv": sys.argv[1:], "env": seen}) + "\n")
 if "--check" in sys.argv:
-    print("nemo-ready")
+    print("plain-ready")
 elif "--download" in sys.argv:
     print("model-ready")
 elif "--output" in sys.argv:
@@ -69,7 +69,7 @@ def stack(tmp_path: Path, monkeypatch):
     scripts_dir = tmp_path / "scripts"
     scripts_dir.mkdir()
     stub = _STUB.replace("SCHEMA", repr(DIARIZATION_SCHEMA))
-    for name in ("canary_qwen_transcribe.py", "pyannote_diarize.py"):
+    for name in ("plain_text_transcribe.py", "pyannote_diarize.py"):
         (scripts_dir / name).write_text(stub, encoding="utf-8")
 
     settings = Settings(
@@ -84,7 +84,7 @@ def stack(tmp_path: Path, monkeypatch):
     auth = SimpleNamespace(runtime=SimpleNamespace(whisperx_hf_token=RESOLVED_TOKEN))
     media = MediaPipeline(settings, runner, events, auth, gpu=ResourceLease.unbounded())
     diarizer = PyannoteDiarizer(settings, runner, events, auth)
-    engine = CanaryQwenEngine(settings, runner, events, media, diarizer)
+    engine = PlainTextEngine(settings, runner, events, media, diarizer)
     return SimpleNamespace(
         settings=settings,
         runner=runner,
@@ -95,11 +95,11 @@ def stack(tmp_path: Path, monkeypatch):
     )
 
 
-def test_canary_prefetch_receives_only_the_resolved_token(stack) -> None:
+def test_a_gated_prefetch_receives_only_the_resolved_token(stack) -> None:
     result = asyncio.run(stack.engine.prefetch())
 
     assert result.ready is True
-    probe, download = _seen(stack.scripts_dir, "canary_qwen_transcribe")
+    probe, download = _seen(stack.scripts_dir, "plain_text_transcribe")
     assert "--check" in probe["argv"]
     assert probe["env"] == {
         "HF_TOKEN": None,

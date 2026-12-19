@@ -1,12 +1,12 @@
-"""The Canary-Qwen engine.
+"""What every engine gets from ``SubprocessEngine``.
 
-Canary returns punctuated text and nothing else, so this engine has to supply
-everything else the pipeline expects: chunked decoding through a subprocess,
-speaker labels from a separate diarisation pass, subtitles rendered from the
-segments, and a raw JSON document in the shape the normaliser reads.
+A speech model returns text and little else, so the base supplies the rest of
+what the pipeline expects: a run through a subprocess, speaker labels from a
+separate diarisation pass, subtitles rendered from the segments, and a raw JSON
+document in the shape the normaliser reads.
 
-The NeMo model is never loaded here — the subprocess boundary is faked, exactly
-as the scorer suites fake theirs.
+No model is loaded here. The subprocess boundary is faked, exactly as the
+scorer suites fake theirs.
 """
 from __future__ import annotations
 
@@ -23,14 +23,14 @@ from app.core.resources import ResourceLease
 from app.core.exceptions import EmptyTranscriptError
 from app.core.process import CommandResult
 from app.pipeline.media import MediaPipeline
-from app.pipeline.transcription.canary_qwen_engine import CanaryQwenEngine
 from app.pipeline.transcription.base import TranscriptionRequest
 from app.pipeline.transcription.diarization import DIARIZATION_SCHEMA, PyannoteDiarizer
 
 from tests.test_transcription_diarization import stub_script_root
 from tests.fixtures.events import RecordingEvents as FakeEvents
+from tests.fixtures.plain_text_engine import MODEL, SCRIPT, PlainTextEngine
 
-CANARY_SEGMENTS = [
+SEGMENTS = [
     {"start": 0.0, "end": 30.0, "text": "Good morning, I am the medical student."},
     {"start": 28.0, "end": 55.0, "text": "Morning doctor, my throat hurts."},
 ]
@@ -38,11 +38,11 @@ TURNS = [
     {"start": 0.0, "end": 27.0, "speaker": "SPEAKER_00"},
     {"start": 27.0, "end": 60.0, "speaker": "SPEAKER_01"},
 ]
-CANARY_STDOUT = ["Loading nvidia/canary-qwen-2.5b...", "Progress: 50.00%...", "Progress: 100.00%..."]
+STDOUT = ["Loading the model...", "Progress: 50.00%...", "Progress: 100.00%..."]
 
 
 class FakeRunner:
-    """Fakes ffmpeg, the Canary script and the diarisation script."""
+    """Fakes ffmpeg, the model's script and the diarisation script."""
 
     def __init__(
         self,
@@ -83,7 +83,7 @@ class FakeRunner:
                     await result
         if self.segments is not None:
             Path(args[args.index("--output") + 1]).write_text(
-                json.dumps({"schema": "canary-segments-v1", "segments": self.segments}), encoding="utf-8"
+                json.dumps({"schema": "plain-text-v1", "segments": self.segments}), encoding="utf-8"
             )
         return CommandResult(stdout="", stderr="")
 
@@ -100,7 +100,7 @@ def build(
     diarization_error: bool = False,
     write_output: bool = True,
     **setting_overrides: Any,
-) -> tuple[CanaryQwenEngine, FakeRunner, FakeEvents]:
+) -> tuple[PlainTextEngine, FakeRunner, FakeEvents]:
     settings = Settings(
         root_dir=stub_script_root(tmp_path),
         backend_root=tmp_path,
@@ -111,19 +111,19 @@ def build(
     )
     runner = FakeRunner(
         settings,
-        (CANARY_SEGMENTS if segments is None else segments) if write_output else None,
+        (SEGMENTS if segments is None else segments) if write_output else None,
         TURNS if turns is None else turns,
-        CANARY_STDOUT if stdout is None else stdout,
+        STDOUT if stdout is None else stdout,
         diarization_error,
     )
     events = FakeEvents()
     auth = SimpleNamespace(runtime=SimpleNamespace(whisperx_hf_token="hf-token"))
     media = MediaPipeline(settings, runner, events, auth, gpu=ResourceLease.unbounded())
     diarizer = PyannoteDiarizer(settings, runner, events, auth)
-    return CanaryQwenEngine(settings, runner, events, media, diarizer), runner, events
+    return PlainTextEngine(settings, runner, events, media, diarizer), runner, events
 
 
-def transcribe(engine: CanaryQwenEngine, tmp_path: Path, **request_overrides: Any):
+def transcribe(engine: PlainTextEngine, tmp_path: Path, **request_overrides: Any):
     audio_path = tmp_path / "session-1.mp3"
     audio_path.write_bytes(b"fake-mp3")
     output_dir = tmp_path / "artifacts"
@@ -141,7 +141,7 @@ def transcribe(engine: CanaryQwenEngine, tmp_path: Path, **request_overrides: An
 
 def test_the_engine_declares_what_it_cannot_do(tmp_path: Path) -> None:
     # These flags are what make the router add a diarisation pass and render
-    # subtitles; getting them wrong silently degrades every Canary run.
+    # subtitles; getting them wrong silently degrades every run.
     engine, _, _ = build(tmp_path)
 
     capabilities = engine.descriptor.capabilities
@@ -153,18 +153,15 @@ def test_the_engine_declares_what_it_cannot_do(tmp_path: Path) -> None:
 def test_script_arguments_carry_the_resolved_options(tmp_path: Path) -> None:
     engine, runner, _ = build(tmp_path)
 
-    transcribe(engine, tmp_path, options={"chunkSeconds": 25.0, "batchSize": 2, "device": "cpu", "dtype": "float32"})
+    transcribe(engine, tmp_path, options={"batchSize": 2})
 
-    args = runner.script_args("canary_qwen_transcribe.py")
-    assert args[args.index("--chunk-seconds") + 1] == "25.0"
+    args = runner.script_args(SCRIPT)
     assert args[args.index("--batch-size") + 1] == "2"
-    assert args[args.index("--device") + 1] == "cpu"
-    assert args[args.index("--dtype") + 1] == "float32"
-    assert args[args.index("--model") + 1] == "nvidia/canary-qwen-2.5b"
+    assert args[args.index("--model") + 1] == MODEL
 
 
 def test_audio_is_converted_before_the_model_sees_it(tmp_path: Path) -> None:
-    # Canary requires 16 kHz mono; the extracted MP3 must stay untouched
+    # Speech models take 16 kHz mono; the extracted MP3 must stay untouched
     # because the audio-professionalism scorer measures loudness on it.
     engine, runner, _ = build(tmp_path)
 
@@ -248,7 +245,7 @@ def test_the_artifact_is_marked_so_whisperx_never_resumes_from_it(tmp_path: Path
     payload = json.loads(result.json_path.read_text(encoding="utf-8"))
     media = MediaPipeline(runner.settings, runner, FakeEvents(), SimpleNamespace(runtime=None), gpu=ResourceLease.unbounded())
 
-    assert payload["engine"] == "canary-qwen"
+    assert payload["engine"] == "plain-text"
     # The WhisperX cache probe must reject another engine's artifact.
     cached = asyncio.run(
         media.find_existing_whisperx_outputs(
@@ -287,18 +284,18 @@ def test_a_missing_output_file_is_reported(tmp_path: Path) -> None:
         transcribe(engine, tmp_path)
 
 
-def test_availability_reports_a_missing_nemo_install(tmp_path: Path) -> None:
+def test_availability_reports_a_missing_toolkit(tmp_path: Path) -> None:
     engine, _, _ = build(tmp_path)
 
     class ProbeRunner:
         async def run(self, _command: str, _args: list[str], _label: str, **_kwargs: Any) -> CommandResult:
-            return CommandResult(stdout="nemo-missing\n", stderr="")
+            return CommandResult(stdout="plain-missing\n", stderr="")
 
     engine.runner = ProbeRunner()
     availability = asyncio.run(engine.availability())
 
     assert availability.available is False
-    assert "NeMo" in availability.reason
+    assert availability.reason == engine.not_installed_reason
 
 
 def test_availability_confirms_an_installed_toolkit(tmp_path: Path) -> None:
@@ -306,7 +303,7 @@ def test_availability_confirms_an_installed_toolkit(tmp_path: Path) -> None:
 
     class ProbeRunner:
         async def run(self, _command: str, _args: list[str], _label: str, **_kwargs: Any) -> CommandResult:
-            return CommandResult(stdout="nemo-ready\n", stderr="")
+            return CommandResult(stdout="plain-ready\n", stderr="")
 
     engine.runner = ProbeRunner()
 
@@ -324,7 +321,7 @@ def test_the_availability_probe_is_cached_between_settings_loads(tmp_path: Path)
 
         async def run(self, _command: str, _args: list[str], _label: str, **_kwargs: Any) -> CommandResult:
             self.calls += 1
-            return CommandResult(stdout="nemo-ready", stderr="")
+            return CommandResult(stdout="plain-ready", stderr="")
 
     probe = CountingRunner()
     engine.runner = probe
@@ -335,12 +332,12 @@ def test_the_availability_probe_is_cached_between_settings_loads(tmp_path: Path)
 
 
 def test_the_cached_answer_expires(tmp_path: Path) -> None:
-    # Installing NeMo must take effect without restarting the API.
+    # Installing the toolkit must take effect without restarting the API.
     engine, _, _ = build(tmp_path)
 
     class ReadyRunner:
         async def run(self, _command: str, _args: list[str], _label: str, **_kwargs: Any) -> CommandResult:
-            return CommandResult(stdout="nemo-ready", stderr="")
+            return CommandResult(stdout="plain-ready", stderr="")
 
     engine.runner = ReadyRunner()
     asyncio.run(engine.availability())
@@ -360,7 +357,7 @@ class PrefetchRunner:
     async def run(self, _command: str, args: list[str], _label: str, **kwargs: Any) -> CommandResult:
         self.calls.append((list(args), dict(kwargs)))
         if "--check" in args:
-            return CommandResult(stdout="nemo-ready" if self.ready else "nemo-missing", stderr="")
+            return CommandResult(stdout="plain-ready" if self.ready else "plain-missing", stderr="")
         return CommandResult(stdout=self.download_stdout, stderr="")
 
     def download_call(self) -> tuple[list[str], dict[str, Any]]:
@@ -368,14 +365,14 @@ class PrefetchRunner:
 
 
 def test_prefetch_downloads_the_configured_checkpoint(tmp_path: Path) -> None:
-    engine, _, _ = build(tmp_path, canary_model="nvidia/canary-qwen-2.5b")
+    engine, _, _ = build(tmp_path)
     runner = PrefetchRunner()
     engine.runner = runner
 
     result = asyncio.run(engine.prefetch())
 
     args, kwargs = runner.download_call()
-    assert args[args.index("--model") + 1] == "nvidia/canary-qwen-2.5b"
+    assert args[args.index("--model") + 1] == MODEL
     # A cold multi-gigabyte fetch must outlive the subprocess watchdog.
     assert kwargs["timeout_seconds"] is None
     # The same HuggingFace token the diarisation pass uses authorises the fetch.
@@ -383,7 +380,17 @@ def test_prefetch_downloads_the_configured_checkpoint(tmp_path: Path) -> None:
     assert result.ready is True
 
 
-def test_prefetch_is_skipped_when_nemo_is_missing(tmp_path: Path) -> None:
+def test_prefetch_downloads_the_checkpoint_a_run_would_use(tmp_path: Path) -> None:
+    engine, _, _ = build(tmp_path)
+    engine.runner = PrefetchRunner()
+
+    asyncio.run(engine.prefetch(engine.resolve_options({"model": "org/other-checkpoint"})))
+
+    args, _ = engine.runner.download_call()
+    assert args[args.index("--model") + 1] == "org/other-checkpoint"
+
+
+def test_prefetch_is_skipped_when_the_toolkit_is_missing(tmp_path: Path) -> None:
     # Nothing to download into: the settings screen already reports why.
     engine, _, _ = build(tmp_path)
     runner = PrefetchRunner(ready=False)

@@ -42,7 +42,7 @@ def test_avg_logprob_at_threshold_is_kept() -> None:
 
 
 def test_missing_avg_logprob_is_screened_on_text_alone() -> None:
-    # Canary-Qwen reports no per-segment confidence.
+    # Cohere Transcribe reports no per-segment confidence.
     segment = make_segment("Any allergies to medication that you know of?")
     _, flags = screen_segments([segment])
 

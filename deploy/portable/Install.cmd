@@ -23,8 +23,15 @@ if exist "%BUNDLE%\uv-cache\" (
   echo Downloading Python and the packages. This needs internet and several GB.
 )
 
-"%UV%" sync --project "%BUNDLE%\app" --frozen --no-dev __SYNC_GROUP_ARGS__
+"%UV%" sync --project "%BUNDLE%\app" --frozen --no-dev
 if errorlevel 1 goto :failed
+
+rem Optional speech engines, each in its own environment. The app works without them.
+for %%E in (__ENGINES__) do (
+  echo Installing the optional %%E engine.
+  "%UV%" sync --project "%BUNDLE%\app\engines\%%E" --frozen --no-dev
+  if errorlevel 1 echo Could not install %%E. The app transcribes with WhisperX instead.
+)
 
 if not exist "%BUNDLE%\app\.env" copy "%BUNDLE%\app\.env.example" "%BUNDLE%\app\.env" >nul
 
