@@ -24,7 +24,8 @@ export const PipelineStep = Object.freeze({
   "CONTENT_SCORING": "content_scoring",
   "ASSESSMENT_PERSISTENCE": "assessment_persistence",
   "PERSON_DETECTION": "person_detection",
-  "BELL_DETECTION": "bell_detection"
+  "BELL_DETECTION": "bell_detection",
+  "STITCHING": "stitching"
 });
 
 export const StepStatus = Object.freeze({
@@ -81,6 +82,11 @@ export const PlaybackStep = Object.freeze({
   "TRANSCODE": "transcode"
 });
 
+export const StitchMethod = Object.freeze({
+  "COPY": "copy",
+  "REENCODE": "reencode"
+});
+
 export const UploadProbeStatus = Object.freeze({
   "PENDING": "pending",
   "READY": "ready",
@@ -110,7 +116,8 @@ export const TaskType = Object.freeze({
   "PROCESS_SESSION": "process_session",
   "AUTO_CROP": "auto_crop",
   "EXPORT_CLIPS": "export_clips",
-  "PREPARE_MEDIA": "prepare_media"
+  "PREPARE_MEDIA": "prepare_media",
+  "STITCH_RECORDING": "stitch_recording"
 });
 
 export const Workflow = Object.freeze({

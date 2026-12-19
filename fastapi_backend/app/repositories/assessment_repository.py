@@ -20,8 +20,8 @@ from app.database.models import (
 from app.core.utils import utc_iso
 from app.database.orm import OrmDatabase
 from app.domain.enums import AssessmentResultStatus
-from app.domain.mark_sheet_workbook import MarkSheetResultRow
-from app.domain.results_export import CriterionExportRow, ResultsExportFilter
+from app.domain.mark_sheet import ScoredStudentInfo
+from app.domain.results_export import CriterionExportRow, ResultsExportFilter, ScoredResultType
 
 
 def _communication_rubric_id(payload: dict[str, Any]) -> str | None:
@@ -399,9 +399,72 @@ class AssessmentRepository:
                 timestamp=row.timestamp,
             )
 
+    async def mark_sheet_details(
+        self, export_filter: ResultsExportFilter, *, snapshot: AsyncSession
+    ) -> tuple[dict[str, ScoredStudentInfo], dict[str, list[Any]]]:
+        """What the Excel mark sheet needs beyond the criterion rows: each
+        scored session's case study, feedback and communication scale, and each
+        recording's clip list. Read as JSON paths, so no whole score sheet or
+        session document is loaded."""
+        sheet = AssessmentResultRecord.payload_json
+        rows = await snapshot.execute(
+            self._filtered(
+                select(
+                    AssessmentSessionRecord.id,
+                    AssessmentSessionRecord.parent_session_id,
+                    AssessmentSessionRecord.case_study_file_name,
+                    AssessmentSessionRecord.payload_json["clipSource", "clipId"].as_string().label("clip_id"),
+                    AssessmentResultRecord.result_type,
+                    sheet["keep_start_stop"].label("keep_start_stop"),
+                    sheet["overall_summary"].as_string().label("overall_summary"),
+                    sheet["scoring_scale"].label("scoring_scale"),
+                    sheet["scoring_summary", "pass_threshold"].label("pass_threshold"),
+                )
+                .select_from(AssessmentResultRecord)
+                .join(
+                    AssessmentSessionRecord,
+                    AssessmentResultRecord.assessment_session_id == AssessmentSessionRecord.id,
+                )
+                .join(StudentRecord, AssessmentSessionRecord.student_id == StudentRecord.id),
+                export_filter,
+            )
+        )
+        fields: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            info = fields.setdefault(
+                row.id,
+                {
+                    "session_id": row.id,
+                    "root_session_id": row.parent_session_id or row.id,
+                    "is_clip": bool(row.parent_session_id),
+                    "clip_id": row.clip_id,
+                    "case_study_file_name": row.case_study_file_name,
+                },
+            )
+            if row.result_type == ScoredResultType.COMMUNICATION:
+                info["scoring_scale"] = row.scoring_scale
+                info["pass_threshold"] = row.pass_threshold
+                info["communication_comment"] = row.overall_summary or ""
+            elif isinstance(row.keep_start_stop, dict):
+                info["keep_start_stop"] = row.keep_start_stop
+        infos = {session_id: ScoredStudentInfo(**info) for session_id, info in fields.items()}
+
+        recordings = {info.root_session_id for info in infos.values() if info.is_clip}
+        clip_lists = await snapshot.execute(
+            select(SessionRecord.id, SessionRecord.payload["outputs", "videoClips"].label("clips")).where(
+                SessionRecord.id.in_(recordings)
+            )
+        )
+        return infos, {row.id: row.clips for row in clip_lists if isinstance(row.clips, list)}
+
     @staticmethod
-    def _criterion_export_query(export_filter: ResultsExportFilter) -> Select[Any]:
-        root_id = func.coalesce(AssessmentSessionRecord.parent_session_id, AssessmentSessionRecord.id)
+    def _root_id() -> Any:
+        """The recording a scored session belongs to: its parent, or itself."""
+        return func.coalesce(AssessmentSessionRecord.parent_session_id, AssessmentSessionRecord.id)
+
+    @classmethod
+    def _criterion_export_query(cls, export_filter: ResultsExportFilter) -> Select[Any]:
+        root_id = cls._root_id()
         query = (
             select(
                 AssessmentSessionRecord.id,
@@ -444,15 +507,17 @@ class AssessmentRepository:
                 AssessmentCriterionRecord.id,
             )
         )
-        return AssessmentRepository._apply_export_filter(query, export_filter, root_id)
+        return cls._filtered(query, export_filter)
 
-    @staticmethod
-    def _apply_export_filter(query: Select[Any], export_filter: ResultsExportFilter, root_id: Any) -> Select[Any]:
-        """The filter's dimensions as WHERE clauses — shared by the CSV export
-        and the mark-sheet workbook, so both keep exactly the same results."""
-        query = query.where(AssessmentResultRecord.result_type.in_([kind.value for kind in export_filter.result_types]))
+    @classmethod
+    def _filtered(cls, query: Select[Any], export_filter: ResultsExportFilter) -> Select[Any]:
+        """Keep what the filter keeps, in a query over results, their scored
+        sessions and students."""
+        query = query.where(
+            AssessmentResultRecord.result_type.in_([kind.value for kind in export_filter.result_types])
+        )
         if export_filter.root_session_ids:
-            query = query.where(root_id.in_(export_filter.root_session_ids))
+            query = query.where(cls._root_id().in_(export_filter.root_session_ids))
         if export_filter.session_ids:
             query = query.where(AssessmentSessionRecord.id.in_(export_filter.session_ids))
         if export_filter.student_ids:
@@ -462,134 +527,6 @@ class AssessmentRepository:
         if export_filter.created_until is not None:
             query = query.where(AssessmentSessionRecord.created_at < export_filter.created_until)
         return query
-
-    # Criterion rows are fetched for this many results per IN (...) list,
-    # comfortably under every backend's bound-parameter limit.
-    MARK_SHEET_ID_BATCH = 500
-
-    def _mark_sheet_query(self, export_filter: ResultsExportFilter) -> Select[Any]:
-        root_id = func.coalesce(AssessmentSessionRecord.parent_session_id, AssessmentSessionRecord.id)
-        live = aliased(SessionRecord)
-        query = (
-            select(
-                AssessmentSessionRecord.id,
-                AssessmentSessionRecord.parent_session_id,
-                AssessmentSessionRecord.session_name,
-                AssessmentSessionRecord.created_at,
-                AssessmentSessionRecord.payload_json.label("assessment_payload"),
-                StudentRecord.display_name.label("student_name"),
-                AssessmentResultRecord.id.label("result_id"),
-                AssessmentResultRecord.result_type,
-                AssessmentResultRecord.payload_json.label("sheet"),
-                SessionRecord.id.label("root_id"),
-                SessionRecord.name.label("root_name"),
-                SessionRecord.created_at.label("root_created_at"),
-                live.name.label("live_name"),
-            )
-            .select_from(AssessmentResultRecord)
-            .join(
-                AssessmentSessionRecord,
-                AssessmentResultRecord.assessment_session_id == AssessmentSessionRecord.id,
-            )
-            .join(StudentRecord, AssessmentSessionRecord.student_id == StudentRecord.id)
-            .outerjoin(SessionRecord, SessionRecord.id == root_id)
-            .outerjoin(live, live.id == AssessmentSessionRecord.id)
-            .order_by(AssessmentSessionRecord.created_at, AssessmentSessionRecord.id, AssessmentResultRecord.result_type)
-        )
-        return self._apply_export_filter(query, export_filter, root_id)
-
-    async def count_mark_sheet_results(self, export_filter: ResultsExportFilter) -> int:
-        counted = self._mark_sheet_query(export_filter).order_by(None).subquery()
-        async with self.database.session() as db_session:
-            return int(await db_session.scalar(select(func.count()).select_from(counted)) or 0)
-
-    async def read_mark_sheet_rows(
-        self, export_filter: ResultsExportFilter
-    ) -> tuple[list[MarkSheetResultRow], dict[str, dict[str, float]]]:
-        """Every scored result the filter keeps, with its criteria and its score
-        sheet, plus where each clip sits in its recording
-        (``{recording id: {clip id: start seconds}}``) so a mark sheet lists the
-        students in the order the exam ran. All read in one snapshot.
-
-        Unlike the CSV export this loads the score-sheet JSON — the feedback and
-        the communication scale live only there — so the caller bounds it with
-        :meth:`count_mark_sheet_results` first.
-        """
-        async with self.database.read_snapshot() as db_session:
-            results = (await db_session.execute(self._mark_sheet_query(export_filter))).all()
-            criteria: dict[str, list[dict[str, Any]]] = {}
-            result_ids = [row.result_id for row in results]
-            for start in range(0, len(result_ids), self.MARK_SHEET_ID_BATCH):
-                batch = result_ids[start : start + self.MARK_SHEET_ID_BATCH]
-                rows = await db_session.execute(
-                    select(
-                        AssessmentCriterionRecord.result_id,
-                        AssessmentCriterionRecord.criterion_index,
-                        AssessmentCriterionRecord.label,
-                        AssessmentCriterionRecord.score,
-                        AssessmentCriterionRecord.passed,
-                        AssessmentCriterionRecord.is_critical,
-                        AssessmentCriterionRecord.score_label,
-                    )
-                    .where(AssessmentCriterionRecord.result_id.in_(batch))
-                    .order_by(AssessmentCriterionRecord.result_id, AssessmentCriterionRecord.criterion_index)
-                )
-                for item in rows.all():
-                    criteria.setdefault(item.result_id, []).append(
-                        {
-                            "criterion_index": item.criterion_index,
-                            "label": item.label,
-                            "score": item.score,
-                            "passed": item.passed,
-                            "is_critical": item.is_critical,
-                            "score_label": item.score_label,
-                        }
-                    )
-            parent_ids = sorted({row.parent_session_id for row in results if row.parent_session_id})
-            clip_positions: dict[str, dict[str, float]] = {}
-            for start in range(0, len(parent_ids), self.MARK_SHEET_ID_BATCH):
-                batch = parent_ids[start : start + self.MARK_SHEET_ID_BATCH]
-                parents = await db_session.execute(
-                    select(SessionRecord.id, SessionRecord.payload).where(SessionRecord.id.in_(batch))
-                )
-                for parent in parents.all():
-                    clip_positions[parent.id] = self._clip_starts(parent.payload)
-
-        mark_rows = []
-        for row in results:
-            root = self._root_session_fields(row)
-            clip = (row.assessment_payload or {}).get("clipSource") if isinstance(row.assessment_payload, dict) else None
-            clip = clip if isinstance(clip, dict) else {}
-            mark_rows.append(
-                MarkSheetResultRow(
-                    recording_id=root["rootSessionId"],
-                    recording_name=root["rootSessionName"],
-                    recording_created_at=root["rootSessionCreatedAt"],
-                    session_id=row.id,
-                    student_name=self._student_name(row),
-                    assessed_at=utc_iso(row.created_at) if row.created_at else None,
-                    clip_id=self._str_or_none(clip.get("clipId")),
-                    clip_label=self._str_or_none(clip.get("label")),
-                    result_type=row.result_type,
-                    sheet=row.sheet if isinstance(row.sheet, dict) else {},
-                    criteria=tuple(criteria.get(row.result_id, ())),
-                )
-            )
-        return mark_rows, clip_positions
-
-    @staticmethod
-    def _clip_starts(payload: Any) -> dict[str, float]:
-        outputs = payload.get("outputs") if isinstance(payload, dict) else None
-        clips = outputs.get("videoClips") if isinstance(outputs, dict) else None
-        starts: dict[str, float] = {}
-        for clip in clips if isinstance(clips, list) else ():
-            if not isinstance(clip, dict) or clip.get("id") is None:
-                continue
-            try:
-                starts[str(clip["id"])] = float(clip.get("start"))
-            except (TypeError, ValueError):
-                continue
-        return starts
 
     @staticmethod
     def _student_name(row: Any) -> str:

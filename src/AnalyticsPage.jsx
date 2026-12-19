@@ -24,9 +24,9 @@ import { downloadBlob } from '@/lib/download';
 import {
   DEFAULT_EXPORT_LAYOUT,
   EXPORT_LAYOUTS,
+  MARK_SHEET_FORMAT,
   describeExportBlocker,
   requestCriteriaExport,
-  requestMarkSheetWorkbook,
   resultRowsToCsv,
   resultsFileName,
 } from '@/lib/analyticsExport';
@@ -598,48 +598,50 @@ function ResultsTable({ rows, mode }) {
   );
 }
 
-/** The downloads for the rows the primary filter keeps: the table as a CSV
- *  (built here) and the per-criterion marks (built by the server). */
+/** The downloads for the rows the primary filter keeps: the examiners' mark
+ *  sheet and the per-criterion marks (built by the server), and the table as a
+ *  CSV (built here). */
 function ExportControls({ rows, filter }) {
   const [layout, setLayout] = useState(DEFAULT_EXPORT_LAYOUT);
-  const [isBusy, setIsBusy] = useState(false);
-  const [isWorkbookBusy, setIsWorkbookBusy] = useState(false);
+  const [busyFormat, setBusyFormat] = useState(''); // the server export being built
   const [error, setError] = useState('');
+  const isBusy = Boolean(busyFormat);
   const blocker = describeExportBlocker(rows.length);
 
   function downloadResults() {
     downloadBlob(resultsFileName(), new Blob([resultRowsToCsv(rows)], { type: 'text/csv;charset=utf-8' }));
   }
 
-  async function downloadCriteria() {
-    setIsBusy(true);
+  async function downloadFromServer(format) {
+    setBusyFormat(format);
     setError('');
     try {
-      const { blob, fileName } = await requestCriteriaExport(filter, { layout });
+      const { blob, fileName } = await requestCriteriaExport(filter, { layout: format });
       downloadBlob(fileName, blob);
     } catch (downloadError) {
       setError(downloadError.message || 'Failed to download the marks.');
     } finally {
-      setIsBusy(false);
+      setBusyFormat('');
     }
   }
 
-  async function downloadMarkSheets() {
-    setIsWorkbookBusy(true);
-    setError('');
-    try {
-      const { blob, fileName } = await requestMarkSheetWorkbook(filter);
-      downloadBlob(fileName, blob);
-    } catch (downloadError) {
-      setError(downloadError.message || 'Failed to download the mark sheets.');
-    } finally {
-      setIsWorkbookBusy(false);
-    }
+  function downloadIcon(isBuilding) {
+    return isBuilding ? (
+      <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+    ) : (
+      <Download className="h-4 w-4" aria-hidden="true" />
+    );
   }
+  const isBuildingMarkSheet = busyFormat === MARK_SHEET_FORMAT;
+  const isBuildingCriteria = isBusy && !isBuildingMarkSheet;
 
   return (
     <div className="flex flex-col gap-2 px-6 pb-4">
       <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" className="gap-2" onClick={() => downloadFromServer(MARK_SHEET_FORMAT)} disabled={isBusy || Boolean(blocker)} aria-describedby={blocker ? 'export-blocker' : undefined}>
+          {downloadIcon(isBuildingMarkSheet)}
+          {isBuildingMarkSheet ? 'Preparing…' : 'Download mark sheet (Excel)'}
+        </Button>
         <Button variant="outline" size="sm" className="gap-2" onClick={downloadResults} disabled={Boolean(blocker)} aria-describedby={blocker ? 'export-blocker' : undefined}>
           <Download className="h-4 w-4" aria-hidden="true" />
           Download results (CSV)
@@ -655,37 +657,12 @@ function ExportControls({ rows, filter }) {
             <option key={option.value} value={option.value}>{option.label}</option>
           ))}
         </select>
-        <Button variant="outline" size="sm" className="gap-2" onClick={downloadCriteria} disabled={isBusy || Boolean(blocker)} aria-describedby={blocker ? 'export-blocker' : undefined}>
-          {isBusy ? (
-            <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-          ) : (
-            <Download className="h-4 w-4" aria-hidden="true" />
-          )}
-          {isBusy ? 'Preparing…' : 'Download per-criterion marks'}
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          className="gap-2"
-          onClick={downloadMarkSheets}
-          disabled={isWorkbookBusy || Boolean(blocker)}
-          aria-describedby={blocker ? 'export-blocker' : 'mark-sheet-hint'}
-        >
-          {isWorkbookBusy ? (
-            <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
-          ) : (
-            <Download className="h-4 w-4" aria-hidden="true" />
-          )}
-          {isWorkbookBusy ? 'Preparing…' : 'Download mark sheets (Excel)'}
+        <Button variant="outline" size="sm" className="gap-2" onClick={() => downloadFromServer(layout)} disabled={isBusy || Boolean(blocker)} aria-describedby={blocker ? 'export-blocker' : undefined}>
+          {downloadIcon(isBuildingCriteria)}
+          {isBuildingCriteria ? 'Preparing…' : 'Download per-criterion marks'}
         </Button>
       </div>
-      {blocker ? (
-        <p id="export-blocker" className="text-xs text-slate-500">{blocker}</p>
-      ) : (
-        <p id="mark-sheet-hint" className="text-xs text-slate-500">
-          Mark sheets: one tab per session in the filter, with a summary tab first when there is more than one.
-        </p>
-      )}
+      {blocker ? <p id="export-blocker" className="text-xs text-slate-500">{blocker}</p> : null}
       {error ? <p role="alert" className="text-sm text-rose-700">{error}</p> : null}
     </div>
   );

@@ -4,7 +4,6 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,10 +12,11 @@ from app.core.artifacts import read_artifact_payload
 from app.core.csv_export import CSV_BOM, csv_line
 from app.core.exceptions import AppError
 from app.domain.enums import AssessmentResultStatus
-from app.domain.mark_sheet_workbook import MAX_WORKBOOK_RESULTS, assemble_recordings, workbook_bytes
+from app.domain.mark_sheet import build_mark_sheet
 from app.domain.results_export import (
     LONG_HEADER,
     MAX_EXPORT_ROWS,
+    MAX_MARK_SHEET_ROWS,
     CriterionExportRow,
     ExportLayout,
     ResultsExportFilter,
@@ -24,6 +24,7 @@ from app.domain.results_export import (
     long_row,
 )
 from app.repositories.assessment_repository import AssessmentRepository
+from app.services.mark_sheet_workbook import render_workbook
 
 
 # Text handed to the client per chunk of a streamed export. Not a limit on the
@@ -66,39 +67,35 @@ class AssessmentService:
         generator: the rows are read as the caller consumes it, never held
         whole. Empty results are a header-only file, not an error.
         """
-        count = await self.repository.count_criterion_export_rows(export_filter)
-        if count > MAX_EXPORT_ROWS:
-            raise AppError(
-                f"This export would have {count:,} rows; the limit is {MAX_EXPORT_ROWS:,}. "
-                "Narrow the filter (a date range, fewer recordings) and try again.",
-                status_code=422,
-            )
+        await self._refuse_over(MAX_EXPORT_ROWS, export_filter)
         lines = self._long_lines(export_filter) if layout is ExportLayout.LONG else self._wide_lines(export_filter)
         return self._chunked(lines)
 
-    async def build_mark_sheet_workbook(
-        self, export_filter: ResultsExportFilter, *, generated_at: datetime | None = None
-    ) -> bytes:
-        """The examiners' mark-sheet workbook (``app.domain.mark_sheet_workbook``)
-        for the results the filter keeps: one tab per recording, a summary
-        first when there is more than one.
+    async def export_mark_sheet(self, export_filter: ResultsExportFilter) -> bytes:
+        """The examiners' mark sheet for the filtered sessions, as ``.xlsx``.
 
-        Refused with 422 when nothing matches (an empty workbook reads as a
-        broken one) or when it would exceed ``MAX_WORKBOOK_RESULTS``. The
-        layout is CPU work, so it runs off the event loop.
+        Unlike the CSV this is built whole (a workbook is a zip of sheets that
+        refer to each other), on a worker thread: thousands of students are
+        seconds of CPU.
         """
-        count = await self.repository.count_mark_sheet_results(export_filter)
-        if count == 0:
-            raise AppError("No scored sessions match this filter, so there is nothing to export.", status_code=422)
-        if count > MAX_WORKBOOK_RESULTS:
+        await self._refuse_over(MAX_MARK_SHEET_ROWS, export_filter)
+        async with self.repository.read_snapshot() as snapshot:
+            stream = self.repository.stream_criterion_export_rows(export_filter, snapshot=snapshot)
+            async with aclosing(stream) as source:
+                rows = [row async for row in source]
+            infos, clips = await self.repository.mark_sheet_details(export_filter, snapshot=snapshot)
+        if not rows:
+            raise AppError("No scored sessions match this filter, so there is no mark sheet to build.", status_code=422)
+        return await asyncio.to_thread(lambda: render_workbook(build_mark_sheet(rows, infos, clips)))
+
+    async def _refuse_over(self, limit: int, export_filter: ResultsExportFilter) -> None:
+        count = await self.repository.count_criterion_export_rows(export_filter)
+        if count > limit:
             raise AppError(
-                f"This workbook would hold {count:,} scored results; the limit is {MAX_WORKBOOK_RESULTS:,}. "
-                "Narrow the filter (a date range, fewer sessions) and try again.",
+                f"This export would have {count:,} rows; the limit is {limit:,}. "
+                "Narrow the filter (a date range, fewer recordings) and try again.",
                 status_code=422,
             )
-        rows, clip_positions = await self.repository.read_mark_sheet_rows(export_filter)
-        recordings = assemble_recordings(rows, clip_positions)
-        return await asyncio.to_thread(workbook_bytes, recordings, generated_at or datetime.now(UTC))
 
     async def _long_lines(self, export_filter: ResultsExportFilter) -> AsyncIterator[str]:
         yield csv_line(LONG_HEADER)

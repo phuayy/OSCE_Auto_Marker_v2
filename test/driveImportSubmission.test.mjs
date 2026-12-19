@@ -74,7 +74,7 @@ function driveVideo(tokens = ['tok-1']) {
 const run = (h, video) =>
   submitUpload({
     request: { workflow: 'standard', autoProcess: true },
-    files: { video, caseStudy },
+    files: { videos: [video], caseStudy },
     tracker: h.tracker,
     api: h.api,
     transports: h.transports,

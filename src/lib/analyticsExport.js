@@ -2,7 +2,7 @@
 // from `requestCriteriaExport`, which takes its fetch as a parameter; the page
 // only wires the two buttons to this. `test/analyticsExport.test.mjs` pins it.
 //
-// Two downloads, for two questions:
+// Three downloads, for three questions:
 //
 //   * "Download results (CSV)" is built here, in the browser, from the rows
 //     the page is already showing — one line per scored result. Nothing is
@@ -12,6 +12,9 @@
 //     in the rows the page loaded. The page's filter travels as parameters
 //     (`criteriaExportParams`), so the file covers the same recordings,
 //     student and time window the page is showing.
+//   * "Download mark sheet (Excel)" asks the same route for the examiners' own
+//     workbook: a tab per session, live formulas, a Summary when several
+//     sessions are selected.
 //
 // Like the CSV behind the workspace's score sheet, the numbers are raw — a
 // score is `total` and `max` and a percentage is derived — whatever the
@@ -47,6 +50,9 @@ export const EXPORT_LAYOUTS = Object.freeze([
 ]);
 
 export const DEFAULT_EXPORT_LAYOUT = EXPORT_LAYOUTS[0].value;
+
+/** The `format` that answers with the Excel mark sheet instead of a CSV. */
+export const MARK_SHEET_FORMAT = 'xlsx';
 
 /** `YYYY-MM-DD` of an ISO timestamp, '' when there is none. */
 function dayOf(value) {
@@ -104,6 +110,10 @@ export function criteriaFileName(now = new Date()) {
   return `${toSafeDownloadName(`osce-criteria-${utcDay(now)}`, 'osce-criteria')}.csv`;
 }
 
+export function markSheetFileName(now = new Date()) {
+  return `${toSafeDownloadName(`osce-mark-sheet-${utcDay(now)}`, 'osce-mark-sheet')}.xlsx`;
+}
+
 /** What the data table's download is called when a person has nothing to download. */
 export function describeExportBlocker(rowCount) {
   return rowCount > 0 ? '' : 'No rows match this filter, so there is nothing to download.';
@@ -132,11 +142,6 @@ function instantText(date, { endOfMillisecond = false } = {}) {
 export function criteriaExportParams(filter, { layout = DEFAULT_EXPORT_LAYOUT, now = new Date() } = {}) {
   const params = new URLSearchParams();
   params.set('format', layout);
-  appendFilterParams(params, filter, now);
-  return params;
-}
-
-function appendFilterParams(params, filter, now) {
   (filter.sessionIds || []).forEach((id) => params.append('rootSessionIds', id));
   if (filter.studentId) params.append('studentIds', filter.studentId);
 
@@ -145,10 +150,12 @@ function appendFilterParams(params, filter, now) {
   const toText = instantText(to, { endOfMillisecond: true });
   if (fromText) params.set('from', fromText);
   if (toText) params.set('to', toText);
+  return params;
 }
 
 /**
- * Ask the server for the per-criterion CSV and return `{ blob, fileName }`.
+ * Ask the server for the marks (a CSV, or the Excel mark sheet when `layout` is
+ * `MARK_SHEET_FORMAT`) and return `{ blob, fileName }`.
  * A refusal — most usefully the 422 "Narrow the filter" — is thrown as an
  * `ApiError` whose message is the server's own words.
  */
@@ -157,34 +164,5 @@ export async function requestCriteriaExport(filter, { layout, now = new Date(), 
     fetchImpl,
     fallbackMessage: 'Failed to download the marks.',
   });
-  return { blob, fileName: criteriaFileName(now) };
-}
-
-export function markSheetFileName(now = new Date()) {
-  return `${toSafeDownloadName(`osce-mark-sheets-${utcDay(now)}`, 'osce-mark-sheets')}.xlsx`;
-}
-
-/**
- * The page's filter as `GET /api/analytics/export/workbook` parameters: the
- * same recordings, student and window as the CSV export, without `format` (a
- * mark sheet always carries both parts).
- */
-export function markSheetParams(filter, { now = new Date() } = {}) {
-  const params = new URLSearchParams();
-  appendFilterParams(params, filter, now);
-  return params;
-}
-
-/**
- * Ask the server for the examiners' mark-sheet workbook — one tab per
- * recording, and a Summary tab first when the filter covers more than one —
- * and return `{ blob, fileName }`. A refusal is thrown with the server's words.
- */
-export async function requestMarkSheetWorkbook(filter, { now = new Date(), fetchImpl } = {}) {
-  const query = markSheetParams(filter, { now }).toString();
-  const blob = await apiBlob(`/api/analytics/export/workbook${query ? `?${query}` : ''}`, {
-    fetchImpl,
-    fallbackMessage: 'Failed to download the mark sheets.',
-  });
-  return { blob, fileName: markSheetFileName(now) };
+  return { blob, fileName: layout === MARK_SHEET_FORMAT ? markSheetFileName(now) : criteriaFileName(now) };
 }

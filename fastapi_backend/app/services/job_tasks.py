@@ -29,6 +29,14 @@ says (an export never moves it). ``prepare_media`` only adds the player's
 derivatives beside whatever runs, so it occupies nothing. The job rows are the
 authority on this: ``JobQueueService.ensure_session_unoccupied`` reads them.
 
+``stitch_recording`` is the one task that hands its session on: it joins an
+upload's recordings and then queues the successors itself (see
+``app.services.recording_stitching``), which is why ``JobQueueService.enqueue``
+can excuse it from the occupancy it still holds while it does, and why the
+queue stops speaking for it once it has (``JobTaskSpec.handed_on``): a retry,
+or a manual rerun, of a join that is already the session's video must not pull
+the session back from the jobs it was handed to.
+
 Each task also belongs to a **lane** (``JobLane``): the pool of local worker
 slots it runs in. ``prepare_media`` has its own, so a transcode starts at once
 instead of queueing behind the scoring runs that hold every main slot, and never
@@ -46,6 +54,7 @@ from typing import Any, Awaitable, Callable
 
 from app.core.exceptions import AppError
 from app.domain.enums import JobLane, TaskType
+from app.domain.sessions import join_recorded
 from app.services.media_preparation import abandon_media
 from app.services.session_service import SessionMutator
 
@@ -76,6 +85,11 @@ class JobTaskSpec:
     # record as failed (given the reason) when its job can never run again
     # (attempts exhausted at claim, or no job row left after a restart).
     abandon: Callable[[str], SessionMutator] | None = None
+    # For a task that hands its session on to other jobs: whether, judged on
+    # the session document, it already has. From then on the queue mirrors
+    # nothing of this job onto the session's status, and never fails the
+    # session for it — the successors own the session now.
+    handed_on: Callable[[dict[str, Any]], bool] | None = None
 
 
 async def _run_process_session(pipeline: Any, _clips: Any, session_id: str, _payload: dict[str, Any]) -> None:
@@ -90,6 +104,10 @@ async def _run_prepare_media(pipeline: Any, _clips: Any, session_id: str, _paylo
     await pipeline.prepare_media_by_id(session_id)
 
 
+async def _run_stitch_recording(pipeline: Any, _clips: Any, session_id: str, payload: dict[str, Any]) -> None:
+    await pipeline.stitch_recording_by_id(session_id, payload)
+
+
 async def _run_export_clips(_pipeline: Any, clips: Any, session_id: str, payload: dict[str, Any]) -> None:
     await clips.export_clips_by_id(session_id, payload)
 
@@ -98,6 +116,12 @@ JOB_TASK_TYPES: dict[str, JobTaskSpec] = {
     spec.name: spec
     for spec in (
         JobTaskSpec(name=TaskType.PROCESS_SESSION, run=_run_process_session, activity="Processing"),
+        JobTaskSpec(
+            name=TaskType.STITCH_RECORDING,
+            run=_run_stitch_recording,
+            activity="Joining recordings",
+            handed_on=join_recorded,
+        ),
         JobTaskSpec(name=TaskType.AUTO_CROP, run=_run_auto_crop, activity="Splitting into clips"),
         JobTaskSpec(
             name=TaskType.EXPORT_CLIPS,
@@ -183,6 +207,13 @@ def session_busy_message(task_type: str) -> str:
     spec = JOB_TASK_TYPES.get(str(task_type))
     activity = spec.activity if spec is not None else "Another job"
     return f"{activity} is still running for this session. Wait for it to finish, then try again."
+
+
+def task_handed_on(task_type: str, session: dict[str, Any]) -> bool:
+    """Whether a job of this type has already handed ``session`` on (see
+    ``JobTaskSpec.handed_on``). False for every task that never hands on."""
+    spec = JOB_TASK_TYPES.get(str(task_type))
+    return spec is not None and spec.handed_on is not None and spec.handed_on(session)
 
 
 def task_abandon(task_type: str) -> Callable[[str], SessionMutator] | None:

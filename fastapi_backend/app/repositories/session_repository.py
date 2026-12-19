@@ -655,7 +655,8 @@ class SessionRepository:
 
     async def list_video_retention_candidates(self, cutoff: datetime, *, limit: int = 200) -> list[str]:
         """Ids of top-level sessions created before ``cutoff`` whose footage
-        purge is not complete: a stored video is still recorded, or a purge
+        purge is not complete: a stored video (or the parts of an unfinished
+        join) is still recorded, or a purge
         was claimed (``purgedAt``) but never marked ``purgeCompletedAt`` — one
         interrupted partway, or one an older build finished without the
         recording's clips — so the next sweep finishes it. Whether the video is in use is not judged
@@ -678,6 +679,8 @@ class SessionRepository:
                 SessionRecord.created_at < cutoff,
                 or_(
                     payload["files", "video", "absolutePath"].as_string().isnot(None),
+                    # Recordings uploaded to be joined whose join never finished.
+                    payload["files", "videoParts"].as_string().isnot(None),
                     and_(
                         payload["files", "video", "purgedAt"].as_string().isnot(None),
                         payload["files", "video", "purgeCompletedAt"].as_string().is_(None),

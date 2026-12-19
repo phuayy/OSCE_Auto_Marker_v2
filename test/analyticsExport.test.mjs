@@ -9,11 +9,9 @@ import {
   RESULTS_CSV_HEADER,
   criteriaExportParams,
   criteriaFileName,
+  MARK_SHEET_FORMAT,
   describeExportBlocker,
-  markSheetFileName,
-  markSheetParams,
   requestCriteriaExport,
-  requestMarkSheetWorkbook,
   resultRowsToCsv,
   resultsFileName,
 } from '../src/lib/analyticsExport.js';
@@ -211,6 +209,16 @@ test('requestCriteriaExport returns the blob and the dated file name', async () 
   assert.equal(seen[0].url, '/api/analytics/export?format=wide&rootSessionIds=r1');
 });
 
+test('the Excel mark sheet is the same request for the selected sessions, saved as .xlsx', async () => {
+  const seen = [];
+  const { fileName } = await requestCriteriaExport(
+    { ...emptyFilter(), sessionIds: ['r1', 'r2'] },
+    { layout: MARK_SHEET_FORMAT, now: NOW, fetchImpl: fakeFetch({ ok: true, status: 200, blob: async () => new Blob(['x']) }, seen) },
+  );
+  assert.equal(fileName, 'osce-mark-sheet-2026-03-10.xlsx');
+  assert.equal(seen[0].url, '/api/analytics/export?format=xlsx&rootSessionIds=r1&rootSessionIds=r2');
+});
+
 test('a 422 surfaces the server message as an ApiError', async () => {
   const response = { ok: false, status: 422, json: async () => ({ error: 'Narrow the filter (a date range).' }) };
   await assert.rejects(
@@ -226,39 +234,5 @@ test('an unreadable failure body falls back, and a gateway error says the server
   await assert.rejects(
     requestCriteriaExport(emptyFilter(), { fetchImpl: fakeFetch(gateway, []) }),
     /Cannot reach the server/,
-  );
-});
-
-test('mark sheets take the same filter as the CSV, without a format', () => {
-  const filter = { ...emptyFilter(), sessionIds: ['r1', 'r2'], studentId: 'stu-Ann' };
-  const csv = criteriaExportParams(filter, { now: NOW });
-  csv.delete('format');
-  assert.equal(markSheetParams(filter, { now: NOW }).toString(), csv.toString());
-  assert.equal(markSheetFileName(NOW), 'osce-mark-sheets-2026-03-10.xlsx');
-});
-
-test('requestMarkSheetWorkbook asks for the workbook and names the file', async () => {
-  const seen = [];
-  const blob = new Blob(['x']);
-  const { blob: got, fileName } = await requestMarkSheetWorkbook(
-    { ...emptyFilter(), sessionIds: ['r1', 'r2'] },
-    { now: NOW, fetchImpl: fakeFetch({ ok: true, status: 200, blob: async () => blob }, seen) },
-  );
-  assert.equal(got, blob);
-  assert.equal(fileName, 'osce-mark-sheets-2026-03-10.xlsx');
-  assert.equal(seen[0].url, '/api/analytics/export/workbook?rootSessionIds=r1&rootSessionIds=r2');
-});
-
-test('an unfiltered mark-sheet request has no query string, and a refusal keeps its words', async () => {
-  const seen = [];
-  await requestMarkSheetWorkbook(emptyFilter(), {
-    now: NOW,
-    fetchImpl: fakeFetch({ ok: true, status: 200, blob: async () => new Blob([]) }, seen),
-  });
-  assert.equal(seen[0].url, '/api/analytics/export/workbook');
-  const refused = { ok: false, status: 422, json: async () => ({ error: 'No scored sessions match this filter.' }) };
-  await assert.rejects(
-    requestMarkSheetWorkbook(emptyFilter(), { now: NOW, fetchImpl: fakeFetch(refused, []) }),
-    /No scored sessions match/,
   );
 });

@@ -89,14 +89,14 @@ dependencies = [
     # runtime (frames are decoded via ffmpeg, so no OpenCV dependency).
     "pillow==12.3.0",
 
+    # The Analytics mark-sheet workbook (app/services/mark_sheet_workbook.py).
+    # Not openpyxl: XlsxWriter stores each formula's value beside it, so a
+    # viewer that never recalculates (Excel's Protected View) still shows scores.
+    "xlsxwriter==3.3.6",
+
     # Google Cloud Storage upload backend (STORAGE_BACKEND=gcs only). Imported
     # lazily, so a local-storage deployment never touches it.
     "google-cloud-storage==3.16.0",
-
-    # The examiners' mark-sheet workbook (GET /api/analytics/export/workbook,
-    # app/domain/mark_sheet_workbook.py): .xlsx with formulas, dropdowns and
-    # conditional formatting, written without Excel installed.
-    "openpyxl==3.1.5",
 ]
 
 [dependency-groups]
@@ -104,13 +104,19 @@ dependencies = [
 dev = [
     "pytest==9.1.1",
     "ruff==0.16.9",
+    # Read the mark-sheet workbook back and recalculate it, so its tests check
+    # the formulas themselves on a machine with no Excel.
+    "openpyxl==3.1.5",
+    "formulas==1.3.4",
 ]
 
-# Hand-run experiments under debug_scripts/ (RT-DETR tuning sheets). Their one
-# extra dependency, openpyxl, is now a base dependency (the analytics workbook
-# export uses it), so the group is empty; it stays so "uv sync --group debug"
-# keeps working for anyone who runs those scripts.
-debug = []
+# Hand-run experiments under debug_scripts/ (RT-DETR tuning sheets). Nothing in
+# the app or the pipeline imports these; they were installed by hand in the pip
+# era and vanished when uv rebuilt the environment from the manifest. Install
+# with "uv sync --group debug" before running those scripts.
+debug = [
+    "openpyxl==3.1.5",
+]
 
 # Optional transcription engine: NVIDIA Canary-Qwen 2.5B (NeMo SALM).
 # WhisperX stays the default engine and needs none of this. Install with

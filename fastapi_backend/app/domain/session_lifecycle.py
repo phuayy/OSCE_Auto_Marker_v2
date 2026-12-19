@@ -42,6 +42,7 @@ def _end_run(session: dict, status: SessionStatus, message: str) -> None:
 # Segmentation steps (auto-crop's own job, never run alongside the standard
 # sequence) rank after every standard step.
 PIPELINE_STEP_ORDER: tuple[str, ...] = (
+    PipelineStep.STITCHING,
     PipelineStep.AUDIO_EXTRACTION,
     PipelineStep.WHISPERX,
     PipelineStep.TRANSCRIPTION,
@@ -123,6 +124,60 @@ def sync_current_step(pipeline: dict[str, Any]) -> None:
     state = (pipeline.get("steps") or {}).get(current)
     progress = state.get("progress") if isinstance(state, dict) else None
     pipeline["stepProgress"] = progress if isinstance(progress, int | float) else None
+
+
+def set_step_state(
+    session: dict[str, Any],
+    step: str,
+    status: str,
+    *,
+    now: str,
+    metadata: dict[str, Any] | None = None,
+    error: Exception | str | None = None,
+) -> None:
+    """Move ``pipeline.steps[step]`` to ``status`` on ``session`` (in place).
+
+    The one writer of a step's state, shared by the pipeline and the other jobs
+    that report a step (``stitch_recording``). Always applied through a session
+    mutator, so it replays on whatever row is current.
+    """
+    step = PipelineStep(step)
+    status = StepStatus(status)
+    pipeline = session.setdefault("pipeline", {})
+    steps = pipeline.setdefault("steps", {})
+    current = dict(steps.get(step) or {})
+    current["status"] = status
+    current["updatedAt"] = now
+
+    if status == StepStatus.RUNNING:
+        current.setdefault("startedAt", now)
+        current.pop("endedAt", None)
+        current.pop("runtimeSeconds", None)
+        # A fresh step starts with no progress reading; a stale one from
+        # the previous step would otherwise be projected onto this one.
+        current.pop("progress", None)
+    elif status in {StepStatus.COMPLETED, StepStatus.FAILED, StepStatus.SKIPPED}:
+        current.setdefault("startedAt", now)
+        current["endedAt"] = now
+        current["runtimeSeconds"] = runtime_seconds(str(current["startedAt"]), now)
+
+    if metadata is not None:
+        current_metadata = current.get("metadata") if isinstance(current.get("metadata"), dict) else {}
+        current_metadata.update(metadata)
+        current["metadata"] = current_metadata
+
+    if error is not None:
+        current["error"] = str(error) or type(error).__name__
+    elif status in {StepStatus.RUNNING, StepStatus.COMPLETED, StepStatus.SKIPPED}:
+        current.pop("error", None)
+
+    steps[step] = current
+    # currentStep/stepProgress are a projection of `steps`, never set by
+    # hand: under PARALLEL_SCORING two branches can be running at once,
+    # and deriving both scalars here — instead of each caller poking them
+    # — is what keeps the card from ever pairing one step's name with
+    # another step's percentage. See sync_current_step's docstring.
+    sync_current_step(pipeline)
 
 
 def record_progress(session: dict, step: str, percent: float, *, tracked_step: bool) -> bool | None:

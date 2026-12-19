@@ -79,6 +79,7 @@ import { sheetRubricVersionLabel } from '@/lib/rubricVersions';
 import CommunicationScoresTab from '@/workspace/CommunicationScoresTab.jsx';
 import ManualTimelineEditor from '@/workspace/ManualTimelineEditor.jsx';
 import StudentClipSplitterCard from '@/workspace/StudentClipSplitterCard.jsx';
+import JoinedRecordingsNote from '@/workspace/JoinedRecordingsNote.jsx';
 import RedetectPanel from '@/workspace/RedetectPanel.jsx';
 import CaseStudySwapDialog from '@/workspace/CaseStudySwapDialog.jsx';
 import CommunicationRubricDialog from '@/workspace/CommunicationRubricDialog.jsx';
@@ -680,6 +681,7 @@ export default function SessionWorkspace({
                     </dd>
                   </div>
                 </dl>
+                <JoinedRecordingsNote stitch={session?.files?.video?.stitch} />
                 {caseStudyNotice ? (
                   <p className="mt-3 text-sm text-emerald-700" role="status">
                     {caseStudyNotice}
