@@ -2400,7 +2400,8 @@ are there and blank. The rules the code does not make obvious:
   count.
 * **Each part has a result and statistics of its own** (`StudentMarks.analytical_result`,
   `communication_result`), drawn on the Summary: which part a cohort fails on is
-  invisible in the final score. A part counts every student who has its score,
+  invisible in the final score. A missed critical criterion fails the analytical
+  part whatever its score. A part counts every student who has its score,
   so a student with only one result is in that part's `n` and not in the final
   one's. The communication result compares with the student's own tab's pass-mark
   cell, because one Summary can hold rubrics with different pass marks.
