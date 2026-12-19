@@ -71,18 +71,11 @@ DEFAULT_NO_REPEAT_NGRAM_SIZE = 4
 # through rather than relying on repetition_penalty alone.
 MAX_NEW_TOKENS_PER_WINDOW = 256
 
-# Committable memory the load needs, as a multiple of the checkpoint's size on
-# disk: one copy for the module tree the weights are streamed into, plus the
-# interpreter, the CUDA context and the transient spikes of building a few
-# thousand modules.
-#
-# Calibrated by measurement rather than arithmetic. canary-qwen-2.5b settles at
-# ~6.2 GiB of process commit against a 4.8 GiB checkpoint, but loads attempted
-# with 6.4, 7.7, 9.6 and 9.8 GiB of grantable commit all died anyway — the
-# spikes are well above the plateau, and losing that race costs a crash rather
-# than an error. 2.2x refuses those and clears comfortably on a host with an
-# ordinary pagefile.
-HEADROOM_RATIO = 2.2
+# Committable memory the run needs once NeMo is imported, as a multiple of the
+# checkpoint's size on disk. Measured: canary-qwen-2.5b (4.8 GiB) on Windows
+# peaks at 8.1 GiB, or 1.7x, over the load and a 289 s decode at batch size 1.
+# Losing that race costs a crash rather than an error, so a little is added.
+HEADROOM_RATIO = 1.8
 
 # Exit codes: 2 bad arguments, 3 NeMo missing, 4 download failed, 5 the host
 # could not give the checkpoint the memory it needs.
@@ -531,9 +524,17 @@ def built_in_dtype(dtype: Any):
     original_loader = getattr(salm_module, "load_pretrained_hf", None) if salm_module else None
     if original_loader is not None:
 
+        from transformers.modeling_utils import no_init_weights
+
         def load_pretrained_hf(*args: Any, **kwargs: Any) -> Any:
             kwargs.setdefault("dtype", dtype)
-            return original_loader(*args, **kwargs)
+            # Random values the checkpoint overwrites: drawing them in bfloat16 on
+            # the CPU took two minutes and 2 GB of extra commit. transformers skips
+            # tying lm_head to the embedding along with them, so that is done here.
+            with no_init_weights():
+                model = original_loader(*args, **kwargs)
+            model.tie_weights()
+            return model
 
         salm_module.load_pretrained_hf = load_pretrained_hf
     try:
@@ -544,41 +545,79 @@ def built_in_dtype(dtype: Any):
         torch.set_default_dtype(previous_default)
 
 
-def copy_checkpoint_into(model: Any, checkpoint_path: str, strict: bool = False) -> tuple[int, list[str]]:
+# safetensors' dtype names, as torch spells them.
+_CHECKPOINT_DTYPES = {
+    "F64": "float64",
+    "F32": "float32",
+    "F16": "float16",
+    "BF16": "bfloat16",
+    "I64": "int64",
+    "I32": "int32",
+    "I16": "int16",
+    "I8": "int8",
+    "U8": "uint8",
+    "BOOL": "bool",
+}
+
+
+class CheckpointMismatch(RuntimeError):
+    """The checkpoint and the model do not name the same weights."""
+
+
+def copy_checkpoint_into(model: Any, checkpoint_path: str) -> int:
     """Copy a safetensors checkpoint into an already-built model, one tensor at a time.
 
     ``huggingface_hub`` materialises the whole file into a state dict and then
     calls ``load_state_dict``, so the host briefly holds the model *and* a
-    second complete copy of its weights — 4.6 GB plus 5.1 GB for this
-    checkpoint. That peak is what the machine could not commit, and it is
-    entirely avoidable: the parameters already exist and only need their values,
-    so the file is streamed and each tensor is copied and dropped.
+    second complete copy of its weights. The parameters already exist and only
+    need their values, so each tensor is read, copied and dropped. It is read
+    with plain file I/O because ``safe_open`` maps the file copy-on-write, and
+    Windows charges the whole mapping (4.8 GB here) to the commit limit at once.
 
-    Non-strict by default, matching NeMo, which builds the backbone unweighted
-    and expects the checkpoint to fill it. Names the file does not carry are
-    returned so the caller can say so; tied parameters share storage and are
-    filled by their partner's copy.
+    The file and the model must account for each other exactly, or the load
+    fails: a weight left at its random initialisation does not crash, it
+    decodes into garbage. Targets come from ``state_dict`` because it lists a
+    tied tensor under every one of its names, where ``named_parameters`` keeps
+    only the first. SALM's embedding is tied to an ``lm_head`` registered before
+    it, and the checkpoint names the embedding.
+
+    Returns the number of tensors copied.
     """
     import torch
-    from safetensors import safe_open
 
-    targets = dict(model.named_parameters())
-    targets.update(dict(model.named_buffers()))
-    copied = 0
-    missing: list[str] = []
-    with safe_open(checkpoint_path, framework="pt", device="cpu") as handle:
-        available = set(handle.keys())
-        for name, target in targets.items():
-            if name not in available:
-                missing.append(name)
-                continue
+    targets = model.state_dict(keep_vars=True)
+    with open(checkpoint_path, "rb") as handle:
+        header_size = int.from_bytes(handle.read(8), "little")
+        header = json.loads(handle.read(header_size))
+        header.pop("__metadata__", None)
+        data_start = 8 + header_size
+
+        filled = {id(targets[name]) for name in header if name in targets}
+        problems = {
+            "in the file but not in the model": sorted(set(header) - set(targets)),
+            "in the model but not in the file": sorted(
+                name for name, target in targets.items() if id(target) not in filled
+            ),
+            "different shapes": sorted(
+                name
+                for name, entry in header.items()
+                if name in targets and list(targets[name].shape) != entry["shape"]
+            ),
+        }
+        if any(problems.values()):
+            details = "; ".join(f"{reason}: {', '.join(names)}" for reason, names in problems.items() if names)
+            raise CheckpointMismatch(f"Checkpoint {checkpoint_path} does not match the model ({details}).")
+
+        for name, entry in header.items():
+            start, end = entry["data_offsets"]
+            buffer = bytearray(end - start)
+            handle.seek(data_start + start)
+            if handle.readinto(buffer) != len(buffer):
+                raise CheckpointMismatch(f"Checkpoint {checkpoint_path} is truncated at {name}.")
+            dtype = getattr(torch, _CHECKPOINT_DTYPES[entry["dtype"]])
             with torch.no_grad():
-                target.copy_(handle.get_tensor(name))
-            copied += 1
-        unexpected = sorted(available - set(targets))
-    if strict and (missing or unexpected):
-        raise RuntimeError(f"Checkpoint does not match the model (missing={missing}, unexpected={unexpected}).")
-    return copied, missing
+                targets[name].copy_(torch.frombuffer(buffer, dtype=dtype).view(entry["shape"]))
+    return len(header)
 
 
 @contextlib.contextmanager
@@ -604,9 +643,9 @@ def streamed_checkpoint_load():
         return
 
     @classmethod  # type: ignore[misc]
-    def _load_as_safetensor(_cls: Any, model: Any, model_file: str, _map_location: str, strict: bool) -> Any:
-        copied, missing = copy_checkpoint_into(model, model_file, strict=strict)
-        print(f"Applied {copied} checkpoint tensor(s); {len(missing)} not in the file.", flush=True)
+    def _load_as_safetensor(_cls: Any, model: Any, model_file: str, _map_location: str, _strict: bool) -> Any:
+        copied = copy_checkpoint_into(model, model_file)
+        print(f"Applied all {copied} checkpoint tensor(s); every weight in the model was filled.", flush=True)
         model.eval()
         return model
 

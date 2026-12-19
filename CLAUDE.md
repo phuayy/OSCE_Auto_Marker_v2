@@ -2599,7 +2599,12 @@ file straight into the parameters that already exist (`streamed_checkpoint_load`
 instead of materialising a second full copy — together the difference between
 ~9.7 GB and ~4.6 GB of peak host commit, which is what decides whether a
 Windows machine with an ordinary pagefile loads it or dies with an access
-violation. Neither step is complete on its own: NeMo hard-codes float32 in
+violation. The copy is checked both ways (`CheckpointMismatch`): a file
+tensor with no place in the model, or a weight the file did not fill, fails the
+load. Targets come from `state_dict`, which lists a tied tensor under every
+name. `named_parameters` lists it once, under `lm_head`, so the checkpoint's
+`embed_tokens.weight` was silently skipped and every run decoded garbage from a
+random embedding. Qwen's own random init is skipped, since the file overwrites it. Neither step is complete on its own: NeMo hard-codes float32 in
 places that ignore the dtype default (`torch.FloatTensor(h, d_k)` for every
 Conformer attention layer's relative-position biases; PEFT upcasts the LoRA
 adapters deliberately), and `copy_` keeps the destination's dtype, so those

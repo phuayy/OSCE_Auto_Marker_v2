@@ -256,8 +256,12 @@ def install_fake_salm_module(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
     salm_module = modules[-1]
 
+    class Backbone(dict):
+        def tie_weights(self) -> None:
+            self["tied"] = True
+
     def load_pretrained_hf(model: str, dtype: Any = "float32") -> Any:
-        return {"model": model, "dtype": dtype}
+        return Backbone(model=model, dtype=dtype)
 
     salm_module.load_pretrained_hf = load_pretrained_hf
     return salm_module
@@ -274,8 +278,11 @@ def test_the_llm_backbone_is_built_in_the_requested_dtype(monkeypatch: pytest.Mo
 
     with canary_script.built_in_dtype(torch.bfloat16):
         assert torch.get_default_dtype() is torch.bfloat16
-        assert salm_module.load_pretrained_hf("Qwen/Qwen3-1.7B")["dtype"] is torch.bfloat16
+        backbone = salm_module.load_pretrained_hf("Qwen/Qwen3-1.7B")
 
+    assert backbone["dtype"] is torch.bfloat16
+    # transformers leaves lm_head untied when its random init is skipped.
+    assert backbone["tied"] is True
     assert torch.get_default_dtype() is torch.float32
     assert salm_module.load_pretrained_hf is original
 
@@ -679,44 +686,111 @@ def test_the_checkpoint_is_copied_into_the_parameters_that_already_exist(tmp_pat
     from torch import nn
 
     model = nn.Linear(2, 3)
+    weight = model.weight
     checkpoint = write_checkpoint(
         tmp_path / "model.safetensors",
         {"weight": torch.full((3, 2), 7.0), "bias": torch.full((3,), -1.0)},
     )
 
-    copied, missing = canary_script.copy_checkpoint_into(model, str(checkpoint))
+    assert canary_script.copy_checkpoint_into(model, str(checkpoint)) == 2
 
-    assert copied == 2
-    assert missing == []
+    assert model.weight is weight
     assert torch.equal(model.weight.detach(), torch.full((3, 2), 7.0))
     assert torch.equal(model.bias.detach(), torch.full((3,), -1.0))
 
 
-def test_a_name_the_checkpoint_does_not_carry_is_reported_not_raised(tmp_path: Path) -> None:
-    # NeMo builds the backbone unweighted and expects the checkpoint to fill it,
-    # so it loads non-strict; tied parameters share storage and are filled by
-    # their partner's copy.
+def tied_like_salm() -> Any:
+    """SALM's wiring in miniature: the LLM, whose ``lm_head`` is tied to the
+    token embedding, is registered before the embedding SALM moves out of it."""
     import torch
     from torch import nn
 
-    model = nn.Linear(2, 3)
-    checkpoint = write_checkpoint(tmp_path / "model.safetensors", {"weight": torch.zeros(3, 2)})
+    class Salm(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            embedding = nn.Embedding(5, 3)
+            self.llm = nn.Module()
+            self.llm.lm_head = nn.Linear(3, 5, bias=False)
+            self.llm.lm_head.weight = embedding.weight
+            self.embed_tokens = embedding
+            self.norm = nn.BatchNorm1d(3)
+            # Rebuilt by the model, so no checkpoint ever carries it.
+            self.register_buffer("inv_freq", torch.ones(2), persistent=False)
 
-    copied, missing = canary_script.copy_checkpoint_into(model, str(checkpoint))
-
-    assert copied == 1
-    assert missing == ["bias"]
+    return Salm()
 
 
-def test_a_strict_load_still_rejects_a_mismatched_checkpoint(tmp_path: Path) -> None:
+def salm_checkpoint() -> dict[str, Any]:
+    """What the published file holds: the embedding, and no ``lm_head``."""
     import torch
-    from torch import nn
 
-    model = nn.Linear(2, 3)
-    checkpoint = write_checkpoint(tmp_path / "model.safetensors", {"weight": torch.zeros(3, 2)})
+    return {
+        "embed_tokens.weight": torch.arange(15, dtype=torch.bfloat16).reshape(5, 3),
+        "norm.weight": torch.full((3,), 2.0),
+        "norm.bias": torch.full((3,), 3.0),
+        "norm.running_mean": torch.full((3,), 4.0),
+        "norm.running_var": torch.full((3,), 5.0),
+        "norm.num_batches_tracked": torch.tensor(6),
+    }
 
-    with pytest.raises(RuntimeError, match="bias"):
-        canary_script.copy_checkpoint_into(model, str(checkpoint), strict=True)
+
+def test_a_tied_embedding_is_loaded_under_the_name_the_checkpoint_uses(tmp_path: Path) -> None:
+    # The embedding and the output head stayed random for every run between the
+    # streamed loader and this test: Module.named_parameters() lists a tied
+    # tensor once, under lm_head, and the file only has embed_tokens. The decode
+    # was unreadable and nothing failed.
+    import torch
+
+    tensors = salm_checkpoint()
+    checkpoint = write_checkpoint(tmp_path / "model.safetensors", tensors)
+    model = tied_like_salm()
+
+    assert canary_script.copy_checkpoint_into(model, str(checkpoint)) == len(tensors)
+
+    state = model.state_dict()
+    for name, expected in tensors.items():
+        assert torch.equal(state[name], expected.to(state[name].dtype)), name
+    assert model.llm.lm_head.weight is model.embed_tokens.weight
+
+
+def test_a_checkpoint_tensor_the_model_has_no_place_for_fails_the_load(tmp_path: Path) -> None:
+    import torch
+
+    checkpoint = write_checkpoint(
+        tmp_path / "model.safetensors", {**salm_checkpoint(), "renamed.weight": torch.zeros(2)}
+    )
+
+    with pytest.raises(canary_script.CheckpointMismatch, match="renamed.weight"):
+        canary_script.copy_checkpoint_into(tied_like_salm(), str(checkpoint))
+
+
+@pytest.mark.parametrize("absent", ["embed_tokens.weight", "norm.weight", "norm.running_mean"])
+def test_a_weight_the_checkpoint_does_not_fill_fails_the_load(tmp_path: Path, absent: str) -> None:
+    tensors = salm_checkpoint()
+    del tensors[absent]
+    checkpoint = write_checkpoint(tmp_path / "model.safetensors", tensors)
+
+    with pytest.raises(canary_script.CheckpointMismatch, match=absent):
+        canary_script.copy_checkpoint_into(tied_like_salm(), str(checkpoint))
+
+
+def test_a_shape_that_would_broadcast_fails_the_load(tmp_path: Path) -> None:
+    import torch
+
+    checkpoint = write_checkpoint(
+        tmp_path / "model.safetensors", {**salm_checkpoint(), "norm.bias": torch.zeros(1)}
+    )
+
+    with pytest.raises(canary_script.CheckpointMismatch, match="norm.bias"):
+        canary_script.copy_checkpoint_into(tied_like_salm(), str(checkpoint))
+
+
+def test_a_truncated_checkpoint_fails_the_load(tmp_path: Path) -> None:
+    checkpoint = write_checkpoint(tmp_path / "model.safetensors", salm_checkpoint())
+    checkpoint.write_bytes(checkpoint.read_bytes()[:-4])
+
+    with pytest.raises(canary_script.CheckpointMismatch, match="truncated"):
+        canary_script.copy_checkpoint_into(tied_like_salm(), str(checkpoint))
 
 
 def installed_loader() -> Any:
@@ -769,7 +843,7 @@ def test_the_preflight_refuses_a_host_that_cannot_grant_the_commit(
 
     assert shortage is not None
     assert "nvidia/canary-qwen-2.5b" in shortage
-    assert "11.0 GB" in shortage and "7.0 GB" in shortage
+    assert "9.0 GB" in shortage and "7.0 GB" in shortage
 
 
 def test_the_preflight_allows_a_host_with_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
