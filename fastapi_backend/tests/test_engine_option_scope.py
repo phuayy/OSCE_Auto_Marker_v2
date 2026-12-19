@@ -130,7 +130,12 @@ def test_host_affecting_parameters_are_marked_and_tuning_ones_are_not() -> None:
         for spec in descriptor.parameters
         if spec.deployment_scoped
     }
-    assert scoped == {("whisperx", "model"), ("whisperx", "audioFilters"), ("canary-qwen", "model")}
+    assert scoped == {
+        ("whisperx", "model"),
+        ("whisperx", "audioFilters"),
+        ("canary-qwen", "model"),
+        ("cohere-transcribe", "model"),
+    }
     assert registry.deployment_scoped_options(
         {"whisperx": {"audioFilters": "x", "minSpeakers": 3}, "canary-qwen": {"model": "m"}}
     ) == ["whisperx.audioFilters", "canary-qwen.model"]
