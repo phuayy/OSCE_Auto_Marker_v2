@@ -55,20 +55,17 @@ TARGET_SAMPLE_RATE = 16000
 DEFAULT_LOAD_DTYPE = "bfloat16"
 LOAD_DTYPE_CHOICES = ("auto", "bfloat16", "float16", "float32")
 
-# generate() defaults to a bare GenerationConfig (bos/eos/pad only) — greedy,
-# with no repetition guard. On real speech-level audio (verified: RMS/peak
-# consistent with speech in every window, not silence) that still collapsed
-# into thousands of characters of one repeated CJK token, in every window of
-# an affected clip. Whisper's CLI ships logprob/no-speech/compression decode
-# guards for exactly this failure mode; SALM's generate has none, so they are
-# supplied here instead of relying on greedy decoding to stay coherent.
-DEFAULT_REPETITION_PENALTY = 1.3
+# SALM's generate() is greedy with no guard against a runaway loop, and room
+# noise alone can start one: 30 s of it decoded to 256 words of "right on"
+# without this. Speech keeps its own repeats, up to this many tokens.
+# There is deliberately no repetition_penalty. It punishes every word already
+# said in the window, and at 1.3 it dropped and changed words that were spoken.
 DEFAULT_NO_REPEAT_NGRAM_SIZE = 4
 # 512 was enough runway for a stuck decode to fill a whole window with
 # repeated characters. A 40s-trained model transcribing a <=30s window needs a
 # small fraction of that — roughly 150 tokens for continuous speech at a
 # natural rate — so this bounds the damage of any repetition that still gets
-# through rather than relying on repetition_penalty alone.
+# through.
 MAX_NEW_TOKENS_PER_WINDOW = 256
 
 # Committable memory the run needs once NeMo is imported, as a multiple of the
@@ -885,7 +882,6 @@ def run(args: argparse.Namespace) -> int:
         bos_token_id=model.text_bos_id,
         eos_token_id=model.text_eos_id,
         pad_token_id=model.text_pad_id,
-        repetition_penalty=DEFAULT_REPETITION_PENALTY,
         no_repeat_ngram_size=DEFAULT_NO_REPEAT_NGRAM_SIZE,
     )
 
