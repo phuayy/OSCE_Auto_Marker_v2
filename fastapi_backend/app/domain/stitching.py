@@ -16,7 +16,7 @@ the *extradata hash*, beside the visible parameters. Anything else is a
 again.
 
 A copy of a camera's MPEG program streams goes through a rewrap of each part
-(``REWRAP_JOIN_CONTAINERS``): the picture is still copied, the sound is not.
+(``REWRAP_JOIN_CONTAINERS``): the picture is still copied, the sound is encoded.
 """
 
 from __future__ import annotations
@@ -44,6 +44,11 @@ COPY_JOIN_CONTAINERS = frozenset({"mp4", "mov", "matroska", "webm", "mpegts", "m
 # Joined as they are, a camera's program streams leave the picture frozen at
 # every join and the sound late, by as much as their two clocks disagree (46 s).
 REWRAP_JOIN_CONTAINERS = frozenset({"mpeg"})
+
+# Two streams of one part that start further apart than this are stamped on two
+# clocks. It is ffmpeg's own limit (``-dts_delta_threshold``): past it ffmpeg
+# moves the sound back beside the picture, below it the gap stays in the output.
+CLOCK_SKEW_SECONDS = 10.0
 
 # The frame rate of a re-encode is the fastest part's, within what a station
 # camera plausibly records; 30 when no part says.
@@ -96,6 +101,8 @@ class PartFacts:
     video: VideoTrack
     audio: AudioTrack | None
     duration_seconds: float
+    # Frames stored out of display order (B-frames).
+    reordered_frames: bool = False
 
     def copy_signature(self) -> tuple[Any, ...]:
         """Two parts can be copied into one file exactly when these are equal."""
@@ -138,6 +145,21 @@ def _extradata_hash(stream: Mapping[str, Any]) -> str:
     return str(stream.get("extradata_hash") or "")
 
 
+def _part_seconds(
+    container: str, fmt: Mapping[str, Any], video: Mapping[str, Any], audio: Mapping[str, Any] | None
+) -> float:
+    """How long the part lasts once ffmpeg has read it: the file's length, which
+    spans its streams' clocks, so where those disagree (``CLOCK_SKEW_SECONDS``)
+    the longer stream's own."""
+    streams = [stream for stream in (video, audio) if stream is not None]
+    longest = max(_number(stream.get("duration"), float) for stream in streams)
+    if container in DISCONTINUOUS_CLOCK_CONTAINERS and longest:
+        starts = [_number(stream.get("start_time"), float) for stream in streams]
+        if max(starts) - min(starts) > CLOCK_SKEW_SECONDS:
+            return longest
+    return _number(fmt.get("duration"), float) or _number(video.get("duration"), float)
+
+
 def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: str) -> PartFacts:
     """What one ffprobe run (``-show_streams -show_format -show_data_hash
     sha256``) says about a part. A file with no video stream is refused naming
@@ -151,12 +173,7 @@ def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: s
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     fmt = document.get("format") if isinstance(document.get("format"), Mapping) else {}
     container = container_family(str(fmt.get("format_name") or ""), suffix)
-    # The file's length spans every stream's clock, so where the sound may be
-    # stamped on another one it overstates the part; the picture's length is it.
-    stated = [fmt.get("duration"), video.get("duration")]
-    if container in DISCONTINUOUS_CLOCK_CONTAINERS:
-        stated.reverse()
-    duration_seconds = _number(stated[0], float) or _number(stated[1], float)
+    duration_seconds = _part_seconds(container, fmt, video, audio)
     if duration_seconds <= 0:
         raise AppError(f"{name} does not say how long it is, so it cannot be joined.", status_code=422)
     return PartFacts(
@@ -183,6 +200,7 @@ def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: s
             extradata_hash=_extradata_hash(audio),
         ),
         duration_seconds=duration_seconds,
+        reordered_frames=_number(video.get("has_b_frames")) > 0,
     )
 
 
@@ -279,7 +297,10 @@ def plan_stitch(parts: Sequence[PartFacts], *, max_height: int = 0) -> StitchPla
     reasons: list[str] = []
     for number, part in enumerate(parts[1:], start=2):
         reasons.extend(f"Part {number} ({part.name}) {difference}." for difference in _differences(first, part))
-    if not reasons and first.container not in COPY_JOIN_CONTAINERS:
+    # A program stream need not time every frame, and a frame out of display
+    # order cannot be timed without decoding it: copied, the picture stutters.
+    untimed = first.container in REWRAP_JOIN_CONTAINERS and any(part.reordered_frames for part in parts)
+    if not reasons and (untimed or first.container not in COPY_JOIN_CONTAINERS):
         reasons.append(f"Part 1 ({first.name}) is in a file type that cannot be joined without re-encoding.")
     if not reasons:
         return StitchPlan(StitchMethod.COPY, (), None)

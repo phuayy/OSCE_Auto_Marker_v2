@@ -122,15 +122,35 @@ def test_program_stream_parts_copy() -> None:
     assert plan_stitch([part("A.mp4", container="mpeg"), part("B.mp4", container="mpeg")]).method is StitchMethod.COPY
 
 
-@pytest.mark.parametrize(("format_name", "seconds"), [("mpeg", 60.0), ("mpegts", 60.0), ("mov,mp4,m4a", 106.0)])
-def test_a_part_is_as_long_as_its_picture_where_the_sound_has_its_own_clock(format_name: str, seconds: float) -> None:
-    document = {"format": {"format_name": format_name, "duration": "106.0"},
-                "streams": [{"codec_type": "video", "duration": "60.0"}, {"codec_type": "audio", "duration": "60.0"}]}
+def test_program_streams_with_frames_out_of_order_are_reencoded() -> None:
+    parts = [part("A.mpg", container="mpeg"), replace(part("B.mpg", container="mpeg"), reordered_frames=True)]
+    assert plan_stitch(parts).method is StitchMethod.REENCODE
+    mp4 = [replace(part(name), reordered_frames=True) for name in ("A.mp4", "B.mp4")]
+    assert plan_stitch(mp4).method is StitchMethod.COPY
+
+
+@pytest.mark.parametrize(
+    ("format_name", "sound_start", "file_length", "seconds"),
+    [
+        ("mpeg", 146.0, 106.0, 60.0),  # another clock: ffmpeg puts the sound back beside the picture
+        ("mpegts", 146.0, 106.0, 60.0),
+        ("mpeg", 101.5, 61.5, 61.5),  # a real offset, which ffmpeg keeps
+        ("mpegts", 101.5, 61.5, 61.5),
+        ("mov,mp4,m4a", 146.0, 106.0, 106.0),
+    ],
+)
+def test_a_parts_length_leaves_out_the_gap_between_two_clocks(
+    format_name: str, sound_start: float, file_length: float, seconds: float
+) -> None:
+    document = {"format": {"format_name": format_name, "duration": str(file_length)},
+                "streams": [{"codec_type": "video", "start_time": "100.0", "duration": "60.0"},
+                            {"codec_type": "audio", "start_time": str(sound_start), "duration": "59.9"}]}
     assert part_facts_from_ffprobe(document, name="A", suffix=".mp4").duration_seconds == seconds
 
 
-def test_a_program_stream_whose_picture_states_no_length_uses_the_files() -> None:
-    document = {"format": {"format_name": "mpeg", "duration": "106.0"}, "streams": [{"codec_type": "video"}]}
+def test_a_program_stream_whose_streams_state_no_length_uses_the_files() -> None:
+    document = {"format": {"format_name": "mpeg", "duration": "106.0"},
+                "streams": [{"codec_type": "video"}, {"codec_type": "audio", "start_time": "46.0"}]}
     assert part_facts_from_ffprobe(document, name="A", suffix=".mpg").duration_seconds == 106.0
 
 
