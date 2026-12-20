@@ -14,6 +14,9 @@ produce a file whose later parts are garbage. The decisive field is therefore
 the *extradata hash*, beside the visible parameters. Anything else is a
 **re-encode**: every part is brought to one frame size and rate and encoded
 again.
+
+A copy of a camera's MPEG program streams goes through a rewrap of each part
+(``REWRAP_JOIN_CONTAINERS``): the picture is still copied, the sound is not.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from app.core.exceptions import AppError
-from app.domain.browser_media import container_family, stream_rotation
+from app.domain.browser_media import DISCONTINUOUS_CLOCK_CONTAINERS, container_family, stream_rotation
 from app.domain.enums import StitchMethod
 
 # More parts than this is not one station recorded in pieces. The same cap
@@ -34,7 +37,13 @@ MAX_STITCH_PARTS = 20
 
 # Containers the concat demuxer joins by copying; anything else (AVI, a raw
 # stream, an unknown family) is re-encoded even when every part matches.
-COPY_JOIN_CONTAINERS = frozenset({"mp4", "mov", "matroska", "webm", "mpegts"})
+COPY_JOIN_CONTAINERS = frozenset({"mp4", "mov", "matroska", "webm", "mpegts", "mpeg"})
+
+# Of those, the ones whose parts are first rewrapped one by one: the picture is
+# copied and the sound timed by its samples (``DISCONTINUOUS_CLOCK_CONTAINERS``).
+# Joined as they are, a camera's program streams leave the picture frozen at
+# every join and the sound late, by as much as their two clocks disagree (46 s).
+REWRAP_JOIN_CONTAINERS = frozenset({"mpeg"})
 
 # The frame rate of a re-encode is the fastest part's, within what a station
 # camera plausibly records; 30 when no part says.
@@ -141,12 +150,18 @@ def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: s
         raise AppError(f"{name} has no video, so it cannot be joined with the other recordings.", status_code=422)
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     fmt = document.get("format") if isinstance(document.get("format"), Mapping) else {}
-    duration_seconds = _number(fmt.get("duration") or video.get("duration"), float)
+    container = container_family(str(fmt.get("format_name") or ""), suffix)
+    # The file's length spans every stream's clock, so where the sound may be
+    # stamped on another one it overstates the part; the picture's length is it.
+    stated = [fmt.get("duration"), video.get("duration")]
+    if container in DISCONTINUOUS_CLOCK_CONTAINERS:
+        stated.reverse()
+    duration_seconds = _number(stated[0], float) or _number(stated[1], float)
     if duration_seconds <= 0:
         raise AppError(f"{name} does not say how long it is, so it cannot be joined.", status_code=422)
     return PartFacts(
         name=name,
-        container=container_family(str(fmt.get("format_name") or ""), suffix),
+        container=container,
         video=VideoTrack(
             codec=str(video.get("codec_name") or "").lower(),
             profile=str(video.get("profile") or ""),

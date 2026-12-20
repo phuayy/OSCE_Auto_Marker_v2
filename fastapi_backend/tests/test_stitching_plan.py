@@ -33,7 +33,7 @@ def part(name: str = "A.mp4", *, container: str = "mp4", video: VideoTrack = VID
 
 def test_the_cap_and_copyable_containers() -> None:
     assert MAX_STITCH_PARTS == 20
-    assert COPY_JOIN_CONTAINERS == {"mp4", "mov", "matroska", "webm", "mpegts"}
+    assert COPY_JOIN_CONTAINERS == {"mp4", "mov", "matroska", "webm", "mpegts", "mpeg"}
 
 
 def test_identical_parts_copy() -> None:
@@ -116,6 +116,22 @@ def test_matching_parts_in_a_container_that_cannot_be_copied_reencode() -> None:
 
 def test_mpegts_parts_copy() -> None:
     assert plan_stitch([part("A.ts", container="mpegts"), part("B.ts", container="mpegts")]).method is StitchMethod.COPY
+
+
+def test_program_stream_parts_copy() -> None:
+    assert plan_stitch([part("A.mp4", container="mpeg"), part("B.mp4", container="mpeg")]).method is StitchMethod.COPY
+
+
+@pytest.mark.parametrize(("format_name", "seconds"), [("mpeg", 60.0), ("mpegts", 60.0), ("mov,mp4,m4a", 106.0)])
+def test_a_part_is_as_long_as_its_picture_where_the_sound_has_its_own_clock(format_name: str, seconds: float) -> None:
+    document = {"format": {"format_name": format_name, "duration": "106.0"},
+                "streams": [{"codec_type": "video", "duration": "60.0"}, {"codec_type": "audio", "duration": "60.0"}]}
+    assert part_facts_from_ffprobe(document, name="A", suffix=".mp4").duration_seconds == seconds
+
+
+def test_a_program_stream_whose_picture_states_no_length_uses_the_files() -> None:
+    document = {"format": {"format_name": "mpeg", "duration": "106.0"}, "streams": [{"codec_type": "video"}]}
+    assert part_facts_from_ffprobe(document, name="A", suffix=".mpg").duration_seconds == 106.0
 
 
 def test_reasons_are_deduplicated() -> None:
