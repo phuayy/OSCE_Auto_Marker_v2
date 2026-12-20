@@ -845,7 +845,25 @@ rotation, transfer characteristic and the SHA-256 of the codec's extradata
 (`ffprobe -show_data_hash`). The extradata is the load-bearing part: two files
 encoded separately can agree on every visible parameter and still carry
 different parameter sets, and the concat demuxer then "succeeds" and writes a
-file that does not decode past the first part. Otherwise the plan is a
+file that does not decode past the first part. **An MPEG program stream
+(`REWRAP_JOIN_CONTAINERS`), or any part with sound on a second clock
+(`PartFacts.two_clocks`), is copied through a MOV of each part**
+(`StitchPlan.rewrap`, `_join_by_rewrap`): picture copied, sound kept as samples timed by their count
+and checked with `copy_audio_problem`. Cameras write this format into files
+named `.mp4`, with the sound stamped on a second clock 46 s late, and the concat
+demuxer on the files as they are freezes the picture for 46 s at every join. The
+sound is encoded once, over the whole join, with silence written where a part
+has none (`GAPLESS_AUDIO_FILTER`): the MP3 and the bell WAV drop a hole in the
+track and keep an encoder's padding, so either would move the sound of every
+later part. Such parts with B-frames are re-encoded, because they need not
+time every frame and a copy stutters. Where a part's streams start more than
+`CLOCK_SKEW_SECONDS` apart (ffmpeg's own limit for moving the sound back) its
+length is the longer stream's, not the file's: the file's spans both clocks,
+which put every later part's recorded start 46 s late and made the length check
+refuse short recordings. A smaller offset stays in the output, so there the
+file's length is right. The joined file keeps the camera's codec, so an HEVC one still
+gets its browser copy from `prepare_media`, beside the split instead of before
+it. Otherwise the plan is a
 **re-encode** through the concat filter onto one target: the largest display
 frame (rotation-aware, even dimensions; smaller parts scaled and padded), the
 highest frame rate (capped), `yuv420p`, 48 kHz stereo AAC, silence for a part

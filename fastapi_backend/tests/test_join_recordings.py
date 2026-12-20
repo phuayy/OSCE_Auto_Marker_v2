@@ -18,6 +18,7 @@ from app.core.process import CommandRunner
 from app.core.resources import ResourceLease
 from app.domain.enums import PlaybackEncoder, StitchMethod
 from app.pipeline.media import COPY_JOIN_FAILED_REASON, JOIN_FAILED_MESSAGE, MediaPipeline
+from tests.test_copy_audio_timeline import chirp_hz, tone_at, write_camera_ps
 
 needs_ffmpeg = pytest.mark.skipif(
     shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="ffmpeg/ffprobe not installed"
@@ -261,3 +262,124 @@ def test_a_reencode_is_bounded_by_the_playback_height(tmp_path: Path) -> None:
     joined = asyncio.run(media.join_recordings([a, b], facts, tmp_path / "out"))
     video = next(s for s in probe(joined.path)["streams"] if s["codec_type"] == "video")
     assert (video["width"], video["height"]) == (640, 360)
+
+
+# --- a camera's MPEG program streams ---------------------------------------
+
+
+def camera_parts(tmp_path: Path, seconds: int, **first_part: Any) -> list[Path]:
+    """Two recordings off one camera, each with its sound stamped 46 s late."""
+    parts = []
+    for number, options in enumerate((first_part, {}), start=1):
+        folder = tmp_path / f"camera{number}"
+        folder.mkdir()
+        parts.append(write_camera_ps(folder, seconds, audio_ahead=46.0, **options))
+    return parts
+
+
+def video_packets(path: Path) -> list[tuple[float, int]]:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,size",
+                          "-of", "csv=p=0", str(path)], check=True, capture_output=True, text=True).stdout
+    return [(float(line.split(",")[0]), int(line.split(",")[1])) for line in out.split()]
+
+
+def test_a_cameras_program_streams_are_joined_without_re_encoding_the_picture(tmp_path: Path) -> None:
+    parts = camera_parts(tmp_path, 30)
+    progress: list[float] = []
+
+    async def on_progress(fraction: float) -> None:
+        progress.append(fraction)
+
+    joined, _ = join(tmp_path, parts, on_progress=on_progress)
+    assert joined.method is StitchMethod.COPY and joined.reasons == () and joined.path.name == "joined.mp4"
+    assert [path.name for path in joined.path.parent.iterdir()] == ["joined.mp4"]
+    times = [time for time, _ in video_packets(joined.path)]
+    assert len(times) == 2 * 30 * 25
+    assert max(b - a for a, b in zip(times, times[1:])) < 0.1  # no frozen picture at the join
+    for moment in (5, 25, 35, 55):
+        assert tone_at(joined.path, moment) == pytest.approx(chirp_hz(moment % 30), rel=0.03)
+    assert progress == sorted(progress) and progress[-1] > 0.9
+
+
+def test_sound_missing_from_one_part_does_not_shift_the_next(tmp_path: Path) -> None:
+    """Judged in the sound extracted for bells and transcription as well: that
+    drops a hole in the joined track, though a player does not."""
+    joined, media = join(tmp_path, camera_parts(tmp_path, 30, audio_gap=(10, 20)))
+    assert joined.method is StitchMethod.COPY
+    extracted = asyncio.run(media.create_bell_detection_wav(joined.path, 16000))
+    for path in (joined.path, extracted):
+        for moment in (35, 55):
+            assert tone_at(path, moment) == pytest.approx(chirp_hz(moment - 30), rel=0.03)
+
+
+def test_extracted_sound_does_not_drift_over_many_joins(tmp_path: Path) -> None:
+    source = write_camera_ps(tmp_path, 6, audio_ahead=46.0)
+    joined, media = join(tmp_path, [source] * 12)
+    assert joined.method is StitchMethod.COPY
+    extracted = asyncio.run(media.create_bell_detection_wav(joined.path, 16000))
+    assert abs(float(probe(extracted)["format"]["duration"]) - 72) < 0.1
+
+
+def test_program_streams_whose_sound_is_a_few_seconds_off_keep_the_recorded_starts(tmp_path: Path) -> None:
+    parts = []
+    for number in (1, 2):
+        folder = tmp_path / f"camera{number}"
+        folder.mkdir()
+        parts.append(write_camera_ps(folder, 20, audio_ahead=3.0))
+    joined, media = join(tmp_path, parts)
+    recorded = asyncio.run(media.probe_part_facts(parts[0])).duration_seconds
+    second_part_starts = video_packets(joined.path)[20 * 25][0]
+    assert second_part_starts == pytest.approx(recorded, abs=0.1)
+
+
+def test_transport_streams_whose_picture_starts_late_are_still_copied(tmp_path: Path) -> None:
+    whole = make_part(tmp_path / "whole.mp4", seconds=10, extra=("-g", "25"))
+    part = tmp_path / "late.ts"
+    ffmpeg("-i", str(whole), "-itsoffset", "1.5", "-i", str(whole), "-map", "1:v", "-map", "0:a", "-t", "10",
+           "-c", "copy", "-f", "mpegts", str(part))
+    joined, _ = join(tmp_path, [part, part])
+    assert joined.method is StitchMethod.COPY and joined.path.name == "joined.ts"
+
+
+def test_transport_streams_with_sound_on_a_second_clock_do_not_freeze_at_the_join(tmp_path: Path) -> None:
+    whole = make_part(tmp_path / "whole.mp4", seconds=10, extra=("-g", "25", "-bf", "0"))
+    part = tmp_path / "skewed.ts"
+    ffmpeg("-i", str(whole), "-c", "copy", "-bsf:a", "setts=ts=TS+46/TB", "-max_interleave_delta", "1",
+           "-f", "mpegts", str(part))
+    joined, _ = join(tmp_path, [part, part])
+    assert joined.method is StitchMethod.COPY
+    times = [time for time, _ in video_packets(joined.path)]
+    # 46 s without the rewrap; ffmpeg leaves a fraction of a second.
+    assert len(times) == 2 * 10 * 25 and max(b - a for a, b in zip(times, times[1:])) < 1
+
+
+def test_a_program_stream_with_frames_out_of_order_is_re_encoded(tmp_path: Path) -> None:
+    """Such a file need not time every frame, and copying it would stutter."""
+    part = tmp_path / "b.mpg"
+    ffmpeg("-f", "lavfi", "-i", f"testsrc=size=320x240:rate=25:duration={SECONDS}", "-c:v", "libx264", "-bf", "3",
+           "-pix_fmt", "yuv420p", "-f", "vob", str(part))
+    joined, _ = join(tmp_path, [part, part])
+    assert joined.method is StitchMethod.REENCODE
+    times = sorted(time for time, _ in video_packets(joined.path))
+    assert max(b - a for a, b in zip(times, times[1:])) < 0.06
+
+
+def test_program_streams_that_cannot_be_rewrapped_are_re_encoded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fail(*_: Any) -> None:
+        raise RuntimeError("simulated")
+
+    monkeypatch.setattr(MediaPipeline, "_verify_copy_audio", fail)
+    joined, _ = join(tmp_path, camera_parts(tmp_path, 30))
+    assert joined.method is StitchMethod.REENCODE and joined.reasons == (COPY_JOIN_FAILED_REASON,)
+    assert abs(float(probe(joined.path)["format"]["duration"]) - 60) < 0.5
+    assert [path.name for path in joined.path.parent.iterdir()] == ["joined.mp4"]
+
+
+def test_silent_program_streams_join_without_an_audio_track(tmp_path: Path) -> None:
+    parts = [tmp_path / "a.mpg", tmp_path / "b.mpg"]
+    for path in parts:
+        ffmpeg("-f", "lavfi", "-i", f"testsrc=size=320x240:rate=25:duration={SECONDS}", "-c:v", "libx264", "-bf", "0",
+               "-pix_fmt", "yuv420p", "-f", "vob", str(path))
+    joined, _ = join(tmp_path, parts)
+    assert joined.method is StitchMethod.COPY and kinds(probe(joined.path)) == ["video"]
+    assert abs(float(probe(joined.path)["format"]["duration"]) - 2 * SECONDS) < 0.3

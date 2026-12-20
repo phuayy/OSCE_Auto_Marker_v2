@@ -81,6 +81,8 @@ POSTER_OFFSET_SECONDS = 1.0
 # Time audio by its sample count, from where its first frame sits, instead of
 # by the source's per-packet timestamps (see DISCONTINUOUS_CLOCK_CONTAINERS).
 SAMPLE_TIMED_AUDIO_FILTER = "asetpts=STARTPTS+N/SR/TB"
+# Writes silence wherever the timestamps skip ahead, from zero on.
+GAPLESS_AUDIO_FILTER = "aresample=async=1:first_pts=0"
 
 
 # What a re-encoded join writes for sound, whatever its parts had.
@@ -825,6 +827,8 @@ class MediaPipeline:
         a GPU encoder that fails is made again with libx264; a libx264 re-encode
         that fails is a plain, non-retryable refusal: the same parts fail the
         same way.
+        Where the plan says ``rewrap``, each part is rewrapped first and the
+        rewraps are what is copied together.
         Cancellation is never retried. ``on_progress`` hears the fraction of the
         summed length written so far (0-0.99) by each attempt.
         """
@@ -835,7 +839,10 @@ class MediaPipeline:
         verify = functools.partial(self._verify_joined_length, expected, len(parts))
         if plan.method is StitchMethod.COPY:
             try:
-                path = await self._join_by_copy(parts, facts[0], output_dir, handler, verify)
+                if plan.rewrap:
+                    path = await self._join_by_rewrap(parts, facts, output_dir, handler, verify)
+                else:
+                    path = await self._join_by_copy(parts, facts[0], output_dir, handler, verify)
                 return JoinedRecording(path, StitchMethod.COPY, ())
             except Exception:
                 logger.warning("Joining %d recordings by copy failed; re-encoding them.", len(parts), exc_info=True)
@@ -872,18 +879,22 @@ class MediaPipeline:
         output_dir: Path,
         handler: OutputCallback | None,
         verify: Callable[[Path], Awaitable[None]],
+        *,
+        rewrapped: bool = False,
     ) -> Path:
-        """Concat demuxer, streams copied into the first part's own container."""
-        output_path = output_dir / f"joined{parts[0].suffix}"
+        """Concat demuxer, streams copied into the first part's own container;
+        ``rewrapped`` parts into an MP4, their sound encoded on the way."""
+        output_path = output_dir / ("joined.mp4" if rewrapped else f"joined{parts[0].suffix}")
         list_path = output_dir / f".joined.{uuid4().hex[:8]}.concat.txt"
         output_dir.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(list_path.write_text, concat_list_text([part.resolve() for part in parts]), "utf-8")
-        faststart = ["-movflags", "+faststart"] if first.container in ("mp4", "mov") else []
+        faststart = ["-movflags", "+faststart"] if rewrapped or first.container in ("mp4", "mov") else []
+        sound = ["-af", GAPLESS_AUDIO_FILTER, "-c:a", "aac"] if rewrapped and first.audio else []
 
         def build_args(output: Path) -> list[str]:
             return [
                 *_JOIN_HEAD, "-f", "concat", "-safe", "0", "-i", str(list_path),
-                "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", *faststart, str(output),
+                "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", *sound, *faststart, str(output),
             ]  # fmt: skip
 
         try:
@@ -891,6 +902,45 @@ class MediaPipeline:
         finally:
             list_path.unlink(missing_ok=True)
         return output_path
+
+    async def _join_by_rewrap(
+        self,
+        parts: list[Path],
+        facts: list[PartFacts],
+        output_dir: Path,
+        handler: OutputCallback | None,
+        verify: Callable[[Path], Awaitable[None]],
+    ) -> Path:
+        """Each part as a MOV of its own, picture copied and sound as samples
+        timed by their count, then those joined. The sound is encoded once, over
+        the whole join, and silence is written where a part has none: a hole, or
+        an encoder's padding at every join, is dropped when the sound is
+        extracted, which moves everything after it."""
+        rewrapped: list[Path] = []
+        try:
+            for number, (part, fact) in enumerate(zip(parts, facts, strict=True), start=1):
+                output_path = output_dir / f"part-{number}.mov"
+                rewrapped.append(output_path)
+                await self._run_ffmpeg_atomic(
+                    output_path,
+                    functools.partial(self._rewrap_args, part, fact),
+                    "Rewrap recording for the join (ffmpeg)",
+                    verify=functools.partial(self._verify_copy_audio, part),
+                )
+            return await self._join_by_copy(rewrapped, facts[0], output_dir, handler, verify, rewrapped=True)
+        finally:
+            for path in rewrapped:
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _rewrap_args(part: Path, fact: PartFacts, output: Path) -> list[str]:
+        # hvc1 is the HEVC tag Safari plays and the one ``mime_type`` names.
+        tag = ["-tag:v", "hvc1"] if fact.video.codec == "hevc" else []
+        sound = ["-map", "0:a:0", "-af", SAMPLE_TIMED_AUDIO_FILTER, "-c:a", "pcm_s16le"] if fact.audio else []
+        return [
+            *_JOIN_HEAD, "-fflags", "+genpts", "-i", str(part),
+            "-map", "0:v:0", "-c:v", "copy", *tag, *sound, str(output),
+        ]  # fmt: skip
 
     async def _join_by_reencode(
         self,
