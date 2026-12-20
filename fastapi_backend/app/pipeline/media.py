@@ -36,7 +36,6 @@ from app.domain.browser_media import (
 )
 from app.domain.enums import PlaybackEncoder, PlaybackStep, StitchMethod
 from app.domain.stitching import (
-    REWRAP_JOIN_CONTAINERS,
     JoinedRecording,
     PartFacts,
     ReencodeTarget,
@@ -828,8 +827,8 @@ class MediaPipeline:
         a GPU encoder that fails is made again with libx264; a libx264 re-encode
         that fails is a plain, non-retryable refusal: the same parts fail the
         same way.
-        Parts in a ``REWRAP_JOIN_CONTAINERS`` container are rewrapped first and
-        the rewraps are what is copied together.
+        Where the plan says ``rewrap``, each part is rewrapped first and the
+        rewraps are what is copied together.
         Cancellation is never retried. ``on_progress`` hears the fraction of the
         summed length written so far (0-0.99) by each attempt.
         """
@@ -840,7 +839,7 @@ class MediaPipeline:
         verify = functools.partial(self._verify_joined_length, expected, len(parts))
         if plan.method is StitchMethod.COPY:
             try:
-                if facts[0].container in REWRAP_JOIN_CONTAINERS:
+                if plan.rewrap:
                     path = await self._join_by_rewrap(parts, facts, output_dir, handler, verify)
                 else:
                     path = await self._join_by_copy(parts, facts[0], output_dir, handler, verify)

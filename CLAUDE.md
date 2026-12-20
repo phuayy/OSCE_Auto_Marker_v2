@@ -846,15 +846,16 @@ rotation, transfer characteristic and the SHA-256 of the codec's extradata
 encoded separately can agree on every visible parameter and still carry
 different parameter sets, and the concat demuxer then "succeeds" and writes a
 file that does not decode past the first part. **An MPEG program stream
-(`REWRAP_JOIN_CONTAINERS`) is copied through a MOV of each part**
-(`_join_by_rewrap`): picture copied, sound kept as samples timed by their count
+(`REWRAP_JOIN_CONTAINERS`), or any part with sound on a second clock
+(`PartFacts.two_clocks`), is copied through a MOV of each part**
+(`StitchPlan.rewrap`, `_join_by_rewrap`): picture copied, sound kept as samples timed by their count
 and checked with `copy_audio_problem`. Cameras write this format into files
 named `.mp4`, with the sound stamped on a second clock 46 s late, and the concat
 demuxer on the files as they are freezes the picture for 46 s at every join. The
 sound is encoded once, over the whole join, with silence written where a part
 has none (`GAPLESS_AUDIO_FILTER`): the MP3 and the bell WAV drop a hole in the
 track and keep an encoder's padding, so either would move the sound of every
-later part. Program streams with B-frames are re-encoded, because they need not
+later part. Such parts with B-frames are re-encoded, because they need not
 time every frame and a copy stutters. Where a part's streams start more than
 `CLOCK_SKEW_SECONDS` apart (ffmpeg's own limit for moving the sound back) its
 length is the longer stream's, not the file's: the file's spans both clocks,

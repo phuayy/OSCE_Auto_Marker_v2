@@ -341,6 +341,18 @@ def test_transport_streams_whose_picture_starts_late_are_still_copied(tmp_path: 
     assert joined.method is StitchMethod.COPY and joined.path.name == "joined.ts"
 
 
+def test_transport_streams_with_sound_on_a_second_clock_do_not_freeze_at_the_join(tmp_path: Path) -> None:
+    whole = make_part(tmp_path / "whole.mp4", seconds=10, extra=("-g", "25", "-bf", "0"))
+    part = tmp_path / "skewed.ts"
+    ffmpeg("-i", str(whole), "-c", "copy", "-bsf:a", "setts=ts=TS+46/TB", "-max_interleave_delta", "1",
+           "-f", "mpegts", str(part))
+    joined, _ = join(tmp_path, [part, part])
+    assert joined.method is StitchMethod.COPY
+    times = [time for time, _ in video_packets(joined.path)]
+    # 46 s without the rewrap; ffmpeg leaves a fraction of a second.
+    assert len(times) == 2 * 10 * 25 and max(b - a for a, b in zip(times, times[1:])) < 1
+
+
 def test_a_program_stream_with_frames_out_of_order_is_re_encoded(tmp_path: Path) -> None:
     """Such a file need not time every frame, and copying it would stutter."""
     part = tmp_path / "b.mpg"

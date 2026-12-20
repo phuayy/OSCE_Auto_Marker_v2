@@ -16,7 +16,7 @@ the *extradata hash*, beside the visible parameters. Anything else is a
 again.
 
 A copy of a camera's MPEG program streams goes through a rewrap of each part
-(``REWRAP_JOIN_CONTAINERS``): the picture is still copied, the sound is encoded.
+(``StitchPlan.rewrap``): the picture is still copied, the sound is encoded.
 """
 
 from __future__ import annotations
@@ -39,10 +39,11 @@ MAX_STITCH_PARTS = 20
 # stream, an unknown family) is re-encoded even when every part matches.
 COPY_JOIN_CONTAINERS = frozenset({"mp4", "mov", "matroska", "webm", "mpegts", "mpeg"})
 
-# Of those, the ones whose parts are first rewrapped one by one: the picture is
-# copied and the sound timed by its samples (``DISCONTINUOUS_CLOCK_CONTAINERS``).
-# Joined as they are, a camera's program streams leave the picture frozen at
-# every join and the sound late, by as much as their two clocks disagree (46 s).
+# Of those, the ones always rewrapped part by part before they are joined: the
+# picture is copied and the sound timed by its samples. So is any part whose
+# streams are on two clocks (``PartFacts.two_clocks``): joined as they are, a
+# camera's files leave the picture frozen at every join and the sound late, by
+# as much as the clocks disagree (46 s).
 REWRAP_JOIN_CONTAINERS = frozenset({"mpeg"})
 
 # Two streams of one part that start further apart than this are stamped on two
@@ -103,6 +104,8 @@ class PartFacts:
     duration_seconds: float
     # Frames stored out of display order (B-frames).
     reordered_frames: bool = False
+    # Its sound is stamped on another clock than its picture.
+    two_clocks: bool = False
 
     def copy_signature(self) -> tuple[Any, ...]:
         """Two parts can be copied into one file exactly when these are equal."""
@@ -124,6 +127,8 @@ class StitchPlan:
     # Why a re-encode was needed, in words for the marker; empty for a copy.
     reasons: tuple[str, ...]
     target: ReencodeTarget | None
+    # A copy that goes through a rewrap of each part.
+    rewrap: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,19 +150,11 @@ def _extradata_hash(stream: Mapping[str, Any]) -> str:
     return str(stream.get("extradata_hash") or "")
 
 
-def _part_seconds(
-    container: str, fmt: Mapping[str, Any], video: Mapping[str, Any], audio: Mapping[str, Any] | None
-) -> float:
-    """How long the part lasts once ffmpeg has read it: the file's length, which
-    spans its streams' clocks, so where those disagree (``CLOCK_SKEW_SECONDS``)
-    the longer stream's own."""
-    streams = [stream for stream in (video, audio) if stream is not None]
-    longest = max(_number(stream.get("duration"), float) for stream in streams)
-    if container in DISCONTINUOUS_CLOCK_CONTAINERS and longest:
-        starts = [_number(stream.get("start_time"), float) for stream in streams]
-        if max(starts) - min(starts) > CLOCK_SKEW_SECONDS:
-            return longest
-    return _number(fmt.get("duration"), float) or _number(video.get("duration"), float)
+def _on_two_clocks(container: str, video: Mapping[str, Any], audio: Mapping[str, Any] | None) -> bool:
+    if audio is None or container not in DISCONTINUOUS_CLOCK_CONTAINERS:
+        return False
+    starts = [_number(stream.get("start_time"), float) for stream in (video, audio)]
+    return abs(starts[0] - starts[1]) > CLOCK_SKEW_SECONDS
 
 
 def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: str) -> PartFacts:
@@ -173,7 +170,13 @@ def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: s
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     fmt = document.get("format") if isinstance(document.get("format"), Mapping) else {}
     container = container_family(str(fmt.get("format_name") or ""), suffix)
-    duration_seconds = _part_seconds(container, fmt, video, audio)
+    duration_seconds = _number(fmt.get("duration"), float) or _number(video.get("duration"), float)
+    two_clocks = _on_two_clocks(container, video, audio)
+    if two_clocks and audio is not None:
+        # The file's length spans both clocks; ffmpeg reads the part as long as
+        # its longer stream.
+        longest = max(_number(stream.get("duration"), float) for stream in (video, audio))
+        duration_seconds = longest or duration_seconds
     if duration_seconds <= 0:
         raise AppError(f"{name} does not say how long it is, so it cannot be joined.", status_code=422)
     return PartFacts(
@@ -201,6 +204,7 @@ def part_facts_from_ffprobe(document: Mapping[str, Any], *, name: str, suffix: s
         ),
         duration_seconds=duration_seconds,
         reordered_frames=_number(video.get("has_b_frames")) > 0,
+        two_clocks=two_clocks,
     )
 
 
@@ -297,13 +301,14 @@ def plan_stitch(parts: Sequence[PartFacts], *, max_height: int = 0) -> StitchPla
     reasons: list[str] = []
     for number, part in enumerate(parts[1:], start=2):
         reasons.extend(f"Part {number} ({part.name}) {difference}." for difference in _differences(first, part))
+    rewrap = first.container in REWRAP_JOIN_CONTAINERS or any(part.two_clocks for part in parts)
     # A program stream need not time every frame, and a frame out of display
     # order cannot be timed without decoding it: copied, the picture stutters.
-    untimed = first.container in REWRAP_JOIN_CONTAINERS and any(part.reordered_frames for part in parts)
+    untimed = rewrap and any(part.reordered_frames for part in parts)
     if not reasons and (untimed or first.container not in COPY_JOIN_CONTAINERS):
         reasons.append(f"Part 1 ({first.name}) is in a file type that cannot be joined without re-encoding.")
     if not reasons:
-        return StitchPlan(StitchMethod.COPY, (), None)
+        return StitchPlan(StitchMethod.COPY, (), None, rewrap=rewrap)
     return StitchPlan(StitchMethod.REENCODE, tuple(dict.fromkeys(reasons)), reencode_target(parts, max_height=max_height))
 
 

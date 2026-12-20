@@ -122,6 +122,13 @@ def test_program_stream_parts_copy() -> None:
     assert plan_stitch([part("A.mp4", container="mpeg"), part("B.mp4", container="mpeg")]).method is StitchMethod.COPY
 
 
+def test_matching_parts_with_sound_on_a_second_clock_are_rewrapped_whatever_the_container() -> None:
+    plain = [part("A.ts", container="mpegts"), part("B.ts", container="mpegts")]
+    assert not plan_stitch(plain).rewrap
+    plan = plan_stitch([plain[0], replace(plain[1], two_clocks=True)])
+    assert plan.method is StitchMethod.COPY and plan.rewrap
+
+
 def test_program_streams_with_frames_out_of_order_are_reencoded() -> None:
     parts = [part("A.mpg", container="mpeg"), replace(part("B.mpg", container="mpeg"), reordered_frames=True)]
     assert plan_stitch(parts).method is StitchMethod.REENCODE
