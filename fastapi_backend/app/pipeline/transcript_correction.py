@@ -27,7 +27,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from app.pipeline.medicine_names import PROTECTED_WORDS
+from app.pipeline.medicine_names import fold_word, protected_stem, word_stem
 from app.pipeline.phonetics import phonetic_codes
 
 _EDGE_PUNCTUATION = ".,;:!?…\"'()[]{}"
@@ -35,6 +35,24 @@ _NON_ALPHA = re.compile(r"[^a-z]+")
 
 # Terms shorter than this are too ambiguous to fuzzy-match safely.
 _MIN_TERM_LENGTH = 4
+
+# Endings that inflect one part of a multi-part term without making it the
+# term: "follows", "followed", "following" all say "follow", not "follow-up".
+_PART_INFLECTIONS = ("", "s", "es", "ed", "ing", "er", "ers")
+_TERM_PART = re.compile(r"[\s\-]+")
+
+# What may join two words inside one token ("quinine/chloroquine").
+_WORD_JOINERS = re.compile(r"[/\u2013\u2014]+")
+
+# Prefixes that state opposite findings: no window saying one is ever a
+# misrecognition of a term saying the other.
+_OPPOSITE_PREFIXES = (("hypo", "hyper"), ("hyper", "hypo"))
+
+# A window wider than its term, reading this close to it without its first or
+# last word and no more than _EDGE_WORD_GAIN closer with it, has taken in a
+# neighbour.
+_WHOLE_WITHOUT_EDGE_RATIO = 0.9
+_EDGE_WORD_GAIN = 0.02
 
 
 @dataclass(frozen=True)
@@ -79,6 +97,12 @@ class _Term:
     # The term's own words, casefolded: a medicine named in a window may be
     # rewritten only into a term that names it too.
     casefold_words: frozenset[str]
+    # The stems of those words (medicine_names.word_stem): what a window's
+    # protected words are compared with, so "hypoglycaemic" is named by a term
+    # "hypoglycaemia" and by no other.
+    stems: frozenset[str]
+    # The term's parts split at spaces and hyphens ("follow", "up"), casefolded.
+    parts: tuple[str, ...]
     letters: str
     keys: tuple[str, str]
     # difflib indexes its *second* sequence once (``set_seq2``) and re-scans
@@ -183,6 +207,8 @@ def _prepare_terms(terms: list[Any]) -> list[_Term]:
             casefold=casefold,
             words=tuple(text.split()),
             casefold_words=frozenset(casefold.split()),
+            stems=frozenset(word_stem(fold_word(word)) for word in casefold.split()),
+            parts=tuple(part for part in _TERM_PART.split(casefold) if part),
             letters=_letters(text),
             keys=phonetic_codes(text),
         )
@@ -235,6 +261,8 @@ def _evaluate(
     """Score one window against one term; None if neither channel accepts."""
     if not window_letters or not _length_compatible(window_letters, term):
         return None
+    if _another_word(window_letters, span, term, policy):
+        return None
 
     # The orthographic channel only speaks for windows of the term's own word
     # count — that is the behaviour it was tuned for, and widening it would
@@ -273,6 +301,94 @@ def _evaluate(
     return None
 
 
+def _another_word(window_letters: str, span: int, term: _Term, policy: CorrectionPolicy) -> bool:
+    """True when the window's shape says it is a different word, not a
+    misrecognition of the term, however well it scores.
+
+    * The window says "hypo" where the term says "hyper", or the reverse.
+    * The window carries the whole term and more ("influenzae" against
+      "influenza"): the speaker said the term inflected, or a longer word. A
+      long medicine spelled with one stray final letter ("salbutamole") is
+      still the medicine.
+    * The term only adds letters at the edges of a short window ("ever" in
+      "fever", "follow" in "follow-up"): a whole word that merely shares the
+      term's letters. A long fragment ("paracetamo") is still a clipped term.
+    * One word is a part of a multi-part term, inflected ("follows" against
+      "follow-up"): that part said on its own.
+    """
+    if window_letters == term.letters:
+        return False
+    for said, meant in _OPPOSITE_PREFIXES:
+        if said in window_letters and said not in term.letters and meant in term.letters:
+            return True
+    if term.letters in window_letters:
+        return not _stray_final_letter(window_letters, span, term, policy)
+    if window_letters in term.letters and len(window_letters) < policy.relaxed_length:
+        return True
+    if span == 1 and len(term.parts) > 1:
+        for part in term.parts:
+            if any(window_letters == part + ending for ending in _PART_INFLECTIONS):
+                return True
+    return False
+
+
+def _stray_final_letter(window_letters: str, span: int, term: _Term, policy: CorrectionPolicy) -> bool:
+    """One word that is a long one-word term plus a doubled last letter or a
+    silent "e" after a consonant: "ibuprofenn", "paracetamole"."""
+    if span != 1 or len(term.parts) != 1 or len(term.letters) < policy.relaxed_length:
+        return False
+    last = term.letters[-1]
+    if window_letters == term.letters + last:
+        return True
+    return window_letters == f"{term.letters}e" and last not in "aeiouy"
+
+
+def _takes_a_neighbour(cores: list[str], match: _Match, term: _Term, policy: CorrectionPolicy) -> bool:
+    """True when a window of several words includes one that is not part of the
+    term, which the rewrite would delete from the transcript.
+
+    * Dropping the first or last word reads about as close: "side effect is"
+      is "side effect" followed by "is".
+    * A multi-word term has some of its words said exactly and the rest of the
+      window looks nothing like the rest of the term: "referral to your" is not
+      "referral letter".
+    """
+    if len(cores) < 2:
+        return False
+    if match.span > len(term.words):
+        for shorter in (cores[1:], cores[:-1]):
+            ratio = _ratio_against(term.letters_matcher, _letters("".join(shorter)))
+            if ratio >= max(_WHOLE_WITHOUT_EDGE_RATIO, match.ratio - _EDGE_WORD_GAIN):
+                return True
+    said = [core.casefold() for core in cores]
+    meant = term.casefold.split()
+    stripped = False
+    # Words ahead of the term's first word are judged with the rest.
+    before: list[str] = []
+    if len(meant) > 1 and meant[0] in said:
+        before, said = said[: said.index(meant[0])], said[said.index(meant[0]) :]
+    while said and meant and said[0] == meant[0]:
+        said, meant, stripped = said[1:], meant[1:], True
+    while said and meant and said[-1] == meant[-1]:
+        said, meant, stripped = said[:-1], meant[:-1], True
+    said = before + said
+    if not (stripped and said and meant):
+        return False
+    rest = SequenceMatcher(None, _letters("".join(said)), _letters("".join(meant)))
+    return rest.ratio() < policy.min_phonetic_char_ratio
+
+
+def _repeats_neighbour(tokens: list[str | None], start: int, span: int, term: _Term) -> bool:
+    """True when the rewrite would repeat the word beside it: "folloup up"
+    rewritten to "follow-up up" says the last part twice."""
+    if len(term.parts) < 2:
+        return False
+    if start > 0 and _core(str(tokens[start - 1]))[1].casefold() == term.parts[0]:
+        return True
+    end = start + span
+    return end < len(tokens) and _core(str(tokens[end]))[1].casefold() == term.parts[-1]
+
+
 class _ProtectedTerms:
     """Words a window already says correctly, which no rewrite may replace.
 
@@ -281,8 +397,10 @@ class _ProtectedTerms:
     it is the term, and rewriting it would delete the neighbour. And a window
     naming a real medicine or clinical term ([app/pipeline/medicine_names.py])
     said it: "quinine" is not a misheard "quinidine", nor "hypoglycaemia" a
-    misheard "hyperglycaemia", whether or not the corpus lists them. One may
-    stay inside a rewrite only when the term names it too, so "insulin glar
+    misheard "hyperglycaemia", whether or not the corpus lists them. Any form
+    of such a word counts (``protected_stem``): "hypoglycaemic",
+    "quinine's", "hypo-glycaemia", and "hypo glycaemia" across two words. One
+    may stay inside a rewrite only when the term names it too, so "insulin glar
     jean" still becomes "insulin glargine", or when the window's letters spell
     the term exactly: "pseudo ephedrine" is "pseudoephedrine" split in two,
     though "ephedrine" said alone stays as said.
@@ -302,9 +420,9 @@ class _ProtectedTerms:
         answer = self._answers.get(key)
         if answer is None:
             lowered = [core.casefold() for core in cores]
-            answer = self._answers[key] = (self._scan(lowered), PROTECTED_WORDS.intersection(lowered))
-        says_corpus_term, medicines = answer
-        if says_corpus_term or medicines <= term.casefold_words:
+            answer = self._answers[key] = (self._scan(lowered), _protected_stems(cores))
+        says_corpus_term, protected = answer
+        if says_corpus_term or protected <= term.stems:
             return says_corpus_term
         return _letters("".join(cores)) != term.letters
 
@@ -314,6 +432,18 @@ class _ProtectedTerms:
                 if " ".join(lowered[start : start + span]) in self._spellings:
                     return True
         return False
+
+
+def _protected_stems(cores: list[str]) -> frozenset[str]:
+    """The protected words a window says, as stems: each word's own, and the
+    whole window's read as one word ("hypo glycaemia")."""
+    words = [word for core in cores for word in _WORD_JOINERS.split(core) if word]
+    stems = {stem for stem in map(protected_stem, words) if stem is not None}
+    if len(cores) > 1:
+        joined = protected_stem("".join(cores))
+        if joined is not None:
+            stems.add(joined)
+    return frozenset(stems)
 
 
 def _capitalize_like(replacement: str, window_text: str) -> str:
@@ -350,32 +480,31 @@ def correct_segments(
         # Keyed by start index: candidates are applied best-first, but the log
         # reads in the order the words appear.
         segment_corrections: list[tuple[int, dict[str, Any]]] = []
-        for term in prepared:
-            for match, start, window_text, window in _rank_candidates(
-                tokens, locked, term, protected, active_policy
-            ):
-                positions = range(start, start + match.span)
-                if any(position in locked for position in positions):
-                    continue  # a better-ranked candidate already claimed a word
-                replacement = _capitalize_like(term.text, window_text)
-                tokens[start] = f"{window[0][0]}{replacement}{window[-1][2]}"
-                for position in range(start + 1, start + match.span):
-                    tokens[position] = None
-                locked.update(positions)
-                changed = True
-                segment_corrections.append(
-                    (
-                        start,
-                        {
-                            "segmentId": segment.get("id"),
-                            "original": window_text,
-                            "corrected": replacement,
-                            "ratio": round(match.ratio, 3),
-                            "phoneticRatio": round(match.phonetic_ratio, 3),
-                            "method": match.method,
-                        },
-                    )
+        for match, start, window_text, window, term in _rank_candidates(
+            tokens, prepared, protected, active_policy
+        ):
+            positions = range(start, start + match.span)
+            if any(position in locked for position in positions):
+                continue  # a better-ranked candidate already claimed a word
+            replacement = _capitalize_like(term.text, window_text)
+            tokens[start] = f"{window[0][0]}{replacement}{window[-1][2]}"
+            for position in range(start + 1, start + match.span):
+                tokens[position] = None
+            locked.update(positions)
+            changed = True
+            segment_corrections.append(
+                (
+                    start,
+                    {
+                        "segmentId": segment.get("id"),
+                        "original": window_text,
+                        "corrected": replacement,
+                        "ratio": round(match.ratio, 3),
+                        "phoneticRatio": round(match.phonetic_ratio, 3),
+                        "method": match.method,
+                    },
                 )
+            )
         if changed:
             segment["text"] = " ".join(token for token in tokens if token is not None)
         corrections.extend(entry for _, entry in sorted(segment_corrections, key=lambda item: item[0]))
@@ -384,53 +513,81 @@ def correct_segments(
 
 def _rank_candidates(
     tokens: list[str | None],
-    locked: set[int],
-    term: _Term,
+    terms: list[_Term],
     protected: _ProtectedTerms,
     policy: CorrectionPolicy,
-) -> list[tuple[_Match, int, str, list[tuple[str, str, str]]]]:
-    """Every accepted window for one term in one segment, best first.
+) -> list[tuple[_Match, int, str, list[tuple[str, str, str]], _Term]]:
+    """Every accepted window for every term in one segment, best first.
 
-    Candidates are ranked globally rather than applied left to right: the first
-    window that clears the threshold is not always the right one, and a greedy
-    scan would let "a nasal blog" win before the exact "nasal blog" one word
-    later is ever considered.
+    Candidates are ranked together rather than applied left to right or term by
+    term: the first window that clears the threshold is not always the right
+    one, and a greedy scan would let "a nasal blog" win before the exact "nasal
+    blog" one word later is ever considered. Nor is the first term: tried
+    longest first, "hyperthyroid" claimed "hypothyroyd" before the closer
+    "hypothyroid" was asked, and a corpus listing both members of a pair gave
+    the student's word to the opposite one. A tie still goes to the longer term
+    (the corpus order), then to the earlier window.
     """
-    span_limit = len(term.words) + (policy.max_extra_span_words if policy.phonetic_enabled else 0)
-    candidates: list[tuple[_Match, int, str, list[tuple[str, str, str]]]] = []
-    for start in range(len(tokens)):
-        for span in range(1, span_limit + 1):
-            if start + span > len(tokens):
-                break
-            if any(position in locked for position in range(start, start + span)):
-                break
-            window = [_core(str(tokens[position])) for position in range(start, start + span)]
-            cores = [core for _, core, _ in window]
-            window_text = " ".join(cores)
-            if not window_text or protected.within(cores, term):
-                continue
-            match = _evaluate(window_text, _letters(window_text), span, term, policy)
-            if match is not None:
-                candidates.append((match, start, window_text, window))
-    candidates.sort(key=lambda candidate: (candidate[0].rank, -candidate[1]), reverse=True)
-    return candidates
+    candidates: list[tuple[tuple, _Match, int, str, list[tuple[str, str, str]], _Term]] = []
+    for term_index, term in enumerate(terms):
+        span_limit = len(term.words) + (policy.max_extra_span_words if policy.phonetic_enabled else 0)
+        for start in range(len(tokens)):
+            for span in range(1, span_limit + 1):
+                if start + span > len(tokens):
+                    break
+                window = [_core(str(tokens[position])) for position in range(start, start + span)]
+                cores = [core for _, core, _ in window]
+                window_text = " ".join(cores)
+                if not window_text or protected.within(cores, term):
+                    continue
+                match = _evaluate(window_text, _letters(window_text), span, term, policy)
+                if (
+                    match is None
+                    or _repeats_neighbour(tokens, start, span, term)
+                    or _takes_a_neighbour(cores, match, term, policy)
+                ):
+                    continue
+                order = (match.rank, -term_index, -start)
+                candidates.append((order, match, start, window_text, window, term))
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    return [candidate[1:] for candidate in candidates]
 
 
 def apply_replacements_to_file(path: Path, corrections: list[dict[str, Any]]) -> bool:
     """Best-effort apply of the substitution log to a subtitle file (SRT/VTT)
-    so the player track agrees with the corrected transcript. Replacing all
-    occurrences is safe: the "original" is a misrecognition — if it appears
-    twice, it is wrong twice."""
+    so the player track agrees with the corrected transcript. Replacing every
+    occurrence is safe: the "original" is a misrecognition — if it appears
+    twice, it is wrong twice. Only cue text is touched, and only whole words:
+    a cue number, a timing line ("00:00:01,000 --> ...") and the header are
+    left alone, and "investigation" is not found inside "investigations"."""
     if not path.exists():
         return False
     text = path.read_text(encoding="utf-8")
-    updated = text
+    patterns: list[tuple[re.Pattern[str], str]] = []
     for correction in corrections:
         original = str(correction.get("original") or "")
         corrected = str(correction.get("corrected") or "")
         if len(original) >= _MIN_TERM_LENGTH and original != corrected:
-            updated = updated.replace(original, corrected)
+            patterns.append((re.compile(rf"(?<!\w){re.escape(original)}(?!\w)"), corrected))
+    if not patterns:
+        return False
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if not _is_cue_text(line):
+            continue
+        for pattern, corrected in patterns:
+            line = pattern.sub(lambda _match, value=corrected: value, line)
+        lines[index] = line
+    updated = "\n".join(lines)
     if updated == text:
         return False
     path.write_text(updated, encoding="utf-8")
     return True
+
+
+def _is_cue_text(line: str) -> bool:
+    """Whether a subtitle line is words a viewer reads, not structure."""
+    stripped = line.strip()
+    if not stripped or "-->" in stripped or stripped.isdigit():
+        return False
+    return not stripped.startswith(("WEBVTT", "NOTE", "STYLE", "REGION"))
