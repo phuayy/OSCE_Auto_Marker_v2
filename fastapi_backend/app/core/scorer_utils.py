@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # [H:]MM:SS[.fraction]: a leading field of one to three digits, later fields
@@ -250,3 +251,94 @@ def match_criteria_answers(
             issues.append(f"Criterion {cid} ({label!r}) has no answer.")
         matched.append(None)
     return matched, issues
+
+
+# A cited moment may lie this far past the end of the transcript's last
+# segment: the segment boundaries are the transcriber's, and a model that
+# rounds "the last thing said" up by a second or two is not inventing it.
+EVIDENCE_TIMESTAMP_TOLERANCE_SECONDS = 5.0
+
+
+def transcript_end_seconds(path: Path | None) -> float | None:
+    """When the normalised transcript at ``path`` stops: its latest segment end.
+
+    ``None`` when the file is not a segment transcript or carries no time,
+    which turns the evidence range check off rather than refusing every
+    timestamp.
+    """
+    if path is None:
+        return None
+    try:
+        parsed = json.loads(read_generic_text(Path(path)))
+    except (OSError, ValueError):
+        return None
+    segments = parsed.get("segments") if isinstance(parsed, dict) else None
+    latest: float | None = None
+    for segment in segments if isinstance(segments, list) else []:
+        if not isinstance(segment, dict):
+            continue
+        for key in ("end", "start"):
+            value = segment.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                continue
+            latest = float(value) if latest is None else max(latest, float(value))
+    # All zeros is what normalisation writes for a transcript with no times.
+    return latest if latest and latest > 0 else None
+
+
+def evidence_timestamp_range_issue(field_name: str, timestamp: str, end_seconds: float | None) -> str | None:
+    """The repair issue for a cited moment after the recording ends, or ``None``.
+
+    The scorers are told to cite where the evidence was said; a moment the
+    recording never reached is evidence the model did not read in the
+    transcript, so it goes back for repair like any other invalid field.
+    """
+    if end_seconds is None:
+        return None
+    seconds = evidence_timestamp_seconds(timestamp)
+    if seconds is None or seconds <= end_seconds + EVIDENCE_TIMESTAMP_TOLERANCE_SECONDS:
+        return None
+    end_label = format_timestamp_seconds(math.ceil(end_seconds), include_ms=False)
+    return (
+        f"{field_name} {timestamp} is after the end of the recording ({end_label}); "
+        "cite the moment in the transcript where the evidence occurs."
+    )
+
+
+@dataclass
+class SheetCheck:
+    """A scorer's reply, validated: the sheet it would write, and what is wrong.
+
+    ``issues`` is everything the repair prompt lists. ``fatal`` is the subset
+    (in plain words) that forbids writing the sheet at all once the repairs
+    are spent; anything else left over is written into the sheet's
+    ``warnings`` beside the placeholder the validator used for it.
+    """
+
+    payload: dict
+    issues: list[str]
+    fatal: list[str] = field(default_factory=list)
+
+
+def unusable_sheet_reasons(
+    *,
+    total: int,
+    defaulted: list[str],
+    has_real_evidence: bool,
+) -> list[str]:
+    """The rules both scorers share for "this sheet is not the model's marks".
+
+    ``defaulted`` names the criteria the validator had to fill in itself (no
+    answer, or an answer with no valid verdict). One or a few of those are
+    written as No / None with a warning; when they are most of the sheet, or
+    no criterion carries the model's own evidence, the marks would be the
+    validator's rather than the model's.
+    """
+    reasons: list[str] = []
+    if total <= 0:
+        return ["The reply contains no criteria."]
+    if len(defaulted) * 2 > total:
+        reasons.append(f"{len(defaulted)} of {total} criteria have no usable answer.")
+    if not has_real_evidence:
+        reasons.append("No criterion carries the model's own evidence.")
+    return reasons

@@ -185,8 +185,8 @@ def _commit_assembly(container, session_id: str):
 
 
 # The boot sweeps' reads: each sweep reads the session list once and the job
-# rows once (sessions, then media), so the commit can precede any of four.
-SWEEP_READS = 4
+# rows once (sessions, media, then exports), so the commit can precede any of six.
+SWEEP_READS = 6
 
 
 @pytest.mark.parametrize("commit_before_read", range(1, SWEEP_READS + 1))

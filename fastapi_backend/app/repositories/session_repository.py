@@ -5,7 +5,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,25 @@ def _version_token(updated_at: datetime | None) -> str | None:
     if dt.tzinfo is not None:
         dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt.isoformat(timespec="microseconds")
+
+
+def _next_updated_at(previous: datetime | None) -> datetime:
+    """The ``updated_at`` a write stamps: now, and strictly after ``previous``.
+
+    ``updated_at`` is the row's concurrency token, so it must move on every
+    write. A clock coarser than the gap between two writes (CPython 3.12 on
+    Windows ticks every 15.6 ms) would otherwise stamp both with one instant,
+    and a writer holding the token from before the first would still match.
+    One microsecond is the token's own resolution (``_version_token``) and the
+    column's on both backends. SQLite hands the stored value back naive; it is
+    UTC.
+    """
+    now = utc_now()
+    if previous is None:
+        return now
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=timezone.utc)
+    return max(now, previous + timedelta(microseconds=1))
 
 
 _LIKE_ESCAPE = "\\"
@@ -266,7 +285,6 @@ class SessionRepository:
         known: set[str] | None = None,
     ) -> None:
         session_id = str(session["id"])
-        now = utc_now()
         loaded_version = session.get(LOADED_VERSION_KEY)
         payload = {k: v for k, v in session.items() if k not in _NON_PAYLOAD_KEYS}
         async with self.database.transaction() as db_session:
@@ -290,6 +308,7 @@ class SessionRepository:
                         current_version=current_version,
                     )
             validate_session_payload(session)
+            now = _next_updated_at(existing.updated_at if existing is not None else None)
             payload["schemaVersion"] = SESSION_PAYLOAD_SCHEMA_VERSION
             values = dict(
                 name=session.get("name"),
@@ -388,6 +407,7 @@ class SessionRepository:
         raises :class:`SessionNameConflictError` naming the colliding name.
         """
         async with self.database.unit_of_work() as db:
+            await self.database.ensure_write_locked(db)
             old_name = await db.scalar(select(SessionRecord.name).where(SessionRecord.id == session_id))
             exists = old_name is not None or await db.scalar(
                 select(SessionRecord.id).where(SessionRecord.id == session_id)
@@ -426,6 +446,7 @@ class SessionRepository:
         """
         renamed: list[tuple[str, str, str]] = []
         async with self.database.unit_of_work() as db:
+            await self.database.ensure_write_locked(db)
             parent_name = await db.scalar(select(SessionRecord.name).where(SessionRecord.id == parent_session_id))
             if not parent_name:
                 return renamed
@@ -448,6 +469,14 @@ class SessionRepository:
         return renamed
 
     @staticmethod
+    async def _locked_updated_at(db: AsyncSession, session_id: str) -> datetime | None:
+        """The row's current token, row-locked on PostgreSQL (SQLite callers
+        hold the write lock already), so the next one is computed from it."""
+        return await db.scalar(
+            select(SessionRecord.updated_at).where(SessionRecord.id == session_id).with_for_update(key_share=True)
+        )
+
+    @staticmethod
     async def _apply_name_change(db: AsyncSession, session_id: str, old: str | None, new: str) -> None:
         """Every copy of one session's name, inside the caller's transaction.
 
@@ -456,18 +485,22 @@ class SessionRepository:
         was derived from the old name (an explicit ``studentName`` differs
         from it and is never overwritten).
         """
-        now = utc_now()
+        previous = await SessionRepository._locked_updated_at(db, session_id)
+        now = _next_updated_at(previous)
         try:
-            await db.execute(
+            result = await db.execute(
                 update(SessionRecord)
-                .where(SessionRecord.id == session_id)
+                .where(SessionRecord.id == session_id, SessionRecord.updated_at == previous)
                 .values(name=new, name_key=session_name_key(new) or None, updated_at=now)
+                .execution_options(synchronize_session=False)
             )
             await db.flush()
         except IntegrityError as error:
             if "name_key" not in str(error.orig):
                 raise
             raise SessionNameConflictError(new) from error
+        if previous is not None and result.rowcount != 1:
+            raise StaleSessionError(session_id, loaded_version=str(_version_token(previous)), current_version="concurrent write")
         await db.execute(
             update(AssessmentSessionRecord)
             .where(AssessmentSessionRecord.id == session_id)
@@ -497,10 +530,19 @@ class SessionRepository:
     async def update_name(self, session_id: str, expected: str | None, name: str) -> bool:
         try:
             async with self.database.transaction() as db_session:
+                await self.database.ensure_write_locked(db_session)
+                previous = await self._locked_updated_at(db_session, session_id)
+                if previous is None:
+                    return False
                 result = await db_session.execute(
                     update(SessionRecord)
-                    .where(SessionRecord.id == session_id, SessionRecord.name == expected)
-                    .values(name=name, name_key=session_name_key(name) or None, updated_at=utc_now())
+                    .where(
+                        SessionRecord.id == session_id,
+                        SessionRecord.name == expected,
+                        SessionRecord.updated_at == previous,
+                    )
+                    .values(name=name, name_key=session_name_key(name) or None, updated_at=_next_updated_at(previous))
+                    .execution_options(synchronize_session=False)
                 )
                 return result.rowcount == 1
         except IntegrityError:
@@ -735,13 +777,22 @@ class SessionRepository:
             )
         return children
 
-    async def delete(self, session_id: str) -> bool:
+    async def delete(self, session_id: str) -> dict[str, Any] | None:
+        """Delete the row; answer the document as it was when deleted (None
+        when there was no row). The caller cleans up from this copy, not from
+        one it read earlier: an upload's assembly can commit the session's
+        files between that read and this delete, and only the document the
+        delete removed names them."""
         async with self.database.transaction() as db_session:
-            record = await db_session.get(SessionRecord, session_id)
+            await self.database.ensure_write_locked(db_session)
+            record = await db_session.scalar(
+                select(SessionRecord).where(SessionRecord.id == session_id).with_for_update()
+            )
             if record is None:
-                return False
+                return None
+            deleted = _record_to_dict(record)
             await db_session.delete(record)
-        return True
+        return deleted
 
     async def write_entry(self, entry: SessionEntry) -> None:
         await self.write(entry.session)

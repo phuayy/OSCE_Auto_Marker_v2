@@ -46,3 +46,11 @@ export function exportBannerParts(clipExport) {
     hint: null,
   };
 }
+
+/** The editor's message for an export that ended `failed` (a cancel included). */
+export function exportFailureText(clipExport) {
+  const completed = Number(clipExport?.completed || 0);
+  const total = Number(clipExport?.total || 0);
+  const reason = String(clipExport?.error || 'unknown error').replace(/[.\s]+$/, '');
+  return `Clip export failed after ${completed}/${total} clips: ${reason}. Export again to resume — finished clips are reused.`;
+}

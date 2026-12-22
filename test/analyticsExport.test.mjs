@@ -115,11 +115,11 @@ test('a preset window sends its exact starting instant and no end', () => {
   assert.equal(paramsOf({ ...emptyFilter(), preset: '7d' }).to, undefined);
 });
 
-test('a custom range sends from as 00:00 UTC and to as the last microsecond of the typed day', () => {
+test('a custom range sends from as local midnight of the first day and to as the last microsecond of the last', () => {
   const custom = { ...emptyFilter(), preset: 'custom' };
   assert.deepEqual(paramsOf({ ...custom, dateFrom: '2026-01-01', dateTo: '2026-01-31' }), {
     format: 'long',
-    from: '2026-01-01T00:00:00.000Z',
+    from: new Date('2026-01-01T00:00:00').toISOString(),
     to: new Date('2026-01-31T23:59:59.999').toISOString().replace(/Z$/, '999Z'),
   });
   assert.equal(paramsOf({ ...custom, dateTo: '2026-01-31' }).from, undefined);
@@ -148,10 +148,13 @@ test('the sent window keeps exactly the rows the page keeps, in a UTC+8 browser'
   try {
     const filter = { ...emptyFilter(), preset: 'custom', dateFrom: '2026-11-20', dateTo: '2026-11-20' };
     const params = paramsOf(filter);
+    // 20 November in Singapore runs from 16:00Z on the 19th to 15:59Z on the 20th.
+    assert.equal(params.from, '2026-11-19T16:00:00.000Z');
     assert.equal(params.to, '2026-11-20T15:59:59.999999Z');
     const created = [
-      '2026-11-19T23:59:59.999Z',
-      '2026-11-20T00:00:00.000Z',
+      '2026-11-19T15:59:59.999Z',
+      '2026-11-19T16:00:00.000Z',
+      '2026-11-19T23:30:00.000Z',
       '2026-11-20T15:59:59.999Z',
       '2026-11-20T15:59:59.999999Z',
       '2026-11-20T16:00:00.000Z',
@@ -160,7 +163,7 @@ test('the sent window keeps exactly the rows the page keeps, in a UTC+8 browser'
     const page = applyFilter(rows, filter).map((r) => r.createdAt);
     const server = created.filter((createdAt) => serverKeeps(params, createdAt));
     assert.deepEqual(page, server);
-    assert.deepEqual(page, created.slice(1, 4));
+    assert.deepEqual(page, created.slice(1, 5));
   } finally {
     if (previous === undefined) delete process.env.TZ;
     else process.env.TZ = previous;
@@ -186,7 +189,7 @@ test('every filter shape combined', () => {
   assert.deepEqual(params.getAll('rootSessionIds'), ['r1']);
   assert.deepEqual(params.getAll('studentIds'), ['s1']);
   assert.equal(params.get('format'), 'wide');
-  assert.equal(params.get('from'), '2026-01-01T00:00:00.000Z');
+  assert.equal(params.get('from'), new Date('2026-01-01T00:00:00').toISOString());
   assert.match(params.get('to'), /^2026-01-0[23]T\d\d:59:59\.999999Z$/);
 });
 

@@ -147,7 +147,9 @@ Keep the nginx `log_format` unchanged. Application-generated query strings are
 **free of long-lived bearer tokens, not credential-free**: `/media/*` and SSE
 still use short-lived `?ticket=` credentials. Access logs containing those URLs
 remain sensitive until ticket expiry; restrict log access and retention. Emailed
-action-token API paths also remain sensitive. TLS is required on shared networks.
+invitation and reset tokens never appear in a request path (the browser posts
+them in the body), and the API's own access log redacts one if an old client
+sends it there. TLS is required on shared networks.
 
 ## Backup and data retention
 

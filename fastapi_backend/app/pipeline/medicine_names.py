@@ -19,9 +19,15 @@ spelling) belong there, never a misspelling. The shipped corpora's own
 look-alikes are among them: a student's "palpitations" is not the seeded
 "palpation", nor "antipyretics" its "antibiotics", so a term added to
 ``SEED_CORPORA`` brings the clinical words it could swallow with it.
-``PROTECTED_WORDS`` is what the corrector reads.
+``COMMON_WORDS`` lists the few ordinary words a seeded term would swallow
+whole. ``PROTECTED_WORDS`` is what the corrector reads, through
+``protected_stem``: a word is protected in every form it is said in, so the
+adjective "hypoglycaemic", the possessive "quinine's" and the hyphenated
+"hypo-glycaemia" are as safe as the words themselves.
 """
 from __future__ import annotations
+
+import re
 
 MEDICINE_NAMES: frozenset[str] = frozenset(
     """
@@ -154,10 +160,80 @@ CLINICAL_TERMS: frozenset[str] = frozenset(
     hypoxia ileum ilium ischaemia ischemia laryngitis lymphoma melanoma narcolepsy
     nephritis osteoarthritis osteomyelitis osteopenia osteoporosis palpation
     palpitation palpitations pancreatitis
-    paraplegia pericardial pericarditis peritoneal peritonitis pharyngitis pleural
+    paraplegia pericardial pericarditis perineal perineum peritoneal peritonitis
+    peroneal pharyngitis pleural
     pleuritis pyelonephritis quadriplegia sarcoma septicaemia septicemia tachycardia
     tachypnea tachypnoea tonsillitis ureter urethra urethritis
     """.split()
 )
 
-PROTECTED_WORDS: frozenset[str] = MEDICINE_NAMES | CLINICAL_TERMS
+COMMON_WORDS: frozenset[str] = frozenset(
+    """
+    antibodies bulletins chancing closings commonwealth communicate conclude
+    constant defects disordered escalation estimation estimations hartford
+    inflation inflations influence influenced influential initiations
+    investigate investigated investigating investigative investigator
+    investigators invitations listings litigation litigations longest lounges
+    mitigation mitigations navigation navigations needing parkinson perfusion
+    permission persuasion placings priestly progression purchasing rants rents
+    reunions scientists secretariat seeding seeing seeking seeming seizing
+    sensing sensitives sequencing silencing sinisters socialist solicitor
+    squeezing sunsets syncing
+    """.split()
+)
+"""Ordinary English words a shipped corpus term would swallow whole.
+
+The rule above still holds: an ordinary word a transcriber breaks a term into
+("set", "mole", "blog") is never listed. These are whole words that stand alone
+in speech and sit within a seeded term's threshold: "constant" scores 0.80
+against "decongestant", "perfusion" 0.84 against "percussion", and
+"escalation" and "influence" sound like "auscultation" and "influenza". The
+general rules in ``transcript_correction`` cover the rest ("ever" is not
+"fever", "follows" is not "follow-up"); ``tests/data/common_english_words.txt``
+and a run over a general English word list are the sweeps that find the next
+one.
+"""
+
+PROTECTED_WORDS: frozenset[str] = MEDICINE_NAMES | CLINICAL_TERMS | COMMON_WORDS
+
+# Endings that make another form of the same word: "hypoglycaemic" and
+# "hypoglycaemia's" say "hypoglycaemia", "quinines" says "quinine". Longest
+# first, and only where a stem of at least _MIN_STEM letters is left, so a
+# short word is never folded into a different one.
+_INFLECTIONS: tuple[str, ...] = ("ically", "ical", "ics", "ias", "ic", "ia", "ae", "es", "s", "a", "e")
+_MIN_STEM = 5
+_EDGE_MARKS = re.compile(r"^[\W_]+|[\W_]+$")
+
+
+def fold_word(token: str) -> str:
+    """A token as the word it spells: casefolded, a possessive dropped,
+    hyphens and apostrophes removed ("Hypo-glycaemia's" -> "hypoglycaemia")."""
+    folded = str(token or "").casefold().replace("\u2019", "'")
+    # Quotes and dashes a transcript may wrap a word in are not part of it.
+    folded = _EDGE_MARKS.sub("", folded)
+    if folded.endswith("'s"):
+        folded = folded[:-2]
+    return folded.replace("-", "").replace("'", "")
+
+
+def word_stem(word: str) -> str:
+    """The word with one inflectional ending removed: the key two forms of
+    one word share ("hypoglycaemic", "hypoglycaemia" -> "hypoglycaem")."""
+    for ending in _INFLECTIONS:
+        if word.endswith(ending) and len(word) - len(ending) >= _MIN_STEM:
+            return word[: -len(ending)]
+    return word
+
+
+PROTECTED_STEMS: frozenset[str] = frozenset(word_stem(word) for word in PROTECTED_WORDS)
+
+
+def protected_stem(token: str) -> str | None:
+    """The stem of the protected word ``token`` is a form of, else None.
+
+    Exact spellings, plurals, possessives, hyphenated spellings and the
+    adjective of a condition ("hypokalaemic") all count: each says the
+    protected word, and none of them is a misrecognition of another term.
+    """
+    stem = word_stem(fold_word(token))
+    return stem if stem in PROTECTED_STEMS else None

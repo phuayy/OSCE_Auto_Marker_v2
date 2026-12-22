@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -85,6 +85,17 @@ class RubricAssetRepository:
                 size_bytes=size_bytes,
                 digest=digest,
             )
+
+    async def registered_storage_keys(self, keys: Iterable[str]) -> set[str]:
+        """Which of ``keys`` an asset row stores its file under. Such an
+        object is shared (later uploads of the same PDF are deduplicated onto
+        it), so it is no longer the upload that first sent it to delete."""
+        wanted = {str(key) for key in keys if key}
+        if not wanted:
+            return set()
+        async with self.database.session() as session:
+            rows = await session.scalars(select(RubricAsset.storage_key).where(RubricAsset.storage_key.in_(wanted)))
+            return {str(key) for key in rows if key}
 
     async def read(self, asset_id: str) -> dict[str, Any] | None:
         async with self.database.session() as session:

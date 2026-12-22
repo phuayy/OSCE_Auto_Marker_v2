@@ -488,6 +488,7 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         notifications,
         videos,
         storage=storage,
+        rubrics=rubrics,
     )
     clips = ClipService(sessions, events, media, pipeline, jobs, notifications, maintenance=session_maintenance)
     jobs.bind_handlers(pipeline=pipeline, clips=clips)
@@ -523,6 +524,8 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         ),
         rubrics=rubrics,
     )
+    # A deleted session's unfinished upload is this service's to discard.
+    session_maintenance.uploads = async_uploads
     activity = ActivityTracker()
     boot_stage = BootStageReporter(active_settings.boot_stage_reporting)
     idle_shutdown = IdleShutdownService(

@@ -23,10 +23,10 @@ from content_marking import (
     build_follow_up_messages,
     build_system_prompt,
     build_user_prompt,
+    check_output,
     compute_scoring_summary,
     read_file_as_context_text,
     to_repo_relative,
-    validate_output,
 )
 from case_study_rubric import load_case_study_rubric, rubric_source_anchor
 from env_loader import load_env_file
@@ -35,6 +35,7 @@ from llm_bootstrap import (
     clip_text,
     describe_routing,
     safe_extract_payload,
+    transcript_end_seconds,
     write_text_atomic,
 )
 from llm_bootstrap import (
@@ -148,6 +149,8 @@ def main() -> int:
     checkpoint_path = checkpoint_path_for_output(output_path) if output_path is not None else None
 
     transcript_text = clip_text(read_file_as_context_text(transcript_path), MAX_TRANSCRIPT_CHARS, "transcript")
+    # Evidence must be cited inside the recording; see check_output.
+    transcript_end = transcript_end_seconds(transcript_path)
 
     # Parsing the rubric out of the PDF is a pure function of its bytes, so a
     # panel's markers share one extraction instead of each running their own.
@@ -209,33 +212,20 @@ def main() -> int:
     ]
 
 
-    def is_useful_payload(candidate: dict[str, Any], remaining_issues: list[str]) -> bool:
-        """A scoring payload is only treated as 'useful' if at least one criterion
-        has a non-default reason. The validator silently falls back to
-        value='No', reason='No explicit evidence provided.', timestamp='00:00:00'
-        when the model produced nothing — we used to ship that as a real result.
-        """
-        if remaining_issues:
-            return False
-        criteria_list = candidate.get("criteria") or []
-        if not isinstance(criteria_list, list) or not criteria_list:
-            return False
-        fallback_reason = "No explicit evidence provided."
-        for criterion in criteria_list:
-            if not isinstance(criterion, dict):
-                continue
-            reason = str(criterion.get("reason", "")).strip()
-            if reason and reason != fallback_reason:
-                return True
-        return False
+    def check_reply(content: str) -> tuple[dict[str, Any], list[str], list[str]]:
+        """Validate one model reply: the sheet, the repair issues, and the
+        fatal subset that forbids writing it (see ``check_output``)."""
+        payload, parse_error = safe_extract_payload(content)
+        check = check_output(payload, rubric_criteria, transcript_end=transcript_end)
+        if parse_error:
+            return check.payload, [parse_error, *check.issues], [parse_error, *check.fatal]
+        return check.payload, check.issues, check.fatal
 
     # Make at most TWO repair attempts. Real markers fix typos before grading; we
     # mirror that with two structured re-prompts that include the issue list.
     max_repair_attempts = 2
     if checkpoint_state:
         checkpoint_stage = str(checkpoint_state.get("stage") or "")
-        normalized_payload = checkpoint_state.get("normalized_payload") or {}
-        issues = checkpoint_state.get("issues") or []
         repair_attempts = int(checkpoint_state.get("repair_attempts") or 0)
         last_message = CheckpointMessage(
             str(checkpoint_state.get("last_message_content") or ""),
@@ -244,31 +234,31 @@ def main() -> int:
         )
         if not last_message.content:
             checkpoint_state = None
-        elif checkpoint_stage in {"first_completion_returned", "repair_completion_returned"}:
-            checkpoint_payload_candidate, parse_error = safe_extract_payload(last_message.content)
-            normalized_payload, issues = validate_output(checkpoint_payload_candidate, rubric_criteria)
-            if parse_error:
-                issues = [parse_error, *issues]
-            write_checkpoint(
-                checkpoint_path,
-                checkpoint_context,
-                {
-                    "stage": checkpoint_stage.replace("_returned", "_validated"),
-                    "repair_attempts": repair_attempts,
-                    "last_message_content": last_message.content,
-                "last_message_model": getattr(last_message, "model", ""),
-                "last_message_provider": getattr(last_message, "provider_id", ""),
-                    "normalized_payload": normalized_payload,
-                    "issues": issues,
-                },
-            )
-        elif not isinstance(normalized_payload, dict) or not isinstance(issues, list):
-            checkpoint_state = None
+        else:
+            # Re-judged rather than read back: the verdict (and which of its
+            # issues are fatal) is a pure function of the reply, and the rules
+            # may have changed since the checkpoint was written.
+            normalized_payload, issues, fatal = check_reply(last_message.content)
+            if checkpoint_stage in {"first_completion_returned", "repair_completion_returned"}:
+                write_checkpoint(
+                    checkpoint_path,
+                    checkpoint_context,
+                    {
+                        "stage": checkpoint_stage.replace("_returned", "_validated"),
+                        "repair_attempts": repair_attempts,
+                        "last_message_content": last_message.content,
+                        "last_message_model": getattr(last_message, "model", ""),
+                        "last_message_provider": getattr(last_message, "provider_id", ""),
+                        "normalized_payload": normalized_payload,
+                        "issues": issues,
+                    },
+                )
 
-        if checkpoint_state and issues and repair_attempts >= max_repair_attempts:
-            # The run that wrote this had spent every repair and still had
-            # issues: a terminal verdict, not interrupted work. Resuming it
-            # would fail again without asking the model, so start over.
+        if checkpoint_state and fatal and repair_attempts >= max_repair_attempts:
+            # The run that wrote this had spent every repair and the sheet was
+            # still unusable: a terminal verdict, not interrupted work. Resuming
+            # it would fail again without asking the model, so start over. (One
+            # left with only warnings is written as it stands.)
             print(
                 "[nvidia_osce_assessor] discarding a checkpoint that already exhausted its repairs",
                 file=sys.stderr,
@@ -289,10 +279,7 @@ def main() -> int:
                 "last_message_provider": first_message.provider_id,
             },
         )
-        first_payload, parse_error = safe_extract_payload(first_message.content or "")
-        normalized_payload, issues = validate_output(first_payload, rubric_criteria)
-        if parse_error:
-            issues = [parse_error, *issues]
+        normalized_payload, issues, fatal = check_reply(first_message.content or "")
         repair_attempts = 0
         last_message = first_message
         write_checkpoint(
@@ -336,12 +323,7 @@ def main() -> int:
                 "issues": issues,
             },
         )
-        next_payload, parse_error = safe_extract_payload(next_message.content or "")
-        next_normalized, next_issues = validate_output(next_payload, rubric_criteria)
-        if parse_error:
-            next_issues = [parse_error, *next_issues]
-        normalized_payload = next_normalized
-        issues = next_issues
+        normalized_payload, issues, fatal = check_reply(next_message.content or "")
         write_checkpoint(
             checkpoint_path,
             checkpoint_context,
@@ -358,26 +340,28 @@ def main() -> int:
         if not issues:
             break
 
-    if issues:
-        normalized_payload["warnings"] = issues
-
-    # If the validator could not produce any real evidence (model returned empty
-    # content or pure defaults), refuse to silently ship the all-zero fallback —
-    # the server treats a non-zero exit as a hard failure that triggers a re-run
-    # rather than committing a misleading result.
-    if not is_useful_payload(normalized_payload, issues):
+    # What is left after the repairs is either fatal — no sheet is written,
+    # and the queue's retry asks the model afresh — or recorded beside the
+    # placeholder the validator used for it.
+    if fatal:
         diagnostic = (
-            "NVIDIA content scoring returned no usable output after all retries and "
-            "two repair passes. This usually means the model truncated its response "
-            "(finish_reason=length) or returned no JSON. Investigate the model "
-            "provider for rate-limit / capacity issues."
+            "Content scoring produced no usable output after two repair passes: "
+            + "; ".join(str(item) for item in fatal[:5])
         )
-        if issues:
-            diagnostic += " Validator issues: " + "; ".join(str(item) for item in issues[:5])
+        if any(str(item).startswith("Model JSON parse error") for item in fatal):
+            diagnostic += (
+                " The reply was not parseable JSON; the model may have truncated its response "
+                "(finish_reason=length)."
+            )
+        remaining = [item for item in issues if item not in fatal]
+        if remaining:
+            diagnostic += " Other validator issues: " + "; ".join(str(item) for item in remaining[:5])
         print(f"[nvidia_osce_assessor] {diagnostic}", file=sys.stderr)
         # Terminal: the next attempt must call the model, not replay this.
         clear_checkpoint(checkpoint_path)
         raise RuntimeError(diagnostic)
+    if issues:
+        normalized_payload["warnings"] = issues
 
     normalized_payload["session_id"] = session_id
     normalized_payload["transcript_file"] = to_repo_relative(transcript_path)

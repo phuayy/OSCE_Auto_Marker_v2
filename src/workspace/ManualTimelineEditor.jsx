@@ -10,7 +10,7 @@ import React from 'react';
 import { Button } from '@/components/ui/button';
 import { RotateCw, Scissors, Trash2 } from 'lucide-react';
 import { SessionStatus } from '@/lib/enums';
-import { exportBannerParts, exportButtonLabel } from '@/lib/clipExportLabel.js';
+import { exportBannerParts, exportButtonLabel, exportFailureText } from '@/lib/clipExportLabel.js';
 import { formatRuntime } from '@/lib/format';
 import {
   INTERMISSION_KIND,
@@ -99,8 +99,7 @@ export default function ManualTimelineEditor({
 
       {clipExport?.status === SessionStatus.FAILED ? (
         <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
-          Clip export failed after {Number(clipExport?.completed || 0)}/{Number(clipExport?.total || 0)} clips:{' '}
-          {clipExport?.error || 'unknown error'}. Export again to resume — finished clips are reused.
+          {exportFailureText(clipExport)}
         </div>
       ) : null}
 

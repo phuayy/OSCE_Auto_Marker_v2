@@ -44,13 +44,13 @@ from content_marking import (
     build_adjudication_messages,
     build_feedback_merge_messages,
     build_follow_up_messages,
+    check_output,
     compute_scoring_summary,
     enforce_expected_resolutions_array,
     marker_letter,
     to_repo_relative,
     validate_adjudication_output,
     validate_feedback_output,
-    validate_output,
 )
 from case_study_rubric import load_case_study_rubric, rubric_source_anchor
 from env_loader import load_env_file
@@ -62,6 +62,7 @@ from llm_bootstrap import (
     describe_routing,
     reconciliation,
     safe_extract_payload,
+    transcript_end_seconds,
     write_text_atomic,
 )
 from llm_bootstrap import (
@@ -195,9 +196,14 @@ def load_marker_sheet(
         if isinstance(item, dict)
     ]
     reconciliation.check_sheet_labels(path.stem, [str(item["label"]) for item in rubric_criteria], raw_labels)
-    normalised, issues = validate_output(payload, rubric_criteria)
-    if issues:
-        raise ValueError(f"Marker sheet {path} fails validation: " + "; ".join(issues[:5]))
+    # Only what would have stopped the marker writing the sheet refuses it
+    # here: a leftover the marker recorded as a warning (an unanswered
+    # non-critical criterion, feedback the quote heuristic dislikes) is part
+    # of a sheet the marker legitimately wrote.
+    check = check_output(payload, rubric_criteria)
+    if check.fatal:
+        raise ValueError(f"Marker sheet {path} fails validation: " + "; ".join(check.fatal[:5]))
+    normalised = check.payload
     # Provenance and the summary are outside the validator's remit; carry them
     # from the raw sheet.
     for key in ("model", "model_provider", "prompt_version", "scoring_summary", "warnings", "rubric_extraction"):
@@ -374,6 +380,7 @@ def adjudicate(
     disputes: tuple[reconciliation.AlignedCriterion, ...],
     tie_break: TieBreak,
     *,
+    transcript_end: float | None = None,
     checkpoint_path: Path | None = None,
     checkpoint_context: dict[str, Any] | None = None,
     checkpoint_state: dict[str, Any] | None = None,
@@ -392,7 +399,9 @@ def adjudicate(
             expected_items=len(requests),
             criteria_validator=enforce_expected_resolutions_array,
             min_content_chars=ADJUDICATION_MIN_VALID_CONTENT_CHARS,
-            validate=lambda payload: validate_adjudication_output(payload, requests),
+            validate=lambda payload: validate_adjudication_output(
+                payload, requests, transcript_end=transcript_end
+            ),
             checkpoint_path=checkpoint_path,
             checkpoint_context=checkpoint_context or {},
             checkpoint_key="adjudication",
@@ -548,6 +557,7 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
         requests,
         reconciled.disputes,
         tie_break,
+        transcript_end=transcript_end_seconds(transcript_path),
         checkpoint_path=checkpoint_path,
         checkpoint_context=checkpoint_context,
         checkpoint_state=checkpoint_state,
@@ -563,8 +573,13 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
         checkpoint_state=checkpoint_state,
     )
 
+    # A reply can have a leftover issue (a blanked timestamp) and still have
+    # settled every dispute, so this is read off the resolutions themselves.
+    settled_all = all(
+        resolution.resolution == reconciliation.RESOLUTION_ADJUDICATED for resolution in resolutions.values()
+    )
     warnings = list(args.warning)
-    if reconciled.disputes and not adjudication.ok:
+    if not settled_all:
         warnings.append(
             "The adjudicator did not settle every disputed criterion; the remainder went "
             f"to the markers' majority, or on a tie to the '{tie_break}' tie-break."
@@ -585,7 +600,7 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
         "model": adjudicator_model,
         "routing": routing_summary,
         "called": adjudication.called,
-        "ok": adjudication.ok if adjudication.called else None,
+        "ok": settled_all if adjudication.called else None,
         "prompt_version": ADJUDICATION_PROMPT_VERSION,
         "feedback_source": feedback_source,
     }

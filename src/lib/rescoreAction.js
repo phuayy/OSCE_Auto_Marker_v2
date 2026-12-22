@@ -21,9 +21,23 @@ export const RESCORE_BRANCH_OPTIONS = Object.freeze([
   { branch: ScoringBranch.COMMUNICATION, label: 'Communication' },
 ]);
 
-/** What the dialog tells the examiner is kept. */
+/**
+ * What the dialog tells the examiner is kept. Marks are redone against each
+ * session's own case study and communication rubric version (a clip against its
+ * recording's, as they are now), not "the current rubric": the communication
+ * version is the one picked below, or the session's pin.
+ */
 export const RESCORE_KEPT_NOTE =
-  'The transcript is kept; marks are redone with the current rubric and model settings. Audio professionalism is kept.';
+  'The transcript and audio professionalism are kept. Marks are redone with the current model settings, against the session’s case study and communication rubric version; a clip uses its recording’s.';
+
+/**
+ * The rubric picker's first option: send no version, so the server keeps each
+ * session's pin — except a clip child, which takes its recording's choice
+ * (`clips`: the recording's clip batch; `clipChild`: one clip re-scored on its own).
+ */
+export function rescoreRubricKeepLabel({ clips = false, clipChild = false } = {}) {
+  return clips || clipChild ? 'The recording’s rubric version' : 'Keep the version each session was marked against';
+}
 
 export function rescoreEndpoint(sessionId, { clips = false } = {}) {
   return `/api/sessions/${encodeURIComponent(sessionId)}/${clips ? 'clips/' : ''}rescore`;
@@ -85,13 +99,19 @@ export function rescoreAvailability(source) {
 
 /**
  * The request body for a choice `{ content: boolean, communication: boolean }`,
- * or null when nothing is chosen.
+ * or null when nothing is chosen. `communicationRubricVersionId` re-pins the
+ * communication rubric; it is sent only with the communication branch (the
+ * server refuses it otherwise), and a blank one is not sent at all.
  */
-export function rescorePayload(choice) {
+export function rescorePayload(choice, { communicationRubricVersionId = '' } = {}) {
   const branches = RESCORE_BRANCH_OPTIONS.filter(({ branch }) => Boolean(choice?.[branch])).map(
     ({ branch }) => branch,
   );
-  return branches.length > 0 ? { branches } : null;
+  if (branches.length === 0) return null;
+  const versionId = String(communicationRubricVersionId || '').trim();
+  return versionId && branches.includes(ScoringBranch.COMMUNICATION)
+    ? { branches, communicationRubricVersionId: versionId }
+    : { branches };
 }
 
 // Words for why a clip was skipped, by the server's stable `code`. A code this

@@ -54,12 +54,17 @@ from typing import Any, Awaitable, Callable
 
 from app.core.exceptions import AppError
 from app.domain.enums import JobLane, TaskType
+from app.domain.session_lifecycle import fail_clip_export
 from app.domain.sessions import join_recorded
-from app.services.media_preparation import abandon_media
+from app.services.media_preparation import CANCELLED_MESSAGE as MEDIA_CANCELLED_MESSAGE, abandon_media
 from app.services.session_service import SessionMutator
 
 # (pipeline, clips, session_id, job_payload) -> None
 JobHandler = Callable[[Any, Any, str, dict[str, Any]], Awaitable[None]]
+# (pipeline, clips, session_id, message, job_id) -> None
+FinalFailureHandler = Callable[[Any, Any, str, str, str | None], Awaitable[None]]
+
+EXPORT_CANCELLED_MESSAGE = "Export was cancelled."
 
 
 @dataclass(frozen=True)
@@ -83,8 +88,21 @@ class JobTaskSpec:
     lane: JobLane = JobLane.MAIN
     # For a task that reports on its own record: the mutator that ends that
     # record as failed (given the reason) when its job can never run again
-    # (attempts exhausted at claim, or no job row left after a restart).
-    abandon: Callable[[str], SessionMutator] | None = None
+    # (cancelled, failed for good without ``on_final_failure``, or no job row
+    # left after a restart).
+    # Called as ``abandon(message, job_id=...)``; ``job_id`` is the job being
+    # ended, or None when no job row is left (startup reconciliation).
+    abandon: Callable[..., SessionMutator] | None = None
+    # The reason ``abandon`` records when the job is cancelled. A cancel is
+    # not a failure: nothing is announced for it.
+    cancelled_message: str = "Cancelled."
+    # For a task that reports on its own record: what runs once its job has
+    # failed for good (a non-retryable error, the last attempt, or attempts
+    # exhausted at claim) — end the record and announce the failure, once.
+    # The handler itself never writes ``failed`` or notifies, because only the
+    # queue knows whether a retry follows. Unset, ``abandon`` ends the record
+    # and nothing is announced.
+    on_final_failure: FinalFailureHandler | None = None
     # For a task that hands its session on to other jobs: whether, judged on
     # the session document, it already has. From then on the queue mirrors
     # nothing of this job onto the session's status, and never fails the
@@ -112,6 +130,14 @@ async def _run_export_clips(_pipeline: Any, clips: Any, session_id: str, payload
     await clips.export_clips_by_id(session_id, payload)
 
 
+async def _fail_export_clips(_pipeline: Any, clips: Any, session_id: str, message: str, job_id: str | None) -> None:
+    await clips.fail_export(session_id, message, job_id=job_id)
+
+
+def abandon_clip_export(message: str, *, job_id: str | None = None) -> SessionMutator:
+    return lambda session: fail_clip_export(session, message, job_id=job_id)
+
+
 JOB_TASK_TYPES: dict[str, JobTaskSpec] = {
     spec.name: spec
     for spec in (
@@ -128,6 +154,9 @@ JOB_TASK_TYPES: dict[str, JobTaskSpec] = {
             run=_run_export_clips,
             owns_session_status=False,
             activity="A clip export",
+            abandon=abandon_clip_export,
+            cancelled_message=EXPORT_CANCELLED_MESSAGE,
+            on_final_failure=_fail_export_clips,
         ),
         JobTaskSpec(
             name=TaskType.PREPARE_MEDIA,
@@ -138,6 +167,7 @@ JOB_TASK_TYPES: dict[str, JobTaskSpec] = {
             activity="Preparing the video",
             lane=JobLane.MEDIA,
             abandon=abandon_media,
+            cancelled_message=MEDIA_CANCELLED_MESSAGE,
         ),
     )
 }
@@ -183,6 +213,8 @@ __all__ = [
     "queue_owns_session_status",
     "session_busy_message",
     "task_abandon",
+    "task_cancelled_message",
+    "task_final_failure",
     "task_lane",
 ]
 
@@ -227,3 +259,15 @@ def task_lane(task_type: str) -> JobLane:
     ``queue_owns_session_status``: it runs in the main lane."""
     spec = JOB_TASK_TYPES.get(str(task_type))
     return JobLane.MAIN if spec is None else spec.lane
+
+
+def task_cancelled_message(task_type: str) -> str:
+    """What a cancelled job of this type records on its own record."""
+    spec = JOB_TASK_TYPES.get(str(task_type))
+    return "Cancelled." if spec is None else spec.cancelled_message
+
+
+def task_final_failure(task_type: str) -> FinalFailureHandler | None:
+    """How this task type's final failure is recorded and announced, or None."""
+    spec = JOB_TASK_TYPES.get(str(task_type))
+    return None if spec is None else spec.on_final_failure

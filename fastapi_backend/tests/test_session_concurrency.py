@@ -312,7 +312,7 @@ def test_a_stamped_write_to_a_deleted_row_does_not_resurrect_it(tmp_path) -> Non
     async def scenario() -> None:
         await repo.write(_seed())
         held = await repo.read("s1")
-        assert await repo.delete("s1") is True
+        assert await repo.delete("s1") is not None
         held["status"] = "processing"
         with pytest.raises(SessionDeletedError) as raised:
             await repo.write(held)

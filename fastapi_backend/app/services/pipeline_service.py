@@ -460,11 +460,15 @@ class PipelineService:
         await self._mark_pipeline_step(session, step, StepStatus.RUNNING)
         try:
             payload = await self.preprocessor.run(session, transcript_path)
-            changes = merge_corrected_segments(transcript, payload.get("segments") or [])
+            rejected: list[dict[str, Any]] = []
+            changes = merge_corrected_segments(transcript, payload.get("segments") or [], rejected=rejected)
             transcript["llmPreprocess"] = {
                 "applied": True,
                 "model": payload.get("model"),
                 "changes": changes,
+                # Corrections that would have changed what was said, not how
+                # it was transcribed; those segments keep the original text.
+                "rejected": rejected,
             }
             # Rewrite even with zero changes: the llmPreprocess report block is
             # part of the transcript artifact.
@@ -496,10 +500,18 @@ class PipelineService:
                 "log",
                 {
                     "source": "llm-preprocess",
-                    "message": f"LLM transcript preprocess corrected {len(changes)} segment(s).",
+                    "message": (
+                        f"LLM transcript preprocess corrected {len(changes)} segment(s); "
+                        f"rejected {len(rejected)} that changed what was said."
+                    ),
                 },
             )
-            await self._mark_pipeline_step(session, step, StepStatus.COMPLETED, metadata={"changedSegments": len(changes)})
+            await self._mark_pipeline_step(
+                session,
+                step,
+                StepStatus.COMPLETED,
+                metadata={"changedSegments": len(changes), "rejectedSegments": len(rejected)},
+            )
         except Exception as error:
             logger.exception(
                 "LLM transcript preprocess failed for session %s; scoring uses the uncorrected transcript.",

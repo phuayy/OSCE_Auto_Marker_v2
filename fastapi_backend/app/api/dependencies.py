@@ -16,13 +16,22 @@ from app.services.container import AppContainer
 
 # API paths reachable without an auth token (liveness/readiness probes, login,
 # and the token-check endpoint which validates its own token).
-OPEN_API_PATHS = {"/api/health", "/api/health/ready", "/api/auth/login", "/api/auth/me"}
-
-# Path prefixes reachable without a token: the emailed-link flows. The person
+# The emailed-link flows are listed path by path, not as a prefix: the person
 # following an invitation or a password-reset link has, by definition, no
-# session yet. Each of these endpoints is gated by the token in its own URL and
-# by a per-IP rate limit instead.
-OPEN_API_PREFIXES = ("/api/auth/invitations/", "/api/auth/password-reset")
+# session yet, so each of these endpoints is gated by the token in its own
+# request body (never the path, which access logs keep) and by a per-IP rate
+# limit instead. A prefix would also open any route added under it later
+# (``/api/auth/password-reset-admin`` matched ``/api/auth/password-reset``).
+OPEN_ACTION_TOKEN_PATHS = frozenset(
+    {
+        "/api/auth/invitations/describe",
+        "/api/auth/invitations/accept",
+        "/api/auth/password-reset/request",
+        "/api/auth/password-reset/describe",
+        "/api/auth/password-reset/confirm",
+    }
+)
+OPEN_API_PATHS = {"/api/health", "/api/health/ready", "/api/auth/login", "/api/auth/me", *OPEN_ACTION_TOKEN_PATHS}
 
 
 def get_container(request: Request) -> AppContainer:
@@ -30,7 +39,7 @@ def get_container(request: Request) -> AppContainer:
 
 
 def is_open_path(path: str) -> bool:
-    return path in OPEN_API_PATHS or path.startswith(OPEN_API_PREFIXES)
+    return path in OPEN_API_PATHS
 
 
 def is_session_events_path(path: str) -> bool:

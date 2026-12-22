@@ -25,7 +25,7 @@ from app.domain.jobs import (
     JobStatus,
 )
 from app.domain.session_lifecycle import cancel_session, fail_session
-from app.domain.sessions import JOB_DRIVEN_STATUSES, PENDING_MEDIA_STATUSES, SessionStatus
+from app.domain.sessions import JOB_DRIVEN_STATUSES, LIVE_CLIP_EXPORT_STATUSES, PENDING_MEDIA_STATUSES, SessionStatus
 from app.repositories.job_repository import DISPATCH_PAYLOAD_KEY, LEGACY_DISPATCH_RUN_ID_KEY, JobRepository
 from app.services.event_service import EventService
 from app.services.job_tasks import (
@@ -38,10 +38,12 @@ from app.services.job_tasks import (
     queue_owns_session_status,
     session_busy_message,
     task_abandon,
+    task_cancelled_message,
+    task_final_failure,
     task_handed_on,
     task_lane,
 )
-from app.services.media_preparation import CANCELLED_MESSAGE, INTERRUPTED_MESSAGE
+from app.services.media_preparation import INTERRUPTED_MESSAGE
 from app.services.session_service import SessionService
 from app.storage import ObjectStorage
 
@@ -135,6 +137,7 @@ class JobQueueService:
             # (so a job that fails on claim finds its session already reconciled).
             await self.reconcile_orphaned_sessions()
             await self.reconcile_orphaned_media()
+            await self.reconcile_orphaned_exports()
         else:
             queued_jobs = await self.repository.list_queued()
         if dispatch_queued:
@@ -226,7 +229,38 @@ class JobQueueService:
             )
         return reset
 
-    async def _abandon_task_record(self, session_id: str, task_type: str, message: str) -> bool:
+    async def reconcile_orphaned_exports(self) -> list[str]:
+        """End the ``clipExport`` record of a session whose export job is gone.
+
+        The same rule as ``reconcile_orphaned_media``, for the other task that
+        reports on its own record: a crash between the plan write and the
+        enqueue, or a cancel recorded before a cancel ended the record, leaves
+        it live with nothing to move it, and the editor's Export button stays
+        disabled. Nothing is announced.
+        """
+        live = [
+            str(entry.get("id") or "")
+            for entry in await self.sessions.list_sessions()
+            if entry.get("id") and str(entry.get("clipExportStatus") or "") in LIVE_CLIP_EXPORT_STATUSES
+        ]
+        active = await self.repository.in_progress_session_ids({TaskType.EXPORT_CLIPS})
+        reset: list[str] = []
+        for session_id in live:
+            if session_id in active:
+                continue
+            if await self._abandon_task_record(session_id, TaskType.EXPORT_CLIPS, INTERRUPTED_MESSAGE):
+                reset.append(session_id)
+        if reset:
+            logger.warning(
+                "Startup reconciliation: %d session(s) had a clip export with no active job and were marked failed: %s",
+                len(reset),
+                ", ".join(reset),
+            )
+        return reset
+
+    async def _abandon_task_record(
+        self, session_id: str, task_type: str, message: str, *, job_id: str | None = None
+    ) -> bool:
         """End a self-reporting task's record as failed (see ``JobTaskSpec.abandon``).
         Best effort: a session deleted meanwhile, or a write that keeps losing
         its race, is logged and must not stop startup or a job's own failure path."""
@@ -234,11 +268,26 @@ class JobQueueService:
         if abandon is None:
             return False
         try:
-            await self.sessions.update(session_id, abandon(message))
+            await self.sessions.update(session_id, abandon(message, job_id=job_id))
         except Exception:
             logger.warning("Could not end the %s record of session %s.", task_type, session_id, exc_info=True)
             return False
         return True
+
+    async def _end_failed_task_record(self, session_id: str, task_type: str, message: str, job_id: str) -> None:
+        """A self-reporting task's job failed for good: end its record and, for
+        a task that announces its failures (``JobTaskSpec.on_final_failure``),
+        say so — once, here, because only the queue knows no retry follows.
+        Best effort, like ``_abandon_task_record``: the job's own failure path
+        must not be stopped by it."""
+        on_final_failure = task_final_failure(task_type)
+        if on_final_failure is None:
+            await self._abandon_task_record(session_id, task_type, message, job_id=job_id)
+            return
+        try:
+            await on_final_failure(self.pipeline, self.clips, session_id, message, job_id)
+        except Exception:
+            logger.warning("Could not record the failure of %s for session %s.", task_type, session_id, exc_info=True)
 
     async def shutdown(self) -> None:
         tasks = list(self._tasks.values())
@@ -422,7 +471,10 @@ class JobQueueService:
         await self.events.publish(str(job.get("sessionId")), "status", {"code": JobStatus.CANCELLED, "message": reason})
         await self._sync_session_job(job)
         if not queue_owns_session_status(str(job.get("taskType"))):
-            await self._abandon_task_record(str(job.get("sessionId")), str(job.get("taskType")), CANCELLED_MESSAGE)
+            task_type = str(job.get("taskType"))
+            await self._abandon_task_record(
+                str(job.get("sessionId")), task_type, task_cancelled_message(task_type), job_id=str(job_id)
+            )
         return job
 
     async def _cancel_hatchet_run(self, job: dict[str, Any]) -> None:
@@ -916,7 +968,7 @@ class JobQueueService:
             if queue_owns_session_status(exhausted_type):
                 await self._fail_session(exhausted_session, error, message, task_type=exhausted_type)
             else:
-                await self._abandon_task_record(exhausted_session, exhausted_type, message)
+                await self._end_failed_task_record(exhausted_session, exhausted_type, message, job_id)
             if raise_on_error:
                 raise FinalJobFailure(message) from error
             return JobRunResult(job=failed, error=error)
@@ -1049,6 +1101,8 @@ class JobQueueService:
             await self._sync_session_job(failed)
             if queue_owns_session_status(task_type):
                 await self._fail_session(session_id, error, message, task_type=task_type)
+            else:
+                await self._end_failed_task_record(session_id, task_type, message, job_id)
             if raise_on_error:
                 raise FinalJobFailure(message) from error
             return JobRunResult(job=failed, error=error)

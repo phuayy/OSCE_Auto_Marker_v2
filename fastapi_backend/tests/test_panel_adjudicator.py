@@ -380,3 +380,25 @@ def test_a_crash_between_calls_resumes_from_the_checkpointed_replies(tmp_path: P
     assert final["panel"]["adjudicator"]["feedback_source"] == "merged"
     assert final["keep_start_stop"]["keep"] == "merged keep"
     assert not checkpoint.exists(), "a completed run removes its checkpoint"
+
+
+def test_an_adjudicated_moment_past_the_recording_is_repaired_then_blanked(tmp_path: Path, adjudicator) -> None:
+    """The adjudicator's timestamp goes onto the final sheet too, so it is held
+    to the markers' rule. A blanked moment is still a settled dispute."""
+    paths = write_inputs(tmp_path, {
+        "a__m": marker_sheet(["Yes", "Yes", "Yes"], provider="a", model="m"),
+        "b__m": marker_sheet(["Yes", "No", "Yes"], provider="b", model="m"),
+    })
+    late = adjudication_reply(2, "Yes", "neither", timestamp="01:15:00")
+    router, provider = router_with([late, late, late, FEEDBACK_REPLY])
+
+    adjudicator["run_panel"](args_for(adjudicator, paths, "a__m", "b__m"), router)
+
+    final, record = final_and_record(paths)
+    assert record["adjudication"]["repair_attempts"] == 2
+    assert any("after the end of the recording" in issue for issue in record["adjudication"]["issues"])
+    assert final["criteria"][1]["timestamp"] == "00:00:00"
+    assert final["panel"]["criteria"][1]["resolution"] == "adjudicated"
+    assert final["panel"]["adjudicator"]["ok"] is True, "every dispute was settled"
+    assert not any("did not settle" in warning for warning in final.get("warnings", []))
+    assert len(provider.calls) == 4

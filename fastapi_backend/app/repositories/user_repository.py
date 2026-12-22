@@ -142,13 +142,31 @@ class UserRepository:
         Every change to an account goes through here so ``updated_at`` moves
         with it and the caller never holds a detached copy it might write back
         over someone else's edit.
+
+        A change that moves ``token_version`` (activation, a password change
+        or reset, a suspension) also voids every unused action token of the
+        account, in the same transaction. Ending every session is the remedy
+        for a compromised account, and a reset link still in a mailbox the
+        attacker can read would undo it: following that link sets a password
+        of the attacker's choosing.
         """
         async with self.database.transaction() as db:
             record = await db.get(UserRecord, str(user_id))
             if record is None:
                 return None
+            version_before = record.token_version
             mutate(record)
-            record.updated_at = utc_now()
+            now = utc_now()
+            record.updated_at = now
+            if record.token_version != version_before:
+                await db.execute(
+                    update(UserActionTokenRecord)
+                    .where(
+                        UserActionTokenRecord.user_id == record.id,
+                        UserActionTokenRecord.used_at.is_(None),
+                    )
+                    .values(used_at=now)
+                )
             return record
 
     async def delete(self, user_id: str) -> bool:
