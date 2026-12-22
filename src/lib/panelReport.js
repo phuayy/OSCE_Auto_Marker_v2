@@ -12,6 +12,7 @@ export const RESOLUTION = Object.freeze({
   ADJUDICATED: 'adjudicated',
   SOLE_MARKER: 'sole_marker',
   MAJORITY: 'majority',
+  UNANSWERED: 'unanswered',
   TIE_BREAK_PREFIX: 'tie_break:',
 });
 
@@ -38,6 +39,7 @@ export function describeResolution(resolution) {
   if (value === RESOLUTION.AGREED) return { label: 'Markers agreed', tone: 'neutral' };
   if (value === RESOLUTION.ADJUDICATED) return { label: 'Adjudicated', tone: 'attention' };
   if (value === RESOLUTION.SOLE_MARKER) return { label: 'Single marker', tone: 'warning' };
+  if (value === RESOLUTION.UNANSWERED) return { label: 'No marker answered', tone: 'warning' };
   if (value === RESOLUTION.MAJORITY) return { label: 'Majority of markers', tone: 'warning' };
   if (value.startsWith(RESOLUTION.TIE_BREAK_PREFIX)) {
     const policy = value.slice(RESOLUTION.TIE_BREAK_PREFIX.length).replace(/_/g, ' ');
@@ -94,7 +96,9 @@ export function panelReport(scoreReport) {
       timestamps: Array.isArray(item.timestamps) ? item.timestamps.map((ts) => String(ts || '')) : [],
       resolution,
       ...describeResolution(resolution),
-      disputed: resolution !== RESOLUTION.AGREED && resolution !== RESOLUTION.SOLE_MARKER,
+      // A one-marker sheet knows nothing of what the other markers answered.
+      ...(resolution === RESOLUTION.UNANSWERED && markers.length === 1 ? { label: 'This marker did not answer' } : {}),
+      disputed: ![RESOLUTION.AGREED, RESOLUTION.SOLE_MARKER, RESOLUTION.UNANSWERED].includes(resolution),
       sidedWith: Number.isInteger(item.sided_with) ? item.sided_with : null,
       confidence: typeof item.confidence === 'number' ? item.confidence : null,
       reason: String(item.reason || ''),
@@ -110,7 +114,10 @@ export function panelReport(scoreReport) {
     agreementLabel: describeAgreement(panel.agreement),
     tieBreak: String(panel.tie_break || ''),
     degraded: degraded ? { reason: String(degraded.reason || ''), marker: String(degraded.marker || '') } : null,
-    warnings: Array.isArray(panel.warnings) ? panel.warnings.map((warning) => String(warning)) : [],
+    // What the degraded reason already says is not repeated under it.
+    warnings: (Array.isArray(panel.warnings) ? panel.warnings.map(String) : []).filter(
+      (warning) => !String(degraded?.reason || '').includes(warning),
+    ),
     criteria,
     disputedCount: Array.from(criteria.values()).filter((item) => item.disputed).length,
     majorityCount: Array.from(criteria.values()).filter((item) => item.resolution === RESOLUTION.MAJORITY).length,
@@ -124,4 +131,18 @@ export function panelCsvColumns(report, index) {
   if (!detail) return ['', ''];
   const votes = detail.votes.map((vote, position) => `${report.markers[position]?.initial || markerInitial(position)}: ${vote}`);
   return [votes.join(' / '), detail.label];
+}
+
+// The rows a panel adds under the criteria in the CSV score sheet.
+export function panelCsvRows(report) {
+  if (!report) return [];
+  return [
+    [],
+    ['Panel'],
+    ['Markers', report.markers.map((marker) => `${marker.initial}: ${marker.label}`).join(' / ')],
+    ['Adjudicator', report.adjudicator.label || 'none'],
+    ['Agreement', report.agreementLabel],
+    ['Degraded', report.degraded ? report.degraded.reason : 'No'],
+    ...report.warnings.map((warning) => ['Note', warning]),
+  ];
 }

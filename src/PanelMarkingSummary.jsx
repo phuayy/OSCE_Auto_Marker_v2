@@ -22,6 +22,7 @@ const TONE_CLASSES = lookupTable({
 });
 
 function voteClasses(vote) {
+  if (vote === 'No answer') return 'bg-slate-200 text-slate-700';
   return vote === 'Yes' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700';
 }
 
@@ -100,7 +101,7 @@ export function PanelMarkingSummary({ report, artifacts = null }) {
             .
           </>
         ) : (
-          'The markers agreed on every criterion; no adjudication was needed.'
+          'The markers did not disagree on any criterion; no adjudication was needed.'
         )}
         {report.adjudicator.feedbackSource && report.adjudicator.feedbackSource !== 'merged' ? (
           <> Coaching feedback is one marker&apos;s ({report.adjudicator.feedbackSource.replace(/^marker:/, '')}).</>
@@ -128,12 +129,12 @@ export function PanelMarkingSummary({ report, artifacts = null }) {
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>
             <span className="font-semibold">Single marker only.</span> {report.degraded.reason} Re-run the assessment to
-            retry the panel; the surviving sheet is reused.
+            retry the panel.
           </span>
         </div>
       ) : null}
 
-      {report.warnings.filter((warning) => !report.degraded || !warning.startsWith('Marker ')).map((warning) => (
+      {report.warnings.map((warning) => (
         <div key={warning} className="mt-2 flex items-start gap-2 text-[11px] text-amber-800">
           <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
           <span>{warning}</span>

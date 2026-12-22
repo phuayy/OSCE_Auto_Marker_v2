@@ -13,6 +13,7 @@ import {
   effectiveMarkingDiffers,
   markerKey,
   panelWarnings,
+  TIE_BREAK_LABELS,
   resolvePanelState,
   validatePanel,
 } from '../src/lib/llmProviders.js';
@@ -172,6 +173,8 @@ test('warnings name keyless markers, shared vendors and a self-judging adjudicat
     adjudicator: { providerId: 'openai', model: 'g' },
   });
   assert.equal(keyless.filter((warning) => /OPENAI has no API key/.test(warning)).length, 2);
+  // Three markers can settle a dispute by majority; the tie-break is only for a tie.
+  assert.equal(keyless.filter((warning) => /by the markers’ majority, or on a tie by the tie-break policy/.test(warning)).length, 1);
   assert.deepEqual(panelWarnings({ ...form, mode: MarkingMode.SINGLE }), []);
 });
 
@@ -205,4 +208,8 @@ test('a server that would run a different mode than the one saved is surfaced', 
     true,
   );
   assert.equal(effectiveMarkingDiffers({}), false);
+});
+
+test('the first-marker policy says whose answer stands: the first marker that gave one', () => {
+  assert.match(TIE_BREAK_LABELS[TieBreak.FIRST_MARKER], /first marker that answered/);
 });

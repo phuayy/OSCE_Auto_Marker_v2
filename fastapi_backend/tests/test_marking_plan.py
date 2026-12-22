@@ -140,7 +140,10 @@ def test_an_adjudicator_with_no_key_runs_the_panel_with_tie_break_only(tmp_path:
     assert plan.adjudicator is None
     assert plan.tie_break is TieBreak.STRICT
     assert any("Adjudicator deepseek:deepseek-chat has no API key" in reason for reason in plan.warnings)
-    assert any("'strict' tie-break" in reason for reason in plan.warnings)
+    assert any(
+        "the panel decides disputed criteria by the markers' majority, or on a tie by the 'strict' tie-break" in reason
+        for reason in plan.warnings
+    )
 
 
 def test_an_incoherent_stored_panel_degrades_rather_than_failing(tmp_path: Path, clean_env) -> None:

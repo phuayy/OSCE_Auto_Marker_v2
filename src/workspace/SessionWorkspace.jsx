@@ -40,7 +40,7 @@ import { formatScore } from '@/lib/scoreDisplay';
 import { useScoreDisplay } from '@/lib/useScoreDisplay';
 import { downloadBlob, rowsToCsv, toSafeDownloadName } from '@/lib/download';
 import { contentCriteriaState, feedbackCsvRows } from '@/lib/scoreSheet';
-import { panelCsvColumns, panelReport } from '@/lib/panelReport';
+import { panelCsvColumns, panelCsvRows, panelReport } from '@/lib/panelReport';
 import {
   buildCommunicationCriteria,
   buildCommunicationSummary,
@@ -569,18 +569,8 @@ export default function SessionWorkspace({
         contentRows.push(['No content rubric criteria were returned.', '', '', '', '']);
       }
 
-      if (contentPanel) {
-        contentRows.push(
-          [],
-          ['Panel'],
-          ['Markers', contentPanel.markers.map((marker) => `${marker.initial}: ${marker.label}`).join(' / ')],
-          ['Adjudicator', contentPanel.adjudicator.label || 'none'],
-          ['Agreement', contentPanel.agreementLabel || ''],
-          ['Degraded', contentPanel.degraded ? contentPanel.degraded.reason : 'No'],
-        );
-      }
-
       contentRows.push(
+        ...panelCsvRows(contentPanel),
         [],
         ['Keep / Start / Stop Feedback'],
         ['Type', 'Notes'],

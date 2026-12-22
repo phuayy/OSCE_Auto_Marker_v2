@@ -508,12 +508,13 @@ def check_output(
     and an evidence timestamp the recording never reached (``transcript_end``,
     the transcript's last moment; the timestamp is replaced by the 00:00:00
     placeholder).
+
+    A "No" the validator filled in carries ``"placeholder": True``; a model's
+    own answer never has the key. A panel reads it: that marker has no vote.
     """
     issues: list[str] = []
     fatal: list[str] = []
     defaulted: list[str] = []
-    # Positions in ``normalized_criteria`` the validator filled in itself.
-    defaulted_at: set[int] = set()
 
     criteria = payload.get("criteria")
     if not isinstance(criteria, list) or not criteria:
@@ -556,7 +557,6 @@ def check_output(
                 # Unanswered, ambiguous or no verdict: the issue says so and
                 # drives the repair; the placeholder credits nothing.
                 defaulted.append(label)
-                defaulted_at.add(len(normalized_criteria))
                 if is_critical:
                     fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
             if source_item is None:
@@ -568,6 +568,7 @@ def check_output(
                         "value": "No",
                         "timestamp": "00:00:00",
                         "reason": PLACEHOLDER_REASON,
+                        "placeholder": True,
                     }
                 )
                 continue
@@ -585,6 +586,7 @@ def check_output(
                     "value": normalized_value or "No",
                     "timestamp": checked_timestamp(index, source_item),
                     "reason": reason,
+                    **({"placeholder": True} if normalized_value is None else {}),
                 }
             )
     else:
@@ -602,11 +604,9 @@ def check_output(
             if normalized_value is None:
                 issues.append(f"criteria[{index}] value must be exactly Yes or No.")
                 defaulted.append(label)
-                defaulted_at.add(len(normalized_criteria))
-                normalized_value = "No"
 
             normalized_is_critical = normalize_is_critical(item.get("is_critical"))
-            if normalized_is_critical and len(normalized_criteria) in defaulted_at:
+            if normalized_is_critical and normalized_value is None:
                 fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
 
             reason = str(item.get("reason", "")).strip()
@@ -618,9 +618,10 @@ def check_output(
                 {
                     "label": label,
                     "is_critical": normalized_is_critical,
-                    "value": normalized_value,
+                    "value": normalized_value or "No",
                     "timestamp": checked_timestamp(index, item),
                     "reason": reason,
+                    **({"placeholder": True} if normalized_value is None else {}),
                 }
             )
 
@@ -662,24 +663,19 @@ def check_output(
         ),
         *fatal,
     ]
-    if defaulted_at and not fatal and _placeholders_decide_verdict(normalized_criteria, defaulted_at):
-        fatal.append(
-            f"The {len(defaulted_at)} criteria with no usable answer decide the pass/fail verdict."
-        )
+    if not fatal and placeholders_decide_verdict(normalized_criteria):
+        fatal.append(f"The {len(defaulted)} criteria with no usable answer decide the pass/fail verdict.")
     return SheetCheck(normalized_payload, issues, fatal)
 
 
-def _placeholders_decide_verdict(criteria: list[dict[str, Any]], defaulted_at: set[int]) -> bool:
+def placeholders_decide_verdict(criteria: list[dict[str, Any]]) -> bool:
     """True when the validator's placeholder "No"s are what make the sheet fail.
 
     The placeholder is written as a mark the examiner cannot tell from the
     model's, so it may stand only where it changes nothing that matters: the
     same sheet with every placeholder answered Yes must reach the same verdict.
     """
-    favourable = [
-        {**item, "value": "Yes"} if position in defaulted_at else item
-        for position, item in enumerate(criteria)
-    ]
+    favourable = [{**item, "value": "Yes"} if item.get("placeholder") else item for item in criteria]
     return compute_scoring_summary(criteria)["pass_fail"] != compute_scoring_summary(favourable)["pass_fail"]
 
 
@@ -837,11 +833,6 @@ def validate_adjudication_output(
     """
     issues: list[str] = []
     expected = {int(item["index"]): item for item in disputes}
-    letters = {
-        str(position["letter"]).upper()
-        for item in disputes
-        for position in (item.get("positions") or [])
-    }
 
     raw = payload.get("resolutions")
     if not isinstance(raw, list) or not raw:
@@ -886,10 +877,14 @@ def validate_adjudication_output(
             if range_issue:
                 issues.append(range_issue)
                 timestamp = "00:00:00"
+        verdicts = {
+            str(position["letter"]).upper(): position.get("value")
+            for position in (expected[index].get("positions") or [])
+        }
+        # Provenance only: a letter that did not give this verdict names nobody,
+        # and is not worth a paid repair.
         sided_raw = str(item.get("sided_with") or "").strip().upper()
-        sided_with = sided_raw if sided_raw in letters else None
-        if sided_raw and sided_with is None and sided_raw.lower() != SIDED_WITH_NEITHER:
-            issues.append(f"resolutions[{index}] sided_with must be an examiner letter or '{SIDED_WITH_NEITHER}'.")
+        sided_with = sided_raw if verdicts.get(sided_raw) == value else None
         confidence: float | None
         try:
             confidence = float(item.get("confidence")) if item.get("confidence") is not None else None
