@@ -72,7 +72,7 @@ export default function RegionFocusPreview({ videoUrl, regionFocus }) {
           />
         ) : (
           <div className="flex aspect-video items-center justify-center px-4 text-center text-[11px] text-slate-400">
-            Select a video below to preview its frame here
+            A video chosen from this device shows its frame here
           </div>
         )}
         {/* Shaded overlay: every excluded band, positioned as a percentage of

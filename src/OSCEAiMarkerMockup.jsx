@@ -73,6 +73,7 @@ import { PageHeader } from '@/components/PageHeader.jsx';
 import DetectionSettingsFields from '@/components/DetectionSettingsFields.jsx';
 import UploadFilePreview from '@/components/upload/UploadFilePreview.jsx';
 import { describeStartReadiness, fetchUploadLimits, previewFiles } from '@/lib/uploadPreview';
+import { useObjectUrl } from '@/lib/useObjectUrl';
 import { isDriveFile } from '@/lib/googleDrive';
 import CorporaManager from './CorporaManager.jsx';
 import { NotificationBell, NotificationFeed } from '@/notifications.jsx';
@@ -328,7 +329,13 @@ export default function OSCEAiMarkerMockup({
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
-  const [localVideoUrl, setLocalVideoUrl] = useState(null);
+  // A Drive recording has no bytes in this browser to preview.
+  const localVideoUrl = useObjectUrl(isDriveFile(videoFile) ? null : videoFile);
+  // Under "Several recordings" the detection preview draws over the first one.
+  const listedRecordings = joining ? joinedRecordings.items : batchUpload.items;
+  const listedVideoUrl = useObjectUrl(
+    batchMode ? listedRecordings.find((item) => !isDriveFile(item.file))?.file : null,
+  );
   const [activeSegmentId, setActiveSegmentId] = useState(null);
   const [selectedClipId, setSelectedClipId] = useState(null);
   // What the <video> element reported. The timeline reads
@@ -799,21 +806,6 @@ export default function OSCEAiMarkerMockup({
       cancelled = true;
     };
   }, []);
-
-  useEffect(() => {
-    // A Drive recording has no bytes in this browser to preview.
-    if (!videoFile || isDriveFile(videoFile)) {
-      setLocalVideoUrl(null);
-      return undefined;
-    }
-
-    const nextUrl = URL.createObjectURL(videoFile);
-    setLocalVideoUrl(nextUrl);
-
-    return () => {
-      URL.revokeObjectURL(nextUrl);
-    };
-  }, [videoFile]);
 
   useEffect(() => {
     if (!isPipelineActive) {
@@ -1361,6 +1353,16 @@ export default function OSCEAiMarkerMockup({
       </p>
     </div>
   );
+
+  // Always rendered under the recordings, so its frame preview has one to show.
+  const detectionFields = uploadFlow === Workflow.LONG ? (
+    <DetectionSettingsFields
+      value={detectionSettings}
+      onChange={setDetectionSettings}
+      presets={segmentationPresets}
+      videoUrl={batchMode ? listedVideoUrl : localVideoUrl}
+    />
+  ) : null;
 
   const uploadVideos = joining ? joinedRecordings.items.map((item) => item.file) : videoFile ? [videoFile] : [];
   const startVideosBlockReason = joining ? joinedRecordings.blockReason : videoFile ? null : 'Upload a station video first.';
@@ -2346,15 +2348,6 @@ export default function OSCEAiMarkerMockup({
                   </button>
                 </div>
 
-                {uploadFlow === Workflow.LONG && (
-                  <DetectionSettingsFields
-                    value={detectionSettings}
-                    onChange={setDetectionSettings}
-                    presets={segmentationPresets}
-                    videoUrl={localVideoUrl}
-                  />
-                )}
-
                 <div className="flex flex-wrap items-center gap-2" role="radiogroup" aria-label="How many recordings">
                   {[
                     { value: false, label: 'One recording' },
@@ -2473,11 +2466,14 @@ export default function OSCEAiMarkerMockup({
                 {batchMode && !joinRecordings ? (
                   <div className="space-y-4">
                     {communicationRubricField}
-                    <BatchUploadPanel batch={batchUpload} caseStudy={caseStudyFile} />
+                    <BatchUploadPanel batch={batchUpload} caseStudy={caseStudyFile}>
+                      {detectionFields}
+                    </BatchUploadPanel>
                   </div>
                 ) : (
                   <>
                     {joining && <JoinedRecordingsPanel joined={joinedRecordings} locked={isUploading} />}
+                    {detectionFields}
                     <div className="flex flex-wrap items-center gap-3 pt-2">
                       <Button
                         size="lg"
