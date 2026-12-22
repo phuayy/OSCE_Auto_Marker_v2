@@ -2763,6 +2763,7 @@ export default function OSCEAiMarkerMockup({
           <RescoreDialog
             sessionId={rescoreTarget.sessionId}
             clips={rescoreTarget.clips}
+            clipChild={Boolean(rescoreTarget.clipChild)}
             onClose={() => setRescoreTarget(null)}
             onDone={finishRescore}
           />

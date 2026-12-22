@@ -630,10 +630,11 @@ object, which may be a deduplicated rubric asset other sessions point at. It is
 registered through `RubricAssetService`; if the same PDF is already an asset the
 session points at that one and the redundant new object is deleted. The record
 is built by the same `case_study_file_meta` the upload uses, plus `replacedAt`.
-A clip child copies its recording's case study (`case_study_for_child`) both when
-it is created and when a finished child is re-assessed (`_resume_clip_child`), so a
-swap reaches every clip assessed afterwards; a child already marked keeps its marks
-until re-run.
+A clip child copies its recording's case study (`case_study_for_child`) when
+it is created, when a finished child is re-assessed (`_resume_clip_child`), and
+when its content is re-scored or it is re-run, so a
+swap reaches every clip marked afterwards; a child already marked keeps its marks
+until then.
 
 **A draft clip cannot be assessed.** `existing_file(meta)` in
 [domain/sessions.py](fastapi_backend/app/domain/sessions.py) is the one answer
@@ -1463,6 +1464,28 @@ flight or without a transcript is reported, not failed. The browser side is
 [lib/rescoreAction.js](src/lib/rescoreAction.js) + `components/RescoreDialog.jsx`,
 offered on the session card (beside Open), in the workspace header and on the
 Clip Assessments card.
+
+**A re-score marks against the inputs as they are now, for the branches it
+redoes.** The admission write that queues it also refreshes what those
+branches are marked against. A clip child takes its recording's current case
+study (content) and communication rubric choice (communication) —
+`case_study_for_child` / `communication_rubric_for_child`, the copy
+`_resume_clip_child` takes when a clip is re-assessed — whichever door re-scored
+it: `/clips/rescore`, its own `/rescore`, or a bulk re-score; a Re-run of a
+clip child refreshes both. A branch that was not selected but has no sheet (its
+run failed) is marked by the same run, so its input is refreshed too. A kept
+sheet keeps the input it was marked against, and a recording deleted meanwhile leaves the child's copy alone. The
+communication pin cannot be changed once communication marks exist (see
+**Communication rubric versions**), so the request takes an optional
+`communicationRubricVersionId`, only with the communication branch (otherwise
+400 at the schema, 422 at the service): the session — or every clip child of a
+`/clips/rescore`, or every session of a bulk re-score — is re-pinned to it in
+the same write, with `changedAt`; an unknown version is a 404 before anything
+is admitted (a clip batch resolves it once). Without it a standalone session
+keeps its pin. The dialog offers the version as a dropdown (the shared
+`CommunicationRubricVersionSelect`, whose first option, `rescoreRubricKeepLabel`,
+sends none) while Communication is ticked, and its note says what the marks
+are redone against rather than promising "the current rubric".
 
 **A session in flight must always have a job row that can move it.** Two
 guarantees keep that true across restarts:
@@ -3391,8 +3414,11 @@ active at upload; unknown = 400) and records it; `PUT
 the refusals are the case study's (`ensure_marking_input_replaceable` in
 [domain/marking_inputs.py](fastapi_backend/app/domain/marking_inputs.py): clip
 child, in flight, `communicationScores` present), plus an export job occupying
-the session. A clip child copies its recording's choice when it is created and
-when a finished child is re-assessed. `RubricService.scoring_rubric(choice)` is
+the session. A clip child copies its recording's choice when it is created,
+when a finished child is re-assessed, and when its communication is re-scored
+or it is re-run. A re-score with `communicationRubricVersionId` is the one way
+to re-pin a session whose communication is already marked (see **Re-score is
+the cheap redo**). `RubricService.scoring_rubric(choice)` is
 what the communication scorer is handed: a pinned version is written once to
 `auth/communication_rubric_versions/<id>.json` (version rows never change, so
 an existing file is already right), and a session with no choice (from before

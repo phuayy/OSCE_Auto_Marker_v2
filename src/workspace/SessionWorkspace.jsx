@@ -727,7 +727,7 @@ export default function SessionWorkspace({
                       <Button
                         variant="outline"
                         className="gap-2"
-                        onClick={() => onRequestRescore({ sessionId: session.id, clips: false })}
+                        onClick={() => onRequestRescore({ sessionId: session.id, clips: false, clipChild: Boolean(session.parentSessionId) })}
                         title="Redo the content and/or communication marking on the existing transcript."
                       >
                         <RefreshCw className="h-4 w-4" aria-hidden="true" />

@@ -161,7 +161,11 @@ async def rescore_session(
     session already ``queued`` and its job.
     """
     try:
-        return await container.session_maintenance.rescore_session(session_id, frozenset(payload.branches))
+        return await container.session_maintenance.rescore_session(
+            session_id,
+            frozenset(payload.branches),
+            communication_rubric_version_id=payload.communication_rubric_version_id,
+        )
     except Exception as error:
         raise http_error(error, fallback_message="Failed to re-score session.", not_found_message="Session not found.") from error
 
@@ -183,7 +187,10 @@ async def rescore_clips(
     which every clip was refused queued nothing and gives its unit back."""
     try:
         result = await container.session_maintenance.rescore_clips(
-            session_id, frozenset(payload.branches), payload.clip_ids,
+            session_id,
+            frozenset(payload.branches),
+            payload.clip_ids,
+            communication_rubric_version_id=payload.communication_rubric_version_id,
         )
     except Exception as error:
         raise http_error(error, fallback_message="Clips could not be re-scored.", not_found_message="Session not found.") from error
