@@ -206,9 +206,14 @@ class JobRepository:
             )
             return [_to_job_dict(row) for row in rows]
 
-    async def list_queued(self) -> list[dict[str, Any]]:
+    async def list_queued(self, *, untouched_for_seconds: int | None = None) -> list[dict[str, Any]]:
+        """Queued jobs in dispatch order; with ``untouched_for_seconds``, only
+        the rows nothing has written for that long."""
+        statement = _queued_in_order()
+        if untouched_for_seconds is not None:
+            statement = statement.where(JobRecord.updated_at < _iso_seconds_ago(untouched_for_seconds))
         async with self.database.session() as db:
-            return [_to_job_dict(row) for row in await db.scalars(_queued_in_order())]
+            return [_to_job_dict(row) for row in await db.scalars(statement)]
 
     async def find_active(self, session_id: str, task_type: str) -> dict[str, Any] | None:
         async with self.database.session() as db:

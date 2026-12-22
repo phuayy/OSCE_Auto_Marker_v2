@@ -44,6 +44,13 @@ def test_retry_backoff_is_capped() -> None:
 
 # --- L2: enqueue dedup race -------------------------------------------------
 
+def test_backoff_stays_at_the_cap_however_many_attempts_there_were() -> None:
+    """The local runner keeps asking through a database outage, so an attempt
+    number has no upper limit; 1030 used to overflow a float."""
+    for attempt in (1026, 1030, 10**6):
+        assert 15.0 <= compute_retry_backoff_seconds(attempt) <= 30.0
+
+
 def test_concurrent_enqueue_creates_single_active_job(tmp_path) -> None:
     service = _make_service(tmp_path)
 

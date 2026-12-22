@@ -1,8 +1,9 @@
 """The claim fence holds per run, not per worker process (H2).
 
 A worker process can execute more than one run of the same job: a Hatchet
-worker with several slots receives an overlapping redispatch, or the reaper
-requeues a row whose run is still alive and the same process claims it again.
+worker with several slots receives an overlapping redispatch, or another worker's
+reaper requeues a row whose run is still alive and the first process claims it
+again.
 The fence used to key on the process's ``worker_id``, so every run in that
 process looked like the owner: a duplicate run's retry requeued the live run's
 row and claimed it, and a superseded run's finish, heartbeat or interruption
@@ -93,16 +94,19 @@ BACKENDS = pytest.mark.parametrize("backend", ["hatchet", "local"])
 
 
 def _takeover_scenario(tmp_path, monkeypatch, backend: str, *, run_a_ends_with: BaseException | None):
-    """Run A is executing when the reaper requeues its row (its heartbeat went
-    quiet) and run B — in the same worker process — claims it and starts
-    executing. Then A ends: normally, or by being cancelled. B is still
+    """Run A is executing when another worker's reaper requeues its row (its
+    heartbeat went quiet; A's own process never reaps it) and run B — in A's
+    process — claims it and starts executing. Then A ends: normally, or by being cancelled. B is still
     running when A ends and finishes afterwards.
 
     Both backends execute through the same ``run_job``; the local runner calls
     it without ``raise_on_error`` and its own dispatch is switched off here so
     that run B is the only second run."""
-    service = _service(
-        tmp_path, job_queue_backend=backend, local_job_auto_start=False, job_stale_running_timeout_seconds=0
+    # -1, not 0: a claim and a reap inside one tick of the Windows clock carry
+    # the same timestamp, and the row would not be stale yet.
+    service, other_worker = (
+        _service(tmp_path, job_queue_backend=backend, local_job_auto_start=False, job_stale_running_timeout_seconds=-1)
+        for _ in range(2)
     )
     raise_on_error = backend == "hatchet"
     monkeypatch.setattr("app.queue.hatchet_tasks.enqueue_process_job", RecordingEnqueue(run_id="run-b"))
@@ -118,9 +122,9 @@ def _takeover_scenario(tmp_path, monkeypatch, backend: str, *, run_a_ends_with: 
             await release_b.wait()
 
         async def during_run_a() -> None:
-            seen["reaped"] = await service.reap_stale_jobs()
+            seen["reaped"] = await other_worker.reap_stale_jobs()
             seen["run_b"] = asyncio.create_task(service.run_job(job_id, raise_on_error=raise_on_error))
-            await b_executing.wait()
+            await asyncio.wait_for(b_executing.wait(), 10)
             seen["row_while_both_alive"] = await service.repository.read(job_id)
             if run_a_ends_with is not None:
                 raise run_a_ends_with

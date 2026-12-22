@@ -797,7 +797,11 @@ Because ffmpeg, WhisperX and the scorers are path-based, every job execution
 calls `storage.prepare_session_sources(session)` before the handler runs. That
 is a no-op path fixup on `local` and a checksum-verified, cached download on
 `gcs`, so a job retried on a worker that has never seen the session fetches what
-it needs, and a retry on the same worker reuses the cache.
+it needs, and a retry on the same worker reuses the cache. Only the resolved
+paths are written back (`adopt_source_paths`: `absolutePath` and the ref's
+`localPath`, for a source that still names the same object and is not purged),
+because a download can take minutes: writing the whole `files` subtree back
+undid a finished `prepare_media` and a case-study swap already answered 200.
 
 Assembly runs as background asyncio task tracked by `BackgroundTaskRegistry` so HTTP handler returns in < 1s.
 
@@ -1176,6 +1180,21 @@ a finish that returned `None`, which is also why a late success on a cancelled
 row is no longer reported as `succeeded`. `JobRepository.rerun` closes the
 trigger: only a terminal row may be rerun, and not while another active job
 exists for the same session and task type (409 `AppError` either way).
+The reaper never requeues a run its own process is executing (`_live_leases`):
+after a host sleep that run's heartbeat is late, not dead.
+
+**A `queued` row on the local backend does not wait for a restart to get its
+runner back.** The runner of a job tries again, for as long as it takes unless
+it was cancelled, when the claim, or announcing a retry, hits a database error,
+instead of ending with the row still queued. A cancelled runner always ends and
+never claims again, whatever error its ending raises (`_being_cancelled`), so a
+shutdown spends at most the attempt already running. What loses its runner any
+other way (an enqueue that failed before its dispatch, a join that failed after
+queueing its successors) is started by `JobQueueService.start_stranded_jobs`, which the reaper loop runs
+after each reap: rows untouched for `JOB_STALE_RUNNING_TIMEOUT_SECONDS` with no
+task here, except the successors of a join still in progress and anything under
+`LOCAL_JOB_AUTO_START=false`. With `JOB_REAPER_INTERVAL_SECONDS=0` that sweep
+never runs, and such a row waits for the next restart.
 
 **Reading an artefact: the file on disk is the document.** Every producer writes
 its JSON to disk and records only metadata (`fileName`, `absolutePath`,
@@ -2598,8 +2617,8 @@ commit a filled-in sheet.
 | `MEDIA_JOB_CONCURRENCY` | `1` | Local backend: slots of the separate lane `prepare_media` runs in, so a transcode never waits behind scoring runs or takes their `JOB_WORKER_CONCURRENCY` slots. Below 1 reads as 1 |
 | `MEDIA_PROGRESS_WRITE_INTERVAL_SECONDS` | `5` | At most one `media.progress` session write per this many seconds during a transcode (and only when it moved by 0.01), since each write wakes the change feed |
 | `JOB_HEARTBEAT_INTERVAL_SECONDS` | `60` | How often a genuinely-running job refreshes `jobs.locked_at`, proving the worker executing it is still alive |
-| `JOB_STALE_RUNNING_TIMEOUT_SECONDS` | `900` | How long `running` with no heartbeat before the periodic reaper treats a job as orphaned and requeues it |
-| `JOB_REAPER_INTERVAL_SECONDS` | `300` | How often the reaper scans for stale-running jobs; `0` disables it (startup-only recovery, as before) |
+| `JOB_STALE_RUNNING_TIMEOUT_SECONDS` | `900` | How long `running` with no heartbeat before the periodic reaper treats a job as orphaned and requeues it, and, on the local backend, how long `queued` with no write and no task here before it is started as stranded |
+| `JOB_REAPER_INTERVAL_SECONDS` | `300` | How often the reaper scans for stale-running jobs and, on the local backend, for queued jobs nothing is running; `0` disables both (startup-only recovery, as before) |
 | `SESSION_VIDEO_RETENTION_DAYS` | `365` | Delete a top-level session's stored video (not its transcript/scores) this many days after it was created. `0` disables the policy outright |
 | `SESSION_RETENTION_SWEEP_INTERVAL_SECONDS` | `21600` (6h) | How often the video-retention sweep runs after the one it always does at startup; `0` disables the periodic timer (startup-only sweep, as before) |
 | `IDLE_SHUTDOWN_MINUTES` | `0` | On-demand hosting ([deploy/gcp/README.md](deploy/gcp/README.md)): after this many minutes with no signed-in user acting and no job queued/running, upload assembling or upload still inside its transfer window (a direct-to-GCS transfer never touches the API), the API runs `IDLE_SHUTDOWN_COMMAND`. Work in flight restarts the window. `0` = always on. API role only (`services/idle_shutdown_service.py`) |
