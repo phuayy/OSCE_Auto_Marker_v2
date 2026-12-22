@@ -2513,7 +2513,7 @@ commit a filled-in sheet.
 | `<PROVIDER>_BASE_URL` | vendor default | Endpoint override per provider (proxy, gateway, regional endpoint) |
 | `LLM_MAX_ATTEMPTS_PER_MODE` | `3` | Attempts per request shape before the router degrades the shape |
 | `LLM_INITIAL_BACKOFF_SECONDS` / `LLM_MAX_BACKOFF_SECONDS` / `LLM_BACKOFF_JITTER_RATIO` | `1.5` / `8` / `0.25` | Retry backoff. Jitter keeps the parallel content and communication branches from retrying in lockstep |
-| `LLM_TOTAL_TIMEOUT_SECONDS` | derived | Deadline for one whole router call (every target, mode, retry). Unset = `max(900, 2 x per-request timeout)` (`ChatRequest.deadline_seconds`), so the communication scorer's longer `timeout_seconds` is never cut by it and a fallback keeps time; set explicitly it is respected, and a value below the per-request timeout is a startup warning |
+| `LLM_TOTAL_TIMEOUT_SECONDS` | derived | Deadline for one whole router call (every target, mode, retry). Unset = `max(900, 2 x per-request timeout)` (`ChatRequest.deadline_seconds`), raised by the router to at least one per-request timeout per target (`LLMRouter._deadline_seconds`; only three or more targets change it), so the communication scorer's longer `timeout_seconds` is never cut by it and a fallback keeps time; set explicitly it is respected, and a value below the per-request timeout is a startup warning |
 | `LLM_CIRCUIT_FAILURE_THRESHOLD` / `LLM_CIRCUIT_COOLDOWN_SECONDS` | `6` / `60` | Consecutive failures before a provider is skipped, and for how long |
 | `LLM_TEMPERATURE` / `LLM_TOP_P` / `LLM_MAX_TOKENS` / `LLM_REQUEST_TIMEOUT_SECONDS` | `0.2` / `0.9` / `24576` / `360` | Sampling, shared by all providers — except that `max_tokens` is the *requested* budget: each target clamps it to its model's declared `ModelSpec.max_output_tokens` (`LLMProvider.output_budget`). The `NVIDIA_*` spellings still work |
 | `WHISPERX_HF_TOKEN` | — | HuggingFace token for the gated weights: handed to WhisperX (`--hf_token`), the pyannote diarisation pass and any engine whose class sets `needs_hf_token`, and to no other subprocess. An `HF_TOKEN` in the API's own environment is not inherited by any child (`inherited_env()` withholds credential-named variables) |
@@ -2781,6 +2781,23 @@ instead of burning nine attempts proving the key is still bad. A provider that
 fails `LLM_CIRCUIT_FAILURE_THRESHOLD` times in a row is skipped for a cooldown —
 but never when it is the only target left, so a stale breaker cannot be the
 reason an assessment dies.
+
+**The deadline is shared, and a slow primary cannot starve the fallback.**
+`LLM_TOTAL_TIMEOUT_SECONDS` covers the whole call, so a primary that hangs for
+its full per-request timeout on every attempt, or answers 429 with a long
+`Retry-After`, used to spend it all (or raise `LLMDeadlineError` on the retry
+delay) and the configured fallback was never called. Now each target still to
+come keeps `min(per-request timeout, an equal share of what is left)` in
+reserve (`LLMRouter._target_budget_end`): a target's requests are capped to
+its own share, and when the share runs out, or a retry delay does not fit in
+it, the router moves to the next target instead of failing. The last target
+may use everything left, so a single-target routing behaves as before and its
+exhaustion is still `LLMDeadlineError`. A target whose circuit is open is owed
+no reserve; it stays the last resort. When the deadline is derived rather than set,
+the router raises it to one full per-request timeout per target, so with three
+or more targets no share is shorter than a request and a primary that answers
+slowly but inside its timeout is never cut off; an explicit
+`LLM_TOTAL_TIMEOUT_SECONDS` is the operator's and is split as it is.
 
 **Three backoff implementations exist; know all three before writing a
 fourth.** `llm/retry.py::backoff_delay` is this router's own equal-jitter
