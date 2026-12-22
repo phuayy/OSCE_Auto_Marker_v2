@@ -197,7 +197,9 @@ def test_a_retried_export_reuses_clips_that_already_finished(tmp_path) -> None:
     except RuntimeError:
         pass
     assert len(media.crops) == 2
-    assert sessions.current["clipExport"]["status"] == "failed"
+    # An attempt that raised is not the export's end: the queue retries it,
+    # and only its final failure marks the record failed (``fail_export``).
+    assert sessions.current["clipExport"]["status"] == "running"
     # A failed export must not bury the session: its clip list is still valid.
     assert sessions.current["status"] == "uploaded"
 

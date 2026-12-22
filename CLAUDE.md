@@ -1214,6 +1214,20 @@ recovery once wrote the 15-field list projection back through `write` and the
 row's payload became `{hasVideoClips, clipExportCompleted, …}` — `files`,
 `upload`, `job`, `corpus` gone.
 
+**The stamp is the row's `updated_at`, and every write moves it forward.** A
+write stamps `max(now, previous + 1 µs)` (`_next_updated_at`), never the
+clock alone: CPython 3.12 on Windows — the interpreter the portable and
+self-hosted builds pin — reads a clock that ticks every 15.6 ms, so two
+writes inside one tick used to stamp one instant, a writer holding the stamp
+from before the first still matched, and its stale document replaced the
+other's step, cancel or rename with no `StaleSessionError`. The rename paths
+(`rename`, `rename_clip_children`, the startup name backfill) read the row's
+stamp under the write lock (row-locked on PostgreSQL) and step it the same
+way. `tests/test_session_version_clock.py` freezes the clock to prove it.
+`UploadRecord.updated_at` is the upload row's concurrency token the same way,
+and `UploadRepository.write` steps it past the loaded stamp
+(`tests/test_upload_record_version_clock.py`).
+
 **`SessionService.update(session_id, mutate)` is the one way to change a
 session anyone else might also be changing.** It reads the current row, applies
 the mutator, writes, and on `StaleSessionError` re-reads and re-applies (up to
@@ -1411,6 +1425,28 @@ directories.
 "Queue owns session status" also governs failure: for an owned task, exhausted
 retries mark the session terminally failed. `export_clips` opts out because a
 failed export must not bury a session whose clip list is still perfectly good. It also decides what keeps a session in flight across a restart (see the startup reconciliation below).
+
+**A failure is announced once, by the queue, when no retry follows.** A
+handler never writes `failed` or emits `session.failed` itself: it raises, and
+`_execute_job` decides the retry first. `auto_crop` only retires its running
+step and leaves the session and its one notification to `_fail_session`.
+`export_clips` reports on its own record, so its final failure (a
+non-retryable error, the last attempt, or attempts exhausted at claim) runs
+`JobTaskSpec.on_final_failure` — `ClipService.fail_export`, which ends a
+still-live `clipExport` as `failed` (`fail_clip_export` in
+[domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py))
+and emits "Clip export failed" once. Both handlers used to fail and notify on
+every attempt before re-raising, so an attempt the next one recovered went out
+to the feed and every webhook as `session.failed`, and one real failure went
+out once per attempt. A cancelled export ends its record through `abandon`
+with the task's own `cancelled_message` ("Export was cancelled."), and nothing
+is announced; it used to stay `running`, leaving "Exporting 1/3…" up and the
+video unpurgeable. Both are handed the ending job's id and leave alone a record
+attached to another job: once the old job is terminal the session is
+unoccupied, so a newer export may already have written its plan before the old
+job's cancel or final failure is recorded. At startup
+`reconcile_orphaned_exports()` (beside the media one) ends a live record whose
+session has no queued or running `export_clips` row.
 
 **`GET /api/jobs` with no `sessionId` is keyset-paginated**, the same
 `limit`/`cursor` in, `nextCursor` back contract as `GET /api/sessions`

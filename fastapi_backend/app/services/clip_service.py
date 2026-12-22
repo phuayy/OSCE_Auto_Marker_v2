@@ -27,7 +27,7 @@ from app.domain.enums import (
     TaskType,
 )
 from app.domain.notifications import NotificationType
-from app.domain.session_lifecycle import fail_session, record_progress, sync_current_step
+from app.domain.session_lifecycle import fail_clip_export, fail_session, record_progress, sync_current_step
 from app.domain.sessions import (
     IN_FLIGHT_STATUSES,
     SessionStatus,
@@ -224,31 +224,18 @@ class ClipService:
                 video_duration,
                 detection["source"],
             )
-        except Exception as error:
-            # Leave a terminal status behind — a session stuck on "processing"
-            # can never be opened or retried from the UI.
-            message = str(error) or type(error).__name__
-
-            def fail(current: dict[str, Any]) -> Any:
-                fail_session(current, message)
+        except Exception:
+            # Retire the running step so its percentage is not carried into
+            # the next attempt, and leave the session's status to the queue:
+            # it owns this task's status, and only it knows whether a retry
+            # follows. A failure that will be retried is never shown as
+            # ``failed`` or announced; the final one is failed and announced
+            # once, by ``JobQueueService._fail_session``.
+            def retire(current: dict[str, Any]) -> Any:
                 self._clear_segmentation_progress(current, status=StepStatus.FAILED)
                 return None
 
-            failed = await self._commit(session, fail)
-            await self.events.publish(
-                session_id,
-                "status",
-                {"code": ClipExportStatus.FAILED, "message": f"Auto-crop failed: {message}"},
-            )
-            # Auto-crop fails outside PipelineService.mark_session_failed, so it
-            # must raise its own notification or a failed crop stays silent.
-            if self.notifications is not None:
-                await self.notifications.emit(
-                    NotificationType.SESSION_FAILED,
-                    "Auto-crop failed",
-                    f'"{failed.get("name") or session_id}" could not be split into clips: {message}',
-                    session_id=session_id,
-                )
+            await self._commit(session, retire)
             raise
 
         def finish(current: dict[str, Any]) -> Any:
@@ -597,6 +584,39 @@ class ClipService:
             "job": self.jobs.public_job(job),
         }
 
+    async def fail_export(self, session_id: str, message: str, *, job_id: str | None = None) -> None:
+        """End an export whose job failed for good, and say so once.
+
+        Terminal for the export only. The session keeps its status and its
+        clip list: the drafts are still a valid segmentation, and whatever was
+        already cut stays usable. Nothing is written or announced when the
+        record is no longer live (a later export, or one that completed), or
+        is attached to a job other than ``job_id``.
+        """
+        ended = False
+
+        def fail(current: dict[str, Any]) -> Any:
+            nonlocal ended
+            result = fail_clip_export(current, message, job_id=job_id)
+            ended = result is not False
+            return result
+
+        failed = await self.sessions.update(session_id, fail)
+        if not ended:
+            return
+        await self.events.publish(
+            session_id,
+            "status",
+            {"code": "clip_export_failed", "message": f"Clip export failed: {message}"},
+        )
+        if self.notifications is not None:
+            await self.notifications.emit(
+                NotificationType.SESSION_FAILED,
+                "Clip export failed",
+                f"\"{failed.get('name') or session_id}\" could not be split into clips: {message}",
+                session_id=session_id,
+            )
+
     async def export_clips_by_id(self, session_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Cut every session clip in the stored plan. The ``export_clips`` job.
 
@@ -610,6 +630,11 @@ class ClipService:
         session's timeline editor while the export runs, and a session flipped
         to "processing" would be closed underneath them. For the same reason
         every write here is a patch: the user's renames must survive the job.
+
+        A failure is raised, not recorded: a clip that failed to cut is retried
+        by the queue from the last checkpoint, and only the queue knows whether
+        another attempt follows. The final failure ends the record through
+        :meth:`fail_export` (``JobTaskSpec.on_final_failure``).
         """
         session = await self.sessions.read(session_id)
         clips = session_clips(session)
@@ -670,100 +695,72 @@ class ClipService:
             {"code": "clip_export_started", "message": f"cutting {total} clip(s) from the recording"},
         )
 
-        try:
-            # Resolved once per run, not per clip: for a camera format no
-            # browser decodes this waits on (or performs) the one transcode of
-            # the recording, and every clip is then stream-copied from it.
-            crop_source = await self._resolve_export_source(session, video_path)
+        # Resolved once per run, not per clip: for a camera format no
+        # browser decodes this waits on (or performs) the one transcode of
+        # the recording, and every clip is then stream-copied from it.
+        crop_source = await self._resolve_export_source(session, video_path)
 
-            def cutting(current: dict[str, Any]) -> Any:
-                current.setdefault("clipExport", {})["phase"] = ClipExportPhase.CUTTING
+        def cutting(current: dict[str, Any]) -> Any:
+            current.setdefault("clipExport", {})["phase"] = ClipExportPhase.CUTTING
+            return None
+
+        await self._commit(session, cutting)
+        for position, clip in enumerate(pending, start=1):
+            result = await self.media.materialize_clip(
+                session_id=session_id,
+                clip=clip,
+                video_path=crop_source,
+                plan_id=plan_id or None,
+            )
+            materialized = dict(result["clip"])
+            clip_id = str(materialized.get("id"))
+            superseded = str(clip.get("supersededFile") or "")
+
+            # Persist after every clip: this is the checkpoint an interrupted
+            # or retried run resumes from. Only the cut clip's file fields
+            # and the counter are touched — a label the user changed while
+            # ffmpeg ran stays theirs.
+            def checkpoint(
+                current: dict[str, Any],
+                _clip_id: str = clip_id,
+                _position: int = position,
+                _materialized: dict[str, Any] = materialized,
+            ) -> Any:
+                for stored in session_clips(current):
+                    if str(stored.get("id")) == _clip_id:
+                        for key in ("fileName", "url", "absolutePath", "sizeBytes", "isDraft", "planId"):
+                            if key in _materialized:
+                                stored[key] = _materialized[key]
+                        # The replaced cut is only forgotten once the new one
+                        # is durable, so an interrupted recrop still knows
+                        # which file it is superseding on the next attempt.
+                        stored.pop("supersededFile", None)
+                        break
+                current.setdefault("clipExport", {})["completed"] = _position
                 return None
 
-            await self._commit(session, cutting)
-            for position, clip in enumerate(pending, start=1):
-                result = await self.media.materialize_clip(
-                    session_id=session_id,
-                    clip=clip,
-                    video_path=crop_source,
-                    plan_id=plan_id or None,
-                )
-                materialized = dict(result["clip"])
-                clip_id = str(materialized.get("id"))
-                superseded = str(clip.get("supersededFile") or "")
-
-                # Persist after every clip: this is the checkpoint an interrupted
-                # or retried run resumes from. Only the cut clip's file fields
-                # and the counter are touched — a label the user changed while
-                # ffmpeg ran stays theirs.
-                def checkpoint(
-                    current: dict[str, Any],
-                    _clip_id: str = clip_id,
-                    _position: int = position,
-                    _materialized: dict[str, Any] = materialized,
-                ) -> Any:
-                    for stored in session_clips(current):
-                        if str(stored.get("id")) == _clip_id:
-                            for key in ("fileName", "url", "absolutePath", "sizeBytes", "isDraft", "planId"):
-                                if key in _materialized:
-                                    stored[key] = _materialized[key]
-                            # The replaced cut is only forgotten once the new one
-                            # is durable, so an interrupted recrop still knows
-                            # which file it is superseding on the next attempt.
-                            stored.pop("supersededFile", None)
-                            break
-                    current.setdefault("clipExport", {})["completed"] = _position
-                    return None
-
-                await self._commit(session, checkpoint)
-                await self._discard_superseded_cut(
-                    session_id, superseded, replacement=str(materialized.get("absolutePath") or "")
-                )
-                logger.info(
-                    "Clip export %d/%d %s for session %s.",
-                    position,
-                    total,
-                    "reused an existing file" if result.get("reused") else "cut a new file",
-                    session_id,
-                    extra=log_context(session_id, "clip_export_progress", clip_id=clip_id),
-                )
-                await self.events.publish(
-                    session_id,
-                    "progress",
-                    {
-                        "code": "clip_export_progress",
-                        "message": f"exported {position}/{total} clips",
-                        "completed": position,
-                        "total": total,
-                    },
-                )
-        except Exception as error:
-            # Terminal for the export only. The session keeps its status and its
-            # clip list: the drafts are still a valid segmentation, and whatever
-            # was already cut stays usable.
-            message = str(error) or type(error).__name__
-            ended_at = self.pipeline.now_iso()
-
-            def fail(current: dict[str, Any]) -> Any:
-                current.setdefault("clipExport", {}).update(
-                    {"status": EXPORT_FAILED, "phase": None, "endedAt": ended_at, "error": message}
-                )
-                return None
-
-            failed = await self._commit(session, fail)
+            await self._commit(session, checkpoint)
+            await self._discard_superseded_cut(
+                session_id, superseded, replacement=str(materialized.get("absolutePath") or "")
+            )
+            logger.info(
+                "Clip export %d/%d %s for session %s.",
+                position,
+                total,
+                "reused an existing file" if result.get("reused") else "cut a new file",
+                session_id,
+                extra=log_context(session_id, "clip_export_progress", clip_id=clip_id),
+            )
             await self.events.publish(
                 session_id,
-                "status",
-                {"code": "clip_export_failed", "message": f"Clip export failed: {message}"},
+                "progress",
+                {
+                    "code": "clip_export_progress",
+                    "message": f"exported {position}/{total} clips",
+                    "completed": position,
+                    "total": total,
+                },
             )
-            if self.notifications is not None:
-                await self.notifications.emit(
-                    NotificationType.SESSION_FAILED,
-                    "Clip export failed",
-                    f"\"{failed.get('name') or session_id}\" could not be split into clips: {message}",
-                    session_id=session_id,
-                )
-            raise
 
         ended_at = self.pipeline.now_iso()
 

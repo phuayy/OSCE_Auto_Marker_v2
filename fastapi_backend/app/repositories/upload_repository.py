@@ -5,6 +5,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -84,6 +85,14 @@ class UploadRepository:
 
     async def write(self, upload: dict[str, Any]) -> None:
         now = utc_now()
+        loaded = parse_iso(upload.get(_VERSION))
+        if loaded is not None:
+            # ``updated_at`` is this row's concurrency token, so it must move
+            # on every write, whatever the clock's resolution (CPython 3.12 on
+            # Windows ticks every 15.6 ms): two writes in one tick would
+            # otherwise stamp one instant and a stale writer would still match.
+            # Same rule as ``SessionRepository``'s ``_next_updated_at``.
+            now = max(now, loaded + timedelta(microseconds=1))
         expires = parse_iso(upload.get("expiresAt"))
         if expires is None:
             raise ValueError("An upload must have a valid expiry timestamp.")

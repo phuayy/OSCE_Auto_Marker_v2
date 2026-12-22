@@ -155,10 +155,12 @@ def update_media(**fields: Any) -> SessionMutator:
     return mutate
 
 
-def abandon_media(message: str) -> SessionMutator:
+def abandon_media(message: str, *, job_id: str | None = None) -> SessionMutator:
     """End a preparation nobody is running any more: ``failed`` with ``message``,
     progress and stage cleared. A no-op unless the record still says the job is
-    pending, so it can never overwrite a result that landed meanwhile."""
+    pending, so it can never overwrite a result that landed meanwhile.
+    ``job_id`` is accepted for ``JobTaskSpec.abandon`` and unused: the media
+    record names no job."""
 
     def mutate(current: dict[str, Any]) -> Any:
         video = source_video(current)
