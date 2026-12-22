@@ -486,6 +486,8 @@ Four further rules close what review found. A window saying "hypo" is never a te
 
 **The subtitle file is patched as cue text, whole words only.** `apply_replacements_to_file` replays the correction log (and the LLM preprocessor's) onto the SRT/VTT the player shows, skipping cue numbers, timing lines and the header, and matching an original only between non-word characters. A raw `str.replace` turned "investigations" into "investigationss", "never" into "nfever" and an SRT timing "00:00:01,000" into "00:00:01000".
 
+**The optional LLM preprocess may fix how a segment was transcribed, never what was said.** With `llmTranscriptPreprocess` on, `scripts/nemotron_transcript_preprocessor.py` asks a model to correct obvious ASR errors, and its reply replaces the transcript every scorer reads. The prompt is not a guarantee, so the API-side merge holds the rule: `judge_correction` in [llm_preprocess.py](fastapi_backend/app/pipeline/llm_preprocess.py) compares the two texts as casefolded words with punctuation dropped (case and punctuation changes always pass, except a decimal point, which is part of its number; "1,000" reads as "1000" and "10mg" as "10 mg") and refuses a segment whose text falls under `MIN_SEGMENT_SIMILARITY`, that adds or drops more than a couple of words which are not a respelling of the words beside them (a clause appended to a long segment stays above any similarity floor), that adds or removes a negation ("nope", "nah" and "without" included; polarity decides a yes/no criterion, so keeping the original is the safe side; a negative contraction reads as its two words, so "don't" -> "do not" passes), or that changes which numbers it says (a dose, a duration, a count: "fifteen" -> "fifty" is one respelled word and clears every other floor; "twenty five" -> "25" is refused too). A refused segment keeps its original text and is recorded in `transcript.llmPreprocess.rejected` (`{segmentId, original, proposed, reason}`, `reason` a `PreprocessRejection`) beside `changes`; the step's metadata counts `rejectedSegments`.
+
 ---
 
 ## Long-Video Workflow (Auto-Crop)
@@ -2459,7 +2461,12 @@ to every marker) because `assessment_criteria` is not in the rows the page
 loaded; `criteriaExportParams` maps the page's filter onto those parameters,
 sending `filterWindow` (the window `applyFilter` itself uses) as exact instants,
 so a preset or a custom range in any browser time zone yields exactly the rows
-the page shows. The response is a streamed attachment (BOM once, CRLF,
+the page shows. A custom range is whole days of the browser's own calendar,
+local midnight of the first to the millisecond before the local midnight that
+ends the last (so a zone falling back at midnight loses no hour; the zone is
+shown beside the inputs); both ends are parsed as local date-times, because a
+bare `new Date('YYYY-MM-DD')` is UTC midnight and once put the start of a range
+in another zone from its end. The response is a streamed attachment (BOM once, CRLF,
 `osce-criteria-<day>.csv`): `AssessmentRepository.stream_criterion_export_rows`
 selects columns only (never `payload_json`) with `yield_per`, and
 `AssessmentService.open_results_export` counts first — over `MAX_EXPORT_ROWS`

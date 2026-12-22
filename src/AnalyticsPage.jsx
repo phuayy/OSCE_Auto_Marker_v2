@@ -39,6 +39,7 @@ import {
   describeSessionSelection,
   emptyFilter,
   patchFilter,
+  rangeTimeZoneLabel,
   reconcileFilter,
   rootSessionOf,
   studentOptions,
@@ -288,6 +289,9 @@ function FilterRow({ label, color, filter, onChange, catalog, onRemove }) {
             onChange={(e) => patch({ dateTo: e.target.value })}
             aria-label={`${label} to date`}
           />
+          <span className="text-xs text-slate-500" title="The dates are whole days in this time zone">
+            ({rangeTimeZoneLabel()})
+          </span>
         </>
       ) : null}
       <SessionMultiSelect catalog={catalog} filter={filter} onChange={onChange} />
