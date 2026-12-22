@@ -352,7 +352,7 @@ def _marker_headers(client, admin: dict[str, str]) -> dict[str, str]:
     r = client.post("/api/admin/users", json={"email": "m@example.edu", "role": "marker"}, headers=admin)
     assert r.status_code == 201, r.text
     token = client.app.state.container.mailer.last_token()
-    ok = client.post(f"/api/auth/invitations/{token}/accept", json={"password": "correct-horse-battery"})
+    ok = client.post("/api/auth/invitations/accept", json={"token": token, "password": "correct-horse-battery"})
     assert ok.status_code == 200, ok.text
     return _login(client, "m@example.edu", "correct-horse-battery")
 

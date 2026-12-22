@@ -51,7 +51,7 @@ for (const path of ['/api/auth/me', '/api/auth/stream-ticket', '/api/auth/passwo
   });
 }
 
-for (const path of ['/api/auth/login', '/api/auth/login/?next=dashboard', '/api/auth/invitations/link/accept', '/api/auth/password-reset/link/confirm', '/api/health', '/api/health/ready']) {
+for (const path of ['/api/auth/login', '/api/auth/login/?next=dashboard', '/api/auth/invitations/describe', '/api/auth/invitations/accept', '/api/auth/password-reset/describe', '/api/auth/password-reset/confirm', '/api/health', '/api/health/ready']) {
   test(`public refusal of ${path} does not attach or invalidate the session`, async () => {
     await window.fetch(path);
     assert.equal(new Headers(requests[0].init.headers).has('Authorization'), false);

@@ -347,19 +347,26 @@ export async function changePasswordRequest(currentPassword, newPassword) {
 
 // ---------------------------------------------------------------------------
 // The emailed-link flows. No session exists yet on these screens, so nothing
-// here attaches a token; the token in the URL is the credential.
+// here attaches a token; the link's token is the credential. It travels in the
+// JSON body, never the path: a path is written verbatim to the server's access
+// log and to any reverse proxy's. The emailed link keeps it in the URL
+// fragment, which the browser never sends.
 // ---------------------------------------------------------------------------
 
 export function fetchInvitation(token) {
-  return apiJson(`/api/auth/invitations/${encodeURIComponent(token)}`, {
+  return apiJson('/api/auth/invitations/describe', {
+    method: 'POST',
+    json: { token },
+    // Reading a link's state changes nothing, so a lost answer is re-asked.
+    idempotent: true,
     fallbackMessage: 'The invitation could not be checked.',
   });
 }
 
 export function acceptInvitationRequest(token, { password, displayName }) {
-  return apiJson(`/api/auth/invitations/${encodeURIComponent(token)}/accept`, {
+  return apiJson('/api/auth/invitations/accept', {
     method: 'POST',
-    json: { password, displayName },
+    json: { token, password, displayName },
     fallbackMessage: 'The account could not be activated.',
   });
 }
@@ -373,15 +380,19 @@ export function requestPasswordReset(identifier) {
 }
 
 export function fetchPasswordReset(token) {
-  return apiJson(`/api/auth/password-reset/${encodeURIComponent(token)}`, {
+  return apiJson('/api/auth/password-reset/describe', {
+    method: 'POST',
+    json: { token },
+    // Describing a link changes nothing, so a lost answer is re-asked.
+    idempotent: true,
     fallbackMessage: 'The reset link could not be checked.',
   });
 }
 
 export function confirmPasswordReset(token, password) {
-  return apiJson(`/api/auth/password-reset/${encodeURIComponent(token)}/confirm`, {
+  return apiJson('/api/auth/password-reset/confirm', {
     method: 'POST',
-    json: { password },
+    json: { token, password },
     fallbackMessage: 'The password could not be reset.',
   });
 }

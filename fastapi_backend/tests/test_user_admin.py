@@ -52,7 +52,7 @@ def _invite(client, admin_token: str, email: str = MARKER_EMAIL, **extra):
 
 
 def _accept(client, token: str, password: str = GOOD_PASSWORD, **extra):
-    return client.post(f"/api/auth/invitations/{token}/accept", json={"password": password, **extra})
+    return client.post("/api/auth/invitations/accept", json={"token": token, "password": password, **extra})
 
 
 def _settle_mail(client) -> None:
@@ -150,7 +150,7 @@ def test_invite_accept_and_sign_in_as_marker(tmp_path) -> None:
     # An invited account cannot sign in yet, and says so no differently.
     assert _login(client, MARKER_EMAIL, GOOD_PASSWORD).status_code == 401
 
-    described = client.get(f"/api/auth/invitations/{token}")
+    described = client.post("/api/auth/invitations/describe", json={"token": token})
     assert described.status_code == 200
     assert described.json()["valid"] is True
     assert described.json()["email"] == MARKER_EMAIL
@@ -241,7 +241,7 @@ def test_resend_voids_the_earlier_link(tmp_path) -> None:
     second = mailer.last_token()
     assert first != second
 
-    assert client.get(f"/api/auth/invitations/{first}").json()["reason"] == "used"
+    assert client.post("/api/auth/invitations/describe", json={"token": first}).json()["reason"] == "used"
     assert _accept(client, first).status_code == 410
     assert _accept(client, second).status_code == 200
 
@@ -270,7 +270,7 @@ def test_an_expired_link_is_refused_with_the_reason(tmp_path) -> None:
     # Move the deployment's clock past the invitation's lifetime.
     container.user_admin._clock = lambda: utc_now() + timedelta(hours=container.settings.invite_token_ttl_hours + 1)
 
-    described = client.get(f"/api/auth/invitations/{token}").json()
+    described = client.post("/api/auth/invitations/describe", json={"token": token}).json()
     assert described["valid"] is False
     assert described["reason"] == "expired"
     assert _accept(client, token).status_code == 410
@@ -278,7 +278,7 @@ def test_an_expired_link_is_refused_with_the_reason(tmp_path) -> None:
 
 def test_a_garbage_link_is_simply_invalid(tmp_path) -> None:
     client = build_test_client(tmp_path)
-    described = client.get("/api/auth/invitations/not-a-real-token").json()
+    described = client.post("/api/auth/invitations/describe", json={"token": "not-a-real-token"}).json()
     assert described == {
         "valid": False,
         "reason": "invalid",
@@ -304,7 +304,7 @@ def test_a_weak_password_does_not_burn_the_link(tmp_path) -> None:
     assert "username or email" in same_as_email.json()["error"]
 
     # The link is still live: the first *acceptable* password activates it.
-    assert client.get(f"/api/auth/invitations/{token}").json()["valid"] is True
+    assert client.post("/api/auth/invitations/describe", json={"token": token}).json()["valid"] is True
     assert _accept(client, token).status_code == 200
 
 
@@ -325,7 +325,7 @@ def test_an_invitation_cannot_activate_an_account_that_was_disabled_meanwhile(tm
 
     asyncio.run(suspend())
 
-    assert client.get(f"/api/auth/invitations/{token}").json()["reason"] == "account_unavailable"
+    assert client.post("/api/auth/invitations/describe", json={"token": token}).json()["reason"] == "account_unavailable"
     assert _accept(client, token).status_code == 410
 
 
@@ -537,10 +537,10 @@ def test_reset_link_sets_a_new_password_ends_other_sessions_and_notifies(tmp_pat
         client.post("/api/auth/password-reset/request", json={"identifier": MARKER_EMAIL})
         _settle_mail(client)
         token = mailer.last_token()
-        described = client.get(f"/api/auth/password-reset/{token}").json()
+        described = client.post("/api/auth/password-reset/describe", json={"token": token}).json()
         assert described["valid"] is True and described["email"] == MARKER_EMAIL
 
-        confirmed = client.post(f"/api/auth/password-reset/{token}/confirm", json={"password": "brand-new-password-1"})
+        confirmed = client.post("/api/auth/password-reset/confirm", json={"token": token, "password": "brand-new-password-1"})
         assert confirmed.status_code == 200, confirmed.text
         _settle_mail(client)
 
@@ -549,7 +549,7 @@ def test_reset_link_sets_a_new_password_ends_other_sessions_and_notifies(tmp_pat
     assert _login(client, MARKER_EMAIL, "brand-new-password-1").status_code == 200
     assert "password was changed" in mailer.last.subject
     # Single use.
-    assert client.post(f"/api/auth/password-reset/{token}/confirm", json={"password": "yet-another-password"}).status_code == 410
+    assert client.post("/api/auth/password-reset/confirm", json={"token": token, "password": "yet-another-password"}).status_code == 410
 
 
 def test_admin_can_send_a_reset_on_the_users_behalf(tmp_path) -> None:
@@ -615,8 +615,8 @@ def test_public_token_endpoints_are_rate_limited_per_ip(tmp_path) -> None:
     client = build_test_client(tmp_path)
     limit = client.app.state.container.settings.token_rate_limit_max_attempts
     for _ in range(limit):
-        assert client.get("/api/auth/invitations/nope").status_code == 200
-    throttled = client.get("/api/auth/invitations/nope")
+        assert client.post("/api/auth/invitations/describe", json={"token": "nope"}).status_code == 200
+    throttled = client.post("/api/auth/invitations/describe", json={"token": "nope"})
     assert throttled.status_code == 429
 
 
@@ -668,8 +668,8 @@ def test_the_password_change_throttle_spares_other_accounts_and_signing_in(tmp_p
 
 def test_public_token_endpoints_need_no_session_but_everything_else_still_does(tmp_path) -> None:
     client = build_test_client(tmp_path)
-    assert client.get("/api/auth/invitations/x").status_code == 200
-    assert client.get("/api/auth/password-reset/x").status_code == 200
+    assert client.post("/api/auth/invitations/describe", json={"token": "x"}).status_code == 200
+    assert client.post("/api/auth/password-reset/describe", json={"token": "x"}).status_code == 200
     assert client.post("/api/auth/password-reset/request", json={"identifier": "x"}).status_code == 200
     assert client.get("/api/admin/users").status_code == 401
     assert client.post("/api/auth/password", json={"currentPassword": "a", "newPassword": "b" * 12}).status_code == 401

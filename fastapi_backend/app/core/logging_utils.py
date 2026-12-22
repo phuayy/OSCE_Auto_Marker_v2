@@ -26,10 +26,30 @@ def log_context(trace_id: str, stage: str, **extra: Any) -> dict[str, Any]:
 # discipline, since this process cannot instrument a log line it never writes.
 _TICKET_QUERY_PATTERN = re.compile(r"(?i)(\bticket=)[^&\s\"]+")
 
+# The emailed capabilities (an invitation sets an account's first password, a
+# reset link sets a new one) travel in the JSON body of the public endpoints,
+# never in the path. A path segment after ``/invitations/`` or
+# ``/password-reset/`` is still redacted, for a browser holding a bundle from
+# before that or a hand-written request: the segment is the credential. The
+# named endpoints themselves (``describe``, ``accept``, ``request``,
+# ``confirm``) stay readable.
+_ACTION_TOKEN_PATH_PATTERN = re.compile(
+    r"(?i)(/(?:invitations|password-reset)/+)(?!(?:describe|accept|request|confirm)(?:[/?#\s\"]|$))[^/?#\s\"]+"
+)
+
+
+def redact_credentials(value: str) -> str:
+    """``value`` with every stream ticket and action-token path segment
+    replaced by ``<redacted>``."""
+    value = _TICKET_QUERY_PATTERN.sub(r"\1<redacted>", value)
+    return _ACTION_TOKEN_PATH_PATTERN.sub(r"\1<redacted>", value)
+
 
 class RedactStreamTicketFilter(logging.Filter):
-    """A ``logging.Filter`` that redacts ``ticket=...`` query values from a
-    log record's formatting arguments before they reach any handler.
+    """A ``logging.Filter`` that redacts ``ticket=...`` query values (and an
+    action token in an invitation / password-reset path, see
+    :func:`redact_credentials`) from a log record's formatting arguments
+    before they reach any handler.
 
     uvicorn's access logger passes the request line (method, full path incl.
     query string, HTTP version) as a positional arg to ``logger.info(...)``,
@@ -40,11 +60,11 @@ class RedactStreamTicketFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.args, tuple):
             record.args = tuple(
-                _TICKET_QUERY_PATTERN.sub(r"\1<redacted>", value) if isinstance(value, str) else value
+                redact_credentials(value) if isinstance(value, str) else value
                 for value in record.args
             )
         elif isinstance(record.msg, str):
-            record.msg = _TICKET_QUERY_PATTERN.sub(r"\1<redacted>", record.msg)
+            record.msg = redact_credentials(record.msg)
         return True
 
 

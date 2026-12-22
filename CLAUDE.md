@@ -828,7 +828,14 @@ out of it (twin: `lib/googleDrive.js`, both pinned to
 `test/fixtures/drive_references.json`) and `services/google_drive.py` calls only
 `www.googleapis.com/drive/v3` (redirects only to `*.googleusercontent.com`).
 The user's token is never stored, and a Drive refusal is never a 401 (that
-signs the user out here). `POST /api/uploads/drive/resolve` describes a link's
+signs the user out here). The browser holds it in one per-tab cache
+(`lib/googleAuth.js`), which an app sign-out or an expired session
+(`osce:auth:expired` / `osce:auth:required`) drops: `forgetDriveAccess` forgets
+the token and the consent, discards an ask still in flight, closes the old cache
+for good (a batch still running cannot ask Google again through it), and revokes the
+token with Google (best effort; the feature's CSP admits
+`oauth2.googleapis.com` in `connect-src` for that call), so the next marker at a shared PC gets
+Google's consent screen rather than the previous one's Drive. `POST /api/uploads/drive/resolve` describes a link's
 file(s) before import. Setup and scopes: [docs/google-drive-import.md](docs/google-drive-import.md).
 
 **Joining recordings into one session.** A camera that splits one station
@@ -1683,8 +1690,12 @@ running first on the way in and last on the way out):
    a 413 from the body cap, a CORS preflight, all included, not only a route
    handler's own response. None of this replaces authentication or input
    validation; it is defense in depth against the class of bug that gets
-   through anyway. `CONTENT_SECURITY_POLICY` overrides the default CSP
-   wholesale; `Strict-Transport-Security` is separately opt-in (`ENABLE_HSTS`)
+   through anyway. The CSP opens only for a feature that is on: Google's
+   sign-in and Picker origins with `GOOGLE_DRIVE_IMPORT_ENABLED`, and
+   `https://storage.googleapis.com` in `connect-src` / `media-src` / `img-src`
+   with `STORAGE_BACKEND=gcs` (the browser's resumable PUT, and the signed URLs
+   it plays and shows posters from). `CONTENT_SECURITY_POLICY` overrides the
+   default CSP wholesale; `Strict-Transport-Security` is separately opt-in (`ENABLE_HSTS`)
    because, unlike the other headers, it can brick a deployment that turns it
    on carelessly — see the `ENABLE_HSTS` row in **Key Environment Variables**.
 
@@ -1812,10 +1823,10 @@ admin   POST /api/admin/users {email, role, displayName}
         -> users row (invited, no password) + user_action_tokens row (purpose=invite, 72 h)
         -> email with  {APP_PUBLIC_URL}/#/accept-invite/<token>
         -> 201 {user, mailSent, mailError, inviteLink?}
-invitee GET  /api/auth/invitations/<token>          -> {valid, reason, email, displayName, expiresAt}
-        POST /api/auth/invitations/<token>/accept    {password, displayName?}  -> account active; sign in next
+invitee POST /api/auth/invitations/describe {token}   -> {valid, reason, email, displayName, expiresAt}
+        POST /api/auth/invitations/accept   {token, password, displayName?}  -> account active; sign in next
 anyone  POST /api/auth/password-reset/request {identifier}   -> always {ok: true}
-        GET  /api/auth/password-reset/<token> / POST …/confirm {password}
+        POST /api/auth/password-reset/describe {token} / POST …/confirm {token, password}
 ```
 
 The token is 256 bits from a CSPRNG, stored as a **SHA-256** (never the token),
@@ -1823,11 +1834,22 @@ The token is 256 bits from a CSPRNG, stored as a **SHA-256** (never the token),
 **voided by a resend**, expired after `INVITE_TOKEN_TTL_HOURS` /
 `PASSWORD_RESET_TOKEN_TTL_MINUTES`, and judged against the account's state too
 (an invitation cannot activate an account disabled meanwhile). It rides in the
-URL fragment, which browsers never send to the server. The password policy
+URL fragment, which browsers never send to the server, and the screen posts it
+in the JSON body — never the path, which uvicorn's access log and any reverse
+proxy's write verbatim. `RedactStreamTicketFilter`
+([core/logging_utils.py](fastapi_backend/app/core/logging_utils.py),
+`redact_credentials`) still redacts a segment after `/invitations/` or
+`/password-reset/`, doubled slashes included (an old bundle, a hand-written request), as it does a
+`?ticket=`. **A change to the account's access voids its links**: every write
+that bumps `token_version` (activation, a password change or reset, a
+suspension) also marks the account's unused action tokens used, in the same
+transaction (`UserRepository.update`), so a reset link in a mailbox an attacker
+reads cannot undo the remedy that ended their sessions. The password policy
 (≥ 10 chars, ≤ 72 bytes — bcrypt's limit — not the account's own identifier) is
 checked *before* the token is consumed, so a weak first attempt does not burn
-the link. The public endpoints are open (`OPEN_API_PREFIXES`) and throttled per
-IP by `token_rate_limiter`. Every rule — last active admin cannot be demoted,
+the link. The public endpoints are open path by path (`OPEN_ACTION_TOKEN_PATHS` in
+`api/dependencies.py`; never a prefix, which would open any route added under
+it) and throttled per IP by `token_rate_limiter`. Every rule — last active admin cannot be demoted,
 disabled or deleted (checked first, so a sole admin hears "promote someone
 first"); nobody disables, deletes or demotes *themselves*; an invited account
 is re-invited, not enabled — lives in
@@ -2504,7 +2526,7 @@ commit a filled-in sheet.
 | `OBJECT_STORAGE_STAGING_ROOT` | `storage/objects_staging` | Local backend only: where an upload's parts are assembled while still in flight. Deliberately **not** under `OBJECT_STORAGE_ROOT` — that whole tree is public via `/media/source`, and a part on its way there is not something a stream ticket should be able to fetch |
 | `GOOGLE_DRIVE_IMPORT_ENABLED` / `GOOGLE_OAUTH_CLIENT_ID` / `GOOGLE_PICKER_API_KEY` / `GOOGLE_CLOUD_PROJECT_NUMBER` | `false` / — / — / — | Server-side import of a recording from Google Drive (see **Upload Flow**). The three ids are public by design and reach the browser through `GET /api/uploads/limits` (`googleDrive`); turning it on also adds Google's sign-in and Picker origins to the CSP |
 | `GOOGLE_DRIVE_OAUTH_SCOPE` / `GOOGLE_DRIVE_API_KEY` | `drive.readonly` / — | The scope the browser asks for (`drive.readonly` lists a pasted folder but is a Google *restricted* scope; `drive.file` reaches picked files only), and an optional server key for "anyone with the link" files |
-| `GCS_BUCKET` | — | Required when `STORAGE_BACKEND=gcs`; the factory refuses to start without it |
+| `GCS_BUCKET` | — | Required when `STORAGE_BACKEND=gcs`; the factory refuses to start without it. That backend also adds `https://storage.googleapis.com` to the CSP's `connect-src`, `media-src` and `img-src` |
 | `GCS_UPLOAD_ORIGIN` | — | Origin allowed to PUT at the resumable session URI (browser CORS) |
 | `GCS_CACHE_ROOT` | `storage/cache/objects` | Worker-local cache of materialised bucket objects |
 | `GCS_SIGNED_URL_TTL_SECONDS` | `3600` | Lifetime of V4 signed playback URLs |

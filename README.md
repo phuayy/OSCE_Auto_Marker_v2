@@ -470,7 +470,7 @@ for the providers actually named.
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /api/auth/login` · `/logout` · `GET /me` · `GET /stream-ticket` · `POST /password` | Auth (username or email); stream tickets keep the bearer token out of SSE/media URLs; change your own password |
-| `GET /api/auth/invitations/{token}` · `POST .../accept` · `POST /api/auth/password-reset/request` · `GET /api/auth/password-reset/{token}` · `POST .../confirm` | The emailed-link flows, reachable without a session; single-use, expiring tokens, per-IP throttled |
+| `POST /api/auth/invitations/describe` · `POST .../accept` · `POST /api/auth/password-reset/request` · `POST /api/auth/password-reset/describe` · `POST .../confirm` | The emailed-link flows, reachable without a session; the token travels in the JSON body (never the path, which access logs keep); single-use, expiring tokens, per-IP throttled |
 | `GET/POST /api/admin/users` · `PATCH/DELETE .../{id}` · `POST .../{id}/resend-invite` · `/disable` · `/enable` · `/send-password-reset` | Account administration — administrators only (403 for a marker) |
 | `POST /api/uploads/initiate` → `PUT .../parts/{n}` → `POST .../complete` | Chunked resumable upload (video + case study); `local` or `gcs` transport |
 | `GET /api/sessions` · `GET /api/sessions/{id}` | Session list / detail (includes `pipeline.steps` for progress) |

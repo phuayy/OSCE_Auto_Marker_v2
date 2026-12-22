@@ -13,6 +13,7 @@ from app.schemas.auth import (
 )
 from app.schemas.users import (
     AcceptInvitationRequest,
+    ActionTokenRequest,
     ChangePasswordRequest,
     PasswordResetConfirmRequest,
     PasswordResetRequest,
@@ -121,10 +122,16 @@ async def change_password(
 
 # --- emailed links ----------------------------------------------------------------
 #
-# Reachable without a session (see OPEN_API_PREFIXES): the person following an
+# Reachable without a session (see OPEN_ACTION_TOKEN_PATHS): the person following an
 # invitation has no account yet, and the one resetting a password has lost the
-# way into theirs. The token in the URL is the credential, and a per-IP throttle
-# stands in front of every one of these.
+# way into theirs. The token is the credential, and a per-IP throttle stands in
+# front of every one of these.
+#
+# The token travels in the JSON body, never in the path: a path is written
+# verbatim to uvicorn's access log and to any reverse proxy's, and a live
+# invitation there is an account anyone reading the log could claim. The
+# emailed link keeps it in the URL fragment (#/accept-invite/<token>), which
+# a browser never sends; the screen reads it from there and posts it.
 
 
 def _throttle(request: Request, container: AppContainer) -> None:
@@ -138,21 +145,20 @@ def _throttle(request: Request, container: AppContainer) -> None:
     )
 
 
-@router.get("/invitations/{token}")
+@router.post("/invitations/describe")
 async def describe_invitation(
-    token: str, request: Request, container: AppContainer = Depends(get_container)
+    payload: ActionTokenRequest, request: Request, container: AppContainer = Depends(get_container)
 ) -> dict[str, object]:
     """Whose invitation this is and whether it still works — what the screen
     shows before asking for a password. Always 200: an unusable link is an
     answer, not an error."""
     _throttle(request, container)
-    description = await container.user_admin.describe_token(token, ActionTokenPurpose.INVITE)
+    description = await container.user_admin.describe_token(payload.token, ActionTokenPurpose.INVITE)
     return description.to_public()
 
 
-@router.post("/invitations/{token}/accept")
+@router.post("/invitations/accept")
 async def accept_invitation(
-    token: str,
     payload: AcceptInvitationRequest,
     request: Request,
     container: AppContainer = Depends(get_container),
@@ -162,7 +168,7 @@ async def accept_invitation(
     the password they chose actually works."""
     _throttle(request, container)
     user = await container.user_admin.accept_invitation(
-        token, password=payload.password, display_name=payload.displayName
+        payload.token, password=payload.password, display_name=payload.displayName
     )
     return {"ok": True, "username": user["username"], "email": user["email"]}
 
@@ -185,22 +191,21 @@ async def request_password_reset(
     return {"ok": True, "message": "If that account exists, an email with a reset link is on its way."}
 
 
-@router.get("/password-reset/{token}")
+@router.post("/password-reset/describe")
 async def describe_password_reset(
-    token: str, request: Request, container: AppContainer = Depends(get_container)
+    payload: ActionTokenRequest, request: Request, container: AppContainer = Depends(get_container)
 ) -> dict[str, object]:
     _throttle(request, container)
-    description = await container.user_admin.describe_token(token, ActionTokenPurpose.PASSWORD_RESET)
+    description = await container.user_admin.describe_token(payload.token, ActionTokenPurpose.PASSWORD_RESET)
     return description.to_public()
 
 
-@router.post("/password-reset/{token}/confirm")
+@router.post("/password-reset/confirm")
 async def confirm_password_reset(
-    token: str,
     payload: PasswordResetConfirmRequest,
     request: Request,
     container: AppContainer = Depends(get_container),
 ) -> dict[str, object]:
     _throttle(request, container)
-    user = await container.user_admin.reset_password(token, password=payload.password)
+    user = await container.user_admin.reset_password(payload.token, password=payload.password)
     return {"ok": True, "username": user["username"]}
