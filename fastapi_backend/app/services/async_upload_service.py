@@ -391,6 +391,7 @@ class AsyncUploadService:
         self, upload_id: str, file_id: str, drive_file_id: str, access_token: str | None, complete: bool
     ) -> None:
         drive = self._require_drive()
+        upload: dict[str, Any] | None = None
         try:
             upload = await self.repository.read(upload_id)
             record = find_upload_file(upload, file_id)
@@ -420,7 +421,7 @@ class AsyncUploadService:
             if not isinstance(error, AppError):
                 logger.exception("Drive import failed: upload=%s file=%s", upload_id, file_id)
             await self._finish_import(upload_id, file_id, DriveImportStatus.FAILED, message)
-            await self._discard_if_abandoned(upload_id)
+            await self._discard_if_abandoned(upload_id, upload)
         finally:
             self._imports.pop((upload_id, file_id), None)
 
@@ -440,13 +441,20 @@ class AsyncUploadService:
         except Exception:
             logger.warning("Could not record the end of a Drive import: %s", upload_id, exc_info=True)
 
-    async def _discard_if_abandoned(self, upload_id: str) -> None:
-        """An import stopped by an abort may have written one more part after
-        the abort cleared staging; clear it again."""
+    async def _discard_if_abandoned(self, upload_id: str, started_as: dict[str, Any] | None) -> None:
+        """An import stopped by an abort, or by the deletion of its session, may
+        have written one more part (or, on GCS, finalised the object) after
+        staging was cleared; clear it again. A deleted session took the upload
+        row with it, so the copy read when the import started names the files."""
         try:
-            upload = await self.repository.read(upload_id)
+            try:
+                upload = await self.repository.read(upload_id)
+            except FileNotFoundError:
+                if started_as is not None:
+                    await self._abort_upload_objects(started_as)
+                return
             if upload.get("status") in {UploadStatus.ABORTED, UploadStatus.EXPIRED}:
-                await self.storage.abort_upload(upload)
+                await self._abort_upload_objects(upload)
         except Exception:
             logger.warning("Could not clean up after a stopped Drive import: %s", upload_id, exc_info=True)
 
@@ -591,6 +599,7 @@ class AsyncUploadService:
         # _discard_committed_objects), so a rejected upload leaves nothing the
         # media mount could serve or the bucket keep.
         owned_refs: dict[str, dict[str, Any]] = {}
+        upload: dict[str, Any] | None = None
         try:
             upload = await self.repository.read(upload_id)
             session_id = str(upload["sessionId"])
@@ -650,7 +659,80 @@ class AsyncUploadService:
                 await self.jobs.start_job(job)
 
         except Exception as error:
-            await self._assembly_failed(upload_id, session_id, error, owned_refs=list(owned_refs.values()))
+            # The session was deleted while this ran, and its upload row with
+            # it: nothing can retry or abort this upload any more, so what this
+            # run committed would stay in storage with nothing naming it.
+            if await self._upload_record_gone(upload_id):
+                await self._discard_orphaned_assembly(upload_id, upload, list(owned_refs.values()))
+                return
+            try:
+                await self._assembly_failed(upload_id, session_id, error, owned_refs=list(owned_refs.values()))
+            except FileNotFoundError:
+                if not await self._upload_record_gone(upload_id):
+                    raise
+                await self._discard_orphaned_assembly(upload_id, upload, list(owned_refs.values()))
+
+    async def _upload_record_gone(self, upload_id: str) -> bool:
+        try:
+            await self.repository.read(upload_id)
+        except FileNotFoundError:
+            return True
+        except Exception:
+            return False
+        return False
+
+    async def _discard_orphaned_assembly(
+        self, upload_id: str, upload: dict[str, Any] | None, owned_refs: list[dict[str, Any]],
+    ) -> None:
+        """Clean up after an assembly whose session (and so upload row) was
+        deleted under it: the objects it committed, and whatever else of the
+        upload is left (staging; on GCS the direct-upload objects). A case
+        study already registered as a rubric asset is shared and stays."""
+        logger.info("Upload %s was deleted with its session during assembly; discarding its objects.", upload_id)
+        await self._discard_committed_objects(upload_id, owned_refs)
+        if upload is not None:
+            await self.discard_deleted_upload(upload)
+
+    async def uncommitted_uploads(self, session_id: str) -> list[dict[str, Any]]:
+        """The session's uploads that never committed. Their objects are named
+        by the upload record alone (the session document has no storage ref
+        yet), so a delete reads them before the row, and the record with it, goes."""
+        return [
+            upload for upload in await self.repository.read_for_session(session_id)
+            if upload.get("status") != UploadStatus.COMMITTED
+        ]
+
+    async def discard_deleted_upload(self, upload: dict[str, Any]) -> None:
+        """Remove what an upload of a deleted session left in storage. Best effort."""
+        try:
+            await self._abort_upload_objects(upload)
+        except Exception:
+            logger.warning("Could not clean up deleted upload %s; it needs manual cleanup.",
+                           upload.get("id"), exc_info=True)
+
+    async def _without_shared_objects(self, upload: dict[str, Any]) -> dict[str, Any]:
+        """The upload, naming only the files that are still its own to delete.
+
+        A case study registered as a rubric asset is shared from that moment:
+        later uploads of the same PDF are deduplicated onto its object, so an
+        upload that fails after the registration (and is then aborted, or
+        expires) must not delete it with the rest."""
+        # Judged by the file's own key, the one ``abort_upload`` deletes. A
+        # deduplicated case study's ``storageRef`` names the asset's key
+        # instead; that object is never this upload's, and its own redundant
+        # copy at its own key is still its to discard.
+        files = list(upload.get("files") or [])
+        shared = await self.rubric_assets.registered_storage_keys(
+            str(record.get("key") or "") for record in files
+        )
+        if not shared:
+            return upload
+        kept = [record for record in files if str(record.get("key") or "") not in shared]
+        return {**upload, "files": kept}
+
+    async def _abort_upload_objects(self, upload: dict[str, Any]) -> None:
+        """``storage.abort_upload`` for every file that is still this upload's."""
+        await self.storage.abort_upload(await self._without_shared_objects(upload))
 
     async def _commit_assembled(
         self, upload: dict[str, Any], should_process: bool,
@@ -765,7 +847,17 @@ class AsyncUploadService:
         cleanup that cannot finish is logged and never replaces the error that
         got us here.
         """
+        try:
+            shared = await self.rubric_assets.registered_storage_keys(str(ref.get("key") or "") for ref in refs)
+        except Exception:
+            # Unknown is treated as shared: a leaked object is recoverable, a
+            # deleted rubric asset is not.
+            logger.warning("Could not tell which objects of failed upload %s are shared; keeping them.",
+                           upload_id, exc_info=True)
+            return
         for ref in refs:
+            if str(ref.get("key") or "") in shared:
+                continue
             try:
                 await self.storage.delete_committed_object(ref)
             except Exception:
@@ -834,7 +926,7 @@ class AsyncUploadService:
         upload = await self.repository.read(upload_id)
         if upload.get("status") in {UploadStatus.COMMITTED, UploadStatus.ASSEMBLING}:
             raise AppError("Committed source uploads cannot be aborted.", status_code=409)
-        await self.storage.abort_upload(upload)
+        await self._abort_upload_objects(upload)
         upload["status"] = UploadStatus.ABORTED
         upload["abortedAt"] = utc_now_iso()
         await self.repository.write(upload)
@@ -1053,7 +1145,7 @@ class AsyncUploadService:
                 await self.repository.delete_expired(upload_id)
                 return 1
             if upload.get("status") in {UploadStatus.ABORTED, UploadStatus.EXPIRED}:
-                await self.storage.abort_upload(upload)
+                await self._abort_upload_objects(upload)
                 await self.repository.delete_expired(upload_id)
                 return 1
             if str(upload.get("status")) not in self._RECOVERABLE_UPLOAD_STATES:
@@ -1063,7 +1155,7 @@ class AsyncUploadService:
             # 1. Delete raw part files first — reclaiming bytes is the primary goal
             #    and must not be blocked by a later record/session write failing.
             try:
-                await self.storage.abort_upload(upload)
+                await self._abort_upload_objects(upload)
             except Exception as exc:  # noqa: BLE001
                 logger.error("Expired-upload sweep: could not delete parts for %s — %s", upload_id, exc)
                 raise

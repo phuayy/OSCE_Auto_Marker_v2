@@ -163,6 +163,8 @@ class SessionMaintenanceService:
         # skipped, the same way a caller with no storage backend configured
         # would see it.
         self.storage = storage
+        # The upload service, attached by the container (it is built later).
+        self.uploads: Any | None = None
 
     async def delete_session(self, session_id: str) -> dict[str, Any]:
         """Delete a session and every child clip-assessment session, wiping all
@@ -219,14 +221,29 @@ class SessionMaintenanceService:
             "delete source video row", session_id, self.videos.delete_for_session(session_id),
             failure_message=delete_failure_message, stage="session_delete",
         )
+        # Read while the upload row still exists: it goes with the session row.
+        uploads = await self.uploads.uncommitted_uploads(session_id) if self.uploads else []
+        deleted: dict[str, Any] = {}
+
+        async def delete_row() -> None:
+            document = await self.sessions.repository.delete(session_id)
+            if isinstance(document, dict):
+                deleted.update(document)
+
         await self._required(
-            "delete session row", session_id, self.sessions.repository.delete(session_id),
+            "delete session row", session_id, delete_row(),
             failure_message=delete_failure_message, stage="session_delete",
         )
 
+        # The document as the delete removed it: an upload assembling while
+        # this ran may have committed the session's video after ``session``
+        # was read, and only this copy names it.
+        session = deleted or session
         if session is not None:
             self._delete_artifacts(session)
             await self._best_effort_delete_committed_video(session)
+        for upload in uploads:
+            await self.uploads.discard_deleted_upload(upload)
 
     # ------------------------------------------------------------------
     # Video retention

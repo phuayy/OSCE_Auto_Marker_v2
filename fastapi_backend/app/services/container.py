@@ -523,6 +523,8 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         ),
         rubrics=rubrics,
     )
+    # A deleted session's unfinished upload is this service's to discard.
+    session_maintenance.uploads = async_uploads
     activity = ActivityTracker()
     boot_stage = BootStageReporter(active_settings.boot_stage_reporting)
     idle_shutdown = IdleShutdownService(

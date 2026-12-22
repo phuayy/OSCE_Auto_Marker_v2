@@ -735,13 +735,22 @@ class SessionRepository:
             )
         return children
 
-    async def delete(self, session_id: str) -> bool:
+    async def delete(self, session_id: str) -> dict[str, Any] | None:
+        """Delete the row; answer the document as it was when deleted (None
+        when there was no row). The caller cleans up from this copy, not from
+        one it read earlier: an upload's assembly can commit the session's
+        files between that read and this delete, and only the document the
+        delete removed names them."""
         async with self.database.transaction() as db_session:
-            record = await db_session.get(SessionRecord, session_id)
+            await self.database.ensure_write_locked(db_session)
+            record = await db_session.scalar(
+                select(SessionRecord).where(SessionRecord.id == session_id).with_for_update()
+            )
             if record is None:
-                return False
+                return None
+            deleted = _record_to_dict(record)
             await db_session.delete(record)
-        return True
+        return deleted
 
     async def write_entry(self, entry: SessionEntry) -> None:
         await self.write(entry.session)

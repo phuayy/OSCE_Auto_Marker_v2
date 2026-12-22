@@ -107,6 +107,11 @@ class UploadRepository:
                 db.add(UploadRecord(id=str(upload["id"]), **values))
         upload[_VERSION] = now.isoformat()
 
+    async def read_for_session(self, session_id: str) -> list[dict[str, Any]]:
+        async with self.database.session() as db:
+            statement = select(UploadRecord).where(UploadRecord.session_id == session_id)
+            return [_payload(row) for row in await db.scalars(statement)]
+
     async def read_all(self, *, expired: bool = False) -> list[dict[str, Any]]:
         statement = select(UploadRecord)
         if expired:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from app.repositories.rubric_asset_repository import RubricAssetRegistration, RubricAssetRepository
 
@@ -41,6 +41,9 @@ class RubricAssetService:
             canonical_ref["etag"] = asset["contentSha256"]
             canonical_ref["key"] = asset.get("storageKey")
         return canonical_ref, asset, registration.is_duplicate
+
+    async def registered_storage_keys(self, keys: Iterable[str]) -> set[str]:
+        return await self.repository.registered_storage_keys(keys)
 
     async def register_communication_rubric(
         self,
