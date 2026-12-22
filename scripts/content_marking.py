@@ -20,10 +20,13 @@ from typing import Any
 
 from rubric_section import affirmed_flags
 from llm_bootstrap import (
+    SheetCheck,
+    evidence_timestamp_range_issue,
     match_criteria_answers,
     normalize_timestamp,
     read_generic_text,
     read_json_transcript_text,
+    unusable_sheet_reasons,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -471,16 +474,62 @@ def compute_scoring_summary(criteria: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+# The reason the validator writes for a criterion it had to fill in itself.
+PLACEHOLDER_REASON = "No explicit evidence provided."
+
+
 def validate_output(
     payload: dict[str, Any],
     rubric_criteria: list[dict[str, Any]],
+    *,
+    transcript_end: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
+    """The sheet and every issue the repair prompt lists; see ``check_output``."""
+    check = check_output(payload, rubric_criteria, transcript_end=transcript_end)
+    return check.payload, check.issues
+
+
+def check_output(
+    payload: dict[str, Any],
+    rubric_criteria: list[dict[str, Any]],
+    *,
+    transcript_end: float | None = None,
+) -> SheetCheck:
+    """Validate a content reply against the rubric.
+
+    Every problem is an issue for the repair loop. Only some of them stop the
+    sheet being written once the repairs are spent (``SheetCheck.fatal``): no
+    criteria at all, most criteria left to the validator, no evidence of the
+    model's own, a **critical** criterion with no usable verdict — the
+    validator's placeholder "No" there would fail the student on its own — or
+    placeholders that together decide the pass/fail. A
+    non-critical criterion still unanswered is written as "No" and the issue
+    goes to ``warnings``, as do feedback-style complaints, a missing reason,
+    and an evidence timestamp the recording never reached (``transcript_end``,
+    the transcript's last moment; the timestamp is replaced by the 00:00:00
+    placeholder).
+    """
     issues: list[str] = []
+    fatal: list[str] = []
+    defaulted: list[str] = []
+    # Positions in ``normalized_criteria`` the validator filled in itself.
+    defaulted_at: set[int] = set()
 
     criteria = payload.get("criteria")
     if not isinstance(criteria, list) or not criteria:
         issues.append("Field 'criteria' must be a non-empty array.")
         criteria = []
+
+    def checked_timestamp(index: int, source: dict[str, Any]) -> str:
+        normalized = normalize_timestamp(source.get("timestamp") or source.get("evidence_timestamp"))
+        if normalized is None:
+            issues.append(f"criteria[{index}] missing or invalid timestamp (expected HH:MM:SS).")
+            return "00:00:00"
+        range_issue = evidence_timestamp_range_issue(f"criteria[{index}] timestamp", normalized, transcript_end)
+        if range_issue:
+            issues.append(range_issue)
+            return "00:00:00"
+        return normalized
 
     normalized_criteria: list[dict[str, Any]] = []
     if rubric_criteria:
@@ -499,44 +548,42 @@ def validate_output(
         issues.extend(match_issues)
 
         for (index, label), expected_item, source_item in zip(expected, rubric_criteria, matched, strict=True):
-            if source_item is None:
-                # Unanswered or ambiguous: the issue above already says so and
+            is_critical = bool(expected_item.get("is_critical"))
+            normalized_value = None if source_item is None else normalize_yes_no(source_item.get("value"))
+            if source_item is not None and normalized_value is None:
+                issues.append(f"criteria[{index}] value must be exactly Yes or No.")
+            if normalized_value is None:
+                # Unanswered, ambiguous or no verdict: the issue says so and
                 # drives the repair; the placeholder credits nothing.
+                defaulted.append(label)
+                defaulted_at.add(len(normalized_criteria))
+                if is_critical:
+                    fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
+            if source_item is None:
                 normalized_criteria.append(
                     {
                         "id": index,
                         "label": label,
-                        "is_critical": bool(expected_item.get("is_critical")),
+                        "is_critical": is_critical,
                         "value": "No",
                         "timestamp": "00:00:00",
-                        "reason": "No explicit evidence provided.",
+                        "reason": PLACEHOLDER_REASON,
                     }
                 )
                 continue
 
-            normalized_value = normalize_yes_no(source_item.get("value"))
-            if normalized_value is None:
-                issues.append(f"criteria[{index}] value must be exactly Yes or No.")
-                normalized_value = "No"
-
             reason = str(source_item.get("reason", "")).strip()
             if not reason:
                 issues.append(f"criteria[{index}] missing reason.")
-                reason = "No explicit evidence provided."
-
-            timestamp_raw = source_item.get("timestamp") or source_item.get("evidence_timestamp")
-            normalized_timestamp = normalize_timestamp(timestamp_raw)
-            if normalized_timestamp is None:
-                issues.append(f"criteria[{index}] missing or invalid timestamp (expected HH:MM:SS).")
-                normalized_timestamp = "00:00:00"
+                reason = PLACEHOLDER_REASON
 
             normalized_criteria.append(
                 {
                     "id": index,
                     "label": label,
-                    "is_critical": bool(expected_item.get("is_critical")),
-                    "value": normalized_value,
-                    "timestamp": normalized_timestamp,
+                    "is_critical": is_critical,
+                    "value": normalized_value or "No",
+                    "timestamp": checked_timestamp(index, source_item),
                     "reason": reason,
                 }
             )
@@ -554,27 +601,25 @@ def validate_output(
             normalized_value = normalize_yes_no(item.get("value"))
             if normalized_value is None:
                 issues.append(f"criteria[{index}] value must be exactly Yes or No.")
+                defaulted.append(label)
+                defaulted_at.add(len(normalized_criteria))
                 normalized_value = "No"
 
             normalized_is_critical = normalize_is_critical(item.get("is_critical"))
+            if normalized_is_critical and len(normalized_criteria) in defaulted_at:
+                fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
 
             reason = str(item.get("reason", "")).strip()
             if not reason:
                 issues.append(f"criteria[{index}] missing reason.")
-                reason = "No explicit evidence provided."
-
-            timestamp_raw = item.get("timestamp") or item.get("evidence_timestamp")
-            normalized_timestamp = normalize_timestamp(timestamp_raw)
-            if normalized_timestamp is None:
-                issues.append(f"criteria[{index}] missing or invalid timestamp (expected HH:MM:SS).")
-                normalized_timestamp = "00:00:00"
+                reason = PLACEHOLDER_REASON
 
             normalized_criteria.append(
                 {
                     "label": label,
                     "is_critical": normalized_is_critical,
                     "value": normalized_value,
-                    "timestamp": normalized_timestamp,
+                    "timestamp": checked_timestamp(index, item),
                     "reason": reason,
                 }
             )
@@ -610,7 +655,32 @@ def validate_output(
         issues.append("Field 'overall_summary' must be a non-empty string.")
         normalized_payload["overall_summary"] = "Summary unavailable."
 
-    return normalized_payload, issues
+    has_real_evidence = any(item["reason"] != PLACEHOLDER_REASON for item in normalized_criteria)
+    fatal = [
+        *unusable_sheet_reasons(
+            total=len(normalized_criteria), defaulted=defaulted, has_real_evidence=has_real_evidence
+        ),
+        *fatal,
+    ]
+    if defaulted_at and not fatal and _placeholders_decide_verdict(normalized_criteria, defaulted_at):
+        fatal.append(
+            f"The {len(defaulted_at)} criteria with no usable answer decide the pass/fail verdict."
+        )
+    return SheetCheck(normalized_payload, issues, fatal)
+
+
+def _placeholders_decide_verdict(criteria: list[dict[str, Any]], defaulted_at: set[int]) -> bool:
+    """True when the validator's placeholder "No"s are what make the sheet fail.
+
+    The placeholder is written as a mark the examiner cannot tell from the
+    model's, so it may stand only where it changes nothing that matters: the
+    same sheet with every placeholder answered Yes must reach the same verdict.
+    """
+    favourable = [
+        {**item, "value": "Yes"} if position in defaulted_at else item
+        for position, item in enumerate(criteria)
+    ]
+    return compute_scoring_summary(criteria)["pass_fail"] != compute_scoring_summary(favourable)["pass_fail"]
 
 
 # Extracted so the wording can only ever exist once (matches
@@ -755,6 +825,8 @@ def build_adjudication_messages(session_id: str, disputes: list[dict[str, Any]])
 def validate_adjudication_output(
     payload: dict[str, Any],
     disputes: list[dict[str, Any]],
+    *,
+    transcript_end: float | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[str]]:
     """Check the adjudicator's reply against the disputes it was asked about.
 
@@ -807,6 +879,13 @@ def validate_adjudication_output(
         if timestamp is None:
             issues.append(f"resolutions[{index}] missing or invalid timestamp (expected HH:MM:SS).")
             timestamp = "00:00:00"
+        else:
+            range_issue = evidence_timestamp_range_issue(
+                f"resolutions[{index}] timestamp", timestamp, transcript_end
+            )
+            if range_issue:
+                issues.append(range_issue)
+                timestamp = "00:00:00"
         sided_raw = str(item.get("sided_with") or "").strip().upper()
         sided_with = sided_raw if sided_raw in letters else None
         if sided_raw and sided_with is None and sided_raw.lower() != SIDED_WITH_NEITHER:

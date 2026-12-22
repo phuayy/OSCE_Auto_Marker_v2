@@ -153,7 +153,7 @@ def test_the_assessor_marks_with_the_shared_prompt_and_validator(monkeypatch) ->
     shared = runpy.run_path(str(SCRIPTS / "content_marking.py"))
 
     for name in (
-        "build_system_prompt", "build_user_prompt", "validate_output",
+        "build_system_prompt", "build_user_prompt", "check_output",
         "compute_scoring_summary", "build_follow_up_messages",
     ):
         assert assessor[name].__module__ == "content_marking", f"{name} is defined locally in the assessor again"

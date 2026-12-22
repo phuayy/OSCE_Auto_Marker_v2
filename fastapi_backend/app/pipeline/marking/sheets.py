@@ -25,6 +25,20 @@ from app.pipeline.marking.reconciliation import (
 )
 
 
+def _summary_count(summary: Mapping[str, Any], key: str) -> int | None:
+    """A count the scoring summary records, or ``None`` when it records none.
+
+    Zero is a count: a rubric with no critical criterion has
+    ``critical_total == 0``, and reading that as "absent" (``value or -1``) made
+    every such sheet look malformed, so panel marking failed and single mode
+    never reused a sheet. A bool is not a count, though ``int`` would take one.
+    """
+    value = summary.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value) if float(value).is_integer() else None
+
+
 def sheet_needs_refresh(payload: Any) -> bool:
     """True when a content sheet is missing, malformed or from an older schema.
 
@@ -51,9 +65,9 @@ def sheet_needs_refresh(payload: Any) -> bool:
     if not isinstance(summary, dict) or not summary.get("pass_fail"):
         return True
     critical_count = len([item for item in criteria if item.get("is_critical") is True])
-    if int(summary.get("total_criteria") or -1) != len(criteria):
+    if _summary_count(summary, "total_criteria") != len(criteria):
         return True
-    if int(summary.get("critical_total") or -1) != critical_count:
+    if _summary_count(summary, "critical_total") != critical_count:
         return True
     if str(payload.get("rubric_file") or "") != "embedded_in_case_study_pdf":
         return True

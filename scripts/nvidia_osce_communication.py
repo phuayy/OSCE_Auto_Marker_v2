@@ -25,15 +25,19 @@ from env_loader import load_env_file
 from llm_bootstrap import (
     ReasoningPolicy,
     RequestMode,
+    SheetCheck,
     build_router_from_env,
     clip_text,
     describe_routing,
+    evidence_timestamp_range_issue,
     match_criteria_answers,
     normalize_timestamp,
     read_bool_env,
     read_generic_text,
     read_int_env,
     safe_extract_payload,
+    transcript_end_seconds,
+    unusable_sheet_reasons,
     write_text_atomic,
 )
 from llm_bootstrap import (
@@ -527,11 +531,40 @@ Transcript content (timestamps included):
 """.strip()
 
 
+# The evidence the validator writes for a criterion it had to fill in itself.
+PLACEHOLDER_EVIDENCE = "Insufficient evidence provided."
+
+
 def validate_output(
     payload: dict[str, Any],
     rubric: dict[str, Any],
+    *,
+    transcript_end: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
+    """The sheet and every issue the repair prompt lists; see ``check_output``."""
+    check = check_output(payload, rubric, transcript_end=transcript_end)
+    return check.payload, check.issues
+
+
+def check_output(
+    payload: dict[str, Any],
+    rubric: dict[str, Any],
+    *,
+    transcript_end: float | None = None,
+) -> SheetCheck:
+    """Validate a communication reply against the rubric.
+
+    Every problem is an issue for the repair loop; ``SheetCheck.fatal`` holds
+    the ones that stop the sheet being written once the repairs are spent (no
+    criteria, most criteria left to the validator, no evidence of the model's
+    own, or placeholders that decide the pass/fail). A criterion still unanswered is written as "None" and its issue goes
+    to ``warnings``, as does an evidence timestamp past ``transcript_end``
+    (replaced by the 00:00:00 placeholder).
+    """
     issues: list[str] = []
+    defaulted: list[str] = []
+    # Positions in ``normalized_criteria`` the validator filled in itself.
+    defaulted_at: set[int] = set()
 
     rubric_criteria = rubric.get("criteria", [])
     expected_count = len(rubric_criteria)
@@ -571,29 +604,39 @@ def validate_output(
         source_item = (
             {
                 "score_label": "None",
-                "evidence": "Insufficient evidence provided.",
+                "evidence": PLACEHOLDER_EVIDENCE,
                 "timestamp": "00:00:00",
             }
             if matched_item is None
             else matched_item
         )
+        if matched_item is None:
+            defaulted.append(label)
+            defaulted_at.add(len(normalized_criteria))
 
         score_label = normalize_score_label(source_item.get("score_label"))
         if score_label is None:
             issues.append(
                 f"criteria[{index}].score_label must be one of {ALLOWED_SCORE_LABELS}."
             )
+            defaulted.append(label)
+            defaulted_at.add(len(normalized_criteria))
             score_label = "None"
 
         evidence = str(source_item.get("evidence", "")).strip()
         if not evidence:
             issues.append(f"criteria[{index}].evidence must contain a sentence.")
-            evidence = "Insufficient evidence provided."
+            evidence = PLACEHOLDER_EVIDENCE
 
         timestamp = normalize_timestamp(source_item.get("timestamp") or source_item.get("evidence_timestamp"))
         if timestamp is None:
             issues.append(f"criteria[{index}].timestamp must be a valid HH:MM:SS string.")
             timestamp = "00:00:00"
+        else:
+            range_issue = evidence_timestamp_range_issue(f"criteria[{index}].timestamp", timestamp, transcript_end)
+            if range_issue:
+                issues.append(range_issue)
+                timestamp = "00:00:00"
 
         indicators_observed = source_item.get("indicators_observed")
         if not isinstance(indicators_observed, list):
@@ -652,7 +695,27 @@ def validate_output(
     if rubric.get("rubric_revision"):
         normalized_payload["rubric_revision"] = str(rubric["rubric_revision"])
 
-    return normalized_payload, issues
+    fatal = unusable_sheet_reasons(
+        total=len(normalized_criteria),
+        defaulted=defaulted,
+        has_real_evidence=any(item["evidence"] != PLACEHOLDER_EVIDENCE for item in normalized_criteria),
+    )
+    if defaulted_at and not fatal:
+        # The placeholder "None" reads as the model's mark, so it may stand
+        # only where it cannot decide the verdict: with every placeholder
+        # answered "All" the sheet must still pass or fail as written.
+        favourable = [
+            {**item, "score_label": "All", "points": points_for_label(scale, "All")}
+            if position in defaulted_at
+            else item
+            for position, item in enumerate(normalized_criteria)
+        ]
+        best = compute_scoring_summary(favourable, max_score, pass_threshold)["pass_fail"]
+        if best != summary["pass_fail"]:
+            fatal.append(
+                f"The {len(defaulted_at)} criteria with no usable answer decide the pass/fail verdict."
+            )
+    return SheetCheck(normalized_payload, issues, fatal)
 
 
 def build_repair_prompt(issues: list[str], raw_output: str, expected_count: int) -> str:
@@ -694,6 +757,8 @@ def main() -> int:
     communication_criteria_expected = len(rubric.get("criteria", []))
 
     transcript_text = clip_text(read_json_transcript_text(transcript_path), MAX_TRANSCRIPT_CHARS, "transcript")
+    # Evidence must be cited inside the recording; see check_output.
+    transcript_end = transcript_end_seconds(transcript_path)
 
     audio_prof_text = "[audio_professionalism_unavailable]"
     audio_prof_payload: dict[str, Any] | None = None
@@ -725,34 +790,19 @@ def main() -> int:
     ]
 
 
-    def is_useful_communication_payload(candidate: dict[str, Any], remaining_issues: list[str]) -> bool:
-        """The validator falls back to score_label='None', evidence='Insufficient
-        evidence provided.', timestamp='00:00:00' when the model returns
-        nothing. We refuse to silently ship that as a real result.
-        """
-        if remaining_issues:
-            return False
-        criteria_list = candidate.get("criteria") or []
-        if not isinstance(criteria_list, list) or not criteria_list:
-            return False
-        fallback_evidence = "Insufficient evidence provided."
-        any_useful = False
-        for criterion in criteria_list:
-            if not isinstance(criterion, dict):
-                continue
-            evidence = str(criterion.get("evidence", "")).strip()
-            if evidence and evidence != fallback_evidence:
-                any_useful = True
-                break
-        return any_useful
+    def check_reply(content: str) -> tuple[dict[str, Any], list[str], list[str]]:
+        """Validate one model reply: the sheet, the repair issues, and the
+        fatal subset that forbids writing it (see ``check_output``)."""
+        payload, parse_error = safe_extract_payload(content)
+        check = check_output(payload, rubric, transcript_end=transcript_end)
+        if parse_error:
+            return check.payload, [parse_error, *check.issues], [parse_error, *check.fatal]
+        return check.payload, check.issues, check.fatal
 
     first_message = create_completion(
         router, base_messages, expected_items=communication_criteria_expected
     )
-    first_payload, parse_error = safe_extract_payload(first_message.content or "")
-    normalized_payload, issues = validate_output(first_payload, rubric)
-    if parse_error:
-        issues = [parse_error, *issues]
+    normalized_payload, issues, fatal = check_reply(first_message.content or "")
 
     repair_attempts = 0
     max_repair_attempts = 2
@@ -782,29 +832,29 @@ def main() -> int:
             break
 
         last_message = next_message
-        next_payload, parse_error = safe_extract_payload(next_message.content or "")
-        next_normalized, next_issues = validate_output(next_payload, rubric)
-        if parse_error:
-            next_issues = [parse_error, *next_issues]
-        normalized_payload = next_normalized
-        issues = next_issues
+        normalized_payload, issues, fatal = check_reply(next_message.content or "")
         if not issues:
             break
 
-    if issues:
-        normalized_payload["warnings"] = issues
-
-    if not is_useful_communication_payload(normalized_payload, issues):
+    # What is left after the repairs is either fatal (no sheet is written) or
+    # recorded beside the placeholder the validator used for it.
+    if fatal:
         diagnostic = (
-            "NVIDIA communication scoring returned no usable output after all retries "
-            "and two repair passes. This usually means the model truncated its response "
-            "(finish_reason=length) or returned no JSON. Investigate the model provider "
-            "for rate-limit / capacity issues."
+            "Communication scoring produced no usable output after two repair passes: "
+            + "; ".join(str(item) for item in fatal[:5])
         )
-        if issues:
-            diagnostic += " Validator issues: " + "; ".join(str(item) for item in issues[:5])
+        if any(str(item).startswith("Model JSON parse error") for item in fatal):
+            diagnostic += (
+                " The reply was not parseable JSON; the model may have truncated its response "
+                "(finish_reason=length)."
+            )
+        remaining = [item for item in issues if item not in fatal]
+        if remaining:
+            diagnostic += " Other validator issues: " + "; ".join(str(item) for item in remaining[:5])
         print(f"[nvidia_osce_communication] {diagnostic}", file=sys.stderr)
         raise RuntimeError(diagnostic)
+    if issues:
+        normalized_payload["warnings"] = issues
 
     normalized_payload["session_id"] = session_id
     normalized_payload["transcript_file"] = str(transcript_path)
