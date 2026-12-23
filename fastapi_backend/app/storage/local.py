@@ -118,9 +118,16 @@ class LocalObjectStorageService:
         mime_type: str,
         size_bytes: int,
         checksum_sha256: str | None,
+        position: int | None = None,
     ) -> PreparedUploadFile:
         safe_name = sanitize_file_name(original_name)
-        key = self._object_key(session_id=session_id, kind=kind, safe_name=safe_name)
+        key = build_object_key(
+            object_prefix=self.settings.object_prefix,
+            session_id=session_id,
+            kind=kind,
+            safe_name=safe_name,
+            position=position,
+        )
         return PreparedUploadFile(
             file_id=file_id,
             kind=kind,
@@ -401,6 +408,9 @@ class LocalObjectStorageService:
 
         return await asyncio.to_thread(_read) or None
 
+    async def cancel_transfers(self, files: list[dict[str, Any]]) -> None:
+        """Nothing to stop: ``put_part`` refuses a part of an ended upload."""
+
     async def abort_upload(self, upload: dict[str, Any]) -> None:
         upload_dir = self.settings.object_storage_staging_root / str(upload["id"])
         await asyncio.to_thread(lambda: shutil.rmtree(upload_dir, ignore_errors=True))
@@ -451,14 +461,6 @@ class LocalObjectStorageService:
     def public_url_for_key(self, key: str) -> str:
         normalized_key = key.replace("\\", "/")
         return f"/media/source/{normalized_key}"
-
-    def _object_key(self, *, session_id: str, kind: str, safe_name: str) -> str:
-        return build_object_key(
-            object_prefix=self.settings.object_prefix,
-            session_id=session_id,
-            kind=kind,
-            safe_name=safe_name,
-        )
 
     def _storage_ref(
         self,

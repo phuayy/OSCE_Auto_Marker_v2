@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.exc import StatementError
 
 from app.core.exceptions import AppError
 from app.core.json_utils import read_json_file
@@ -103,6 +104,16 @@ class UploadRepository:
                           if key not in {"id", "sessionId", "status", "files", _VERSION}},
             created_at=parse_iso(upload.get("createdAt")) or now, expires_at=expires, updated_at=now,
         )
+        try:
+            await self._write_row(upload, values)
+        except StatementError as error:
+            # Its text would quote the files, upload session URIs included, and
+            # an assembly's error text is shown on the session.
+            error.hide_parameters = True
+            raise
+        upload[_VERSION] = now.isoformat()
+
+    async def _write_row(self, upload: dict[str, Any], values: dict[str, Any]) -> None:
         async with self.database.transaction() as db:
             if upload.get(_VERSION):
                 result = await db.execute(update(UploadRecord).where(
@@ -114,7 +125,6 @@ class UploadRepository:
                 db.expire_all()
             else:
                 db.add(UploadRecord(id=str(upload["id"]), **values))
-        upload[_VERSION] = now.isoformat()
 
     async def read_for_session(self, session_id: str) -> list[dict[str, Any]]:
         async with self.database.session() as db:
@@ -133,7 +143,9 @@ class UploadRepository:
             await db.execute(delete(UploadRecord).where(
                 UploadRecord.id == upload_id, UploadRecord.expires_at < utc_now(),
                 UploadRecord.status.in_(["expired", "aborted", "committed"]),
-            ))
+                # Not matched in Python against the row the sweep just read: SQLite
+                # hands back naive datetimes, which cannot be compared with now.
+            ).execution_options(synchronize_session=False))
 
     async def migrate_legacy(self) -> int:
         if self.uploads_dir is None or not self.uploads_dir.is_dir():

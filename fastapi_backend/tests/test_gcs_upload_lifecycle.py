@@ -49,7 +49,9 @@ class FakeBlob:
         return len(self.data)
 
     def create_resumable_upload_session(self, content_type=None, size=None, origin=None) -> str:
-        return f"https://storage.example.invalid/upload/{self.name}"
+        uri = f"https://storage.example.invalid/upload/{self.name}?upload_id=secret-{len(self.bucket.sessions)}"
+        self.bucket.sessions[uri] = {"name": self.name, "state": "open"}
+        return uri
 
     def download_to_file(self, target) -> None:
         target.write(self.data)
@@ -59,6 +61,8 @@ class FakeBucket:
     def __init__(self) -> None:
         self.objects: dict[str, FakeBlob] = {}
         self.deleted: list[tuple[str, object]] = []
+        # Resumable sessions by URI: {"name", "state": open | finished | cancelled}.
+        self.sessions: dict[str, dict[str, str]] = {}
 
     def exists(self) -> bool:
         return True
@@ -75,8 +79,27 @@ class FakeBucket:
         self.deleted.append((name, if_generation_match))
         del self.objects[name]
 
-    # What the browser does with the resumable session URI.
-    def receive_direct_upload(self, name: str, data: bytes, content_type: str) -> None:
+    # What the browser does with the resumable session URI: a cancelled session
+    # takes no more bytes, and only a finished one makes an object.
+    def receive_direct_upload(self, name: str, data: bytes, content_type: str) -> bool:
+        session = next((s for s in self.sessions.values() if s["name"] == name), None)
+        if session is not None:
+            if session["state"] == "cancelled":
+                return False
+            session["state"] = "finished"
+        self.store(name, data, content_type)
+        return True
+
+    # What the storage API does with DELETE on a resumable session URI.
+    def cancel_session(self, uri: str) -> int:
+        session = self.sessions.get(uri)
+        if session is None:
+            return 404
+        if session["state"] == "open":
+            session["state"] = "cancelled"
+        return 499
+
+    def store(self, name: str, data: bytes, content_type: str) -> None:
         blob = FakeBlob(self, name)
         blob.data = data
         blob.content_type = content_type
@@ -97,6 +120,7 @@ def _gcs_container(tmp_path: Path, monkeypatch, **overrides):
     assert isinstance(container.storage, GcsObjectStorageService)
     bucket = FakeBucket()
     container.storage._bucket = bucket
+    monkeypatch.setattr(container.storage, "_delete_session_uri", bucket.cancel_session)
 
     async def _skip(*_args, **_kwargs):
         return None

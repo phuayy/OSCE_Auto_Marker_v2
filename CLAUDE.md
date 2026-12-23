@@ -815,9 +815,19 @@ must simply be resumed (`complete_file` re-verifies the bucket object).
 `release_staging` is what a *successful* commit — or the expiry sweep of a
 committed record — cleans up; `abort_upload` is only for uploads that never
 committed, because on GCS it deletes the objects by key, which after a commit
-are the session's source files. `delete_committed_object(storageRef)` removes
+are the session's source files. `cancel_transfers(files)` goes before it: on GCS it
+cancels each file's resumable session (`DELETE` on the URI kept as `files[].uploadUrl`
+on the upload record), or a browser still sending would finish the video after its
+session was deleted. It waits on Google, so it never runs under a database lock (abort
+and expiry record the end first, then cancel, then delete) and is bounded to
+`_CANCEL_BUDGET_SECONDS` per call, one call for a whole expiry sweep. A URI is dropped
+from the record once its session is closed; one that could not be closed at an abort or a
+commit stays for the expiry sweep to try once more, and the sweep deletes the record
+whether or not that works. The URI is a bearer capability: only `initiate`'s own answer
+may carry it, never `public_upload`, a log or an error text.
+`delete_committed_object(storageRef)` removes
 one committed source (GCS: generation-scoped; `NotFound` counts as done), and
-is what retention and session deletion call. A *retryable* assembly failure keeps a direct upload's committed objects (on GCS the object is the only copy, and `POST /complete` again is the documented retry); they are discarded only when the failure is final, or the failed upload is aborted or expires. A relayed upload's objects are rebuilt from the kept parts, so they are discarded on any failure. None of those cleanups deletes a case study that is already a rubric asset: assembly registers the PDF before it commits, and from then on later uploads of the same PDF are deduplicated onto that object, so an upload that fails after the registration (and is then retried, aborted or expired) must leave it. Every upload cleanup goes through `AsyncUploadService._abort_upload_objects` / `_discard_committed_objects`, which skip any key a `rubric_assets` row stores its file under (`RubricAssetRepository.registered_storage_keys`; a lookup that fails keeps the object). Deleting a session while it is `assembling` takes its upload row with it, so nothing could retry or abort that upload any more: the assembly sees the row gone, discards what it committed and the rest of the upload's objects (staging; the direct-upload objects on GCS), keeps a registered case study, and ends without an error. When the commit wins instead, the delete still finds the video: `SessionRepository.delete` locks the row and answers the document it removed, and `_delete_one` cleans up from that copy, not from the one it read before the commit landed. Cleanup is judged by each file's own `key` (the one `abort_upload` deletes): a deduplicated case study's own redundant copy is still the upload's to discard. A delete of a session whose upload has not committed discards that upload's objects itself (`AsyncUploadService.uncommitted_uploads`, read before the row and the record with it go; `discard_deleted_upload` after): on GCS a direct upload's finished objects, and those a retryable failure kept, are named by nothing else. A Drive import whose session is deleted under it discards what it wrote after the delete the same way. Session state: `waiting_for_upload -> assembling -> uploaded -> queued -> processing -> completed`.
+is what retention and session deletion call. A *retryable* assembly failure keeps a direct upload's committed objects (on GCS the object is the only copy, and `POST /complete` again is the documented retry); they are discarded only when the failure is final, or the failed upload is aborted or expires. A relayed upload's objects are rebuilt from the kept parts, so they are discarded on any failure. None of those cleanups deletes a case study that is already a rubric asset: assembly registers the PDF before it commits, and from then on later uploads of the same PDF are deduplicated onto that object, so an upload that fails after the registration (and is then retried, aborted or expired) must leave it. Every upload cleanup goes through `AsyncUploadService._abort_upload_objects` / `_discard_committed_objects`, which skip any key a `rubric_assets` row stores its file under (`RubricAssetRepository.registered_storage_keys`; a lookup that fails keeps the object). Deleting a session while it is `assembling` takes its upload row with it, so nothing could retry or abort that upload any more: the assembly sees the row gone, discards what it committed and the rest of the upload's objects (staging; the direct-upload objects on GCS), keeps a registered case study, and ends without an error. When the commit wins instead, the delete still finds the video: `SessionRepository.delete` locks the row and answers the document it removed, and `_delete_one` cleans up from that copy, not from the one it read before the commit landed. Cleanup is judged by each file's own `key` (the one `abort_upload` deletes): a deduplicated case study's own redundant copy is still the upload's to discard, and assembly deletes it once the commit points the session at the shared one (best effort: a process that stops between the commit and that delete leaves the copy behind). A delete of a session whose upload has not committed discards that upload's objects itself (`AsyncUploadService.uncommitted_uploads`, read before the row and the record with it go; `discard_deleted_upload` after): on GCS a direct upload's finished objects, and those a retryable failure kept, are named by nothing else. A Drive import whose session is deleted under it discards what it wrote after the delete the same way. Session state: `waiting_for_upload -> assembling -> uploaded -> queued -> processing -> completed`.
 
 **Importing from Google Drive.** With `GOOGLE_DRIVE_IMPORT_ENABLED`, the
 form and the batch list offer "Or import from Google Drive" (paste a file or
@@ -830,7 +840,11 @@ size and SHA-256, the browser sends only the PDF, and `POST
 parts already stored), the object key on `gcs` — and complete the upload
 itself. Everything after that is an ordinary upload. `files[].import` on the
 upload record says `running` / `succeeded` / `failed` (`DriveImportStatus`);
-startup marks a `running` one failed (`recover_interrupted_imports`). The
+startup marks a `running` one failed (`recover_interrupted_imports`). `complete`
+answers 409 while one is running (it would replace the video being committed), and
+assembly first closes the browser's own, unused GCS session for an imported file. A
+stopped import on GCS must end through `_abandon_writer`: google's `BlobWriter`
+finalises a truncated object when it is garbage collected. The
 server never fetches the pasted link: `domain/drive_reference.py` reads the id
 out of it (twin: `lib/googleDrive.js`, both pinned to
 `test/fixtures/drive_references.json`) and `services/google_drive.py` calls only
@@ -853,8 +867,9 @@ which shows one card per file (`JoinedRecordingsPanel`, ordered with move
 left / right; [lib/joinedRecordings.js](src/lib/joinedRecordings.js)) and sends
 them in that order as `files` of one `initiate` — one case study plus 1 to
 `MAX_STITCH_PARTS` videos (published as `maxStitchParts` on
-`/api/uploads/limits`), the order of the list being the join order. Two parts
-with the same (sanitised) file name are refused with 400. The session's
+`/api/uploads/limits`), the order of the list being the join order. Parts may
+share a file name: a part's object key starts with its position (`01-GX01.mp4`,
+`build_object_key(position=...)`), and users see the original names. The session's
 `files.video` stays `null` and `files.videoParts` holds the parts; assembly
 commits them and queues one **`stitch_recording`** job instead of
 `prepare_media` + the workflow's job, so nothing reads a video that does not
