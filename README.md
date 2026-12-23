@@ -348,7 +348,7 @@ Then point the app at it in `.env` and restart the API:
 DATABASE_URL=postgresql://osce_app:osce_app_dev_password@localhost:5432/osce_marker
 ```
 
-Utilities: `npm run db:check` (connectivity + table sanity), `npm run db:reset`
+Utilities: `npm run db:check` (connectivity + schema revision; never migrates), `npm run db:reset`
 (wipe app tables, keep files), `npm run db:down` (stop the container).
 
 ### 8.2 Hatchet distributed queue (API and worker as separate processes)
