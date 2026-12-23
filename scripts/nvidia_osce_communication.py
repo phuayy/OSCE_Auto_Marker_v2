@@ -35,6 +35,7 @@ from llm_bootstrap import (
     read_bool_env,
     read_generic_text,
     read_int_env,
+    request_timeout_from_env,
     safe_extract_payload,
     transcript_end_seconds,
     unusable_sheet_reasons,
@@ -110,10 +111,15 @@ COMMUNICATION_PROMPT_VERSION = "communication-scoring-v1"
 # communication marking rewards judgement about tone and empathy, where the
 # extra deliberation measurably improves the evidence quotes.
 COMMUNICATION_ENABLE_THINKING = read_bool_env("NVIDIA_COMMUNICATION_ENABLE_THINKING", True)
-COMMUNICATION_REASONING_BUDGET = read_int_env("NVIDIA_REASONING_BUDGET", 16384)
-# Far longer than the clinical scorer's: reasoning plus an OpenSMILE feature
-# dump regularly pushes a single call past ten minutes.
-REQUEST_TIMEOUT_SECONDS = read_int_env("NVIDIA_REQUEST_TIMEOUT_SECONDS", 5000)
+COMMUNICATION_REASONING_BUDGET = read_int_env(
+    "LLM_REASONING_BUDGET", read_int_env("NVIDIA_REASONING_BUDGET", 16384)
+)
+# Longer than the clinical scorer's 360 when nothing is set: reasoning plus an
+# OpenSMILE feature dump regularly pushes a single call past ten minutes, and
+# some valid replies past fifteen. 1800 s is the whole default token budget
+# (24,576) at 14 tokens a second; longer only delays the fallback when a
+# connection hangs.
+REQUEST_TIMEOUT_SECONDS = request_timeout_from_env(1800.0)
 
 
 def parse_args() -> argparse.Namespace:
@@ -742,7 +748,7 @@ def main() -> int:
     print(
         f"[nvidia_osce_communication] routing={routing_summary} reasoning="
         f"{'on' if COMMUNICATION_ENABLE_THINKING else 'off'}"
-        f" timeout_s={REQUEST_TIMEOUT_SECONDS}",
+        f" timeout_s={REQUEST_TIMEOUT_SECONDS:g}",
         file=sys.stderr,
     )
 

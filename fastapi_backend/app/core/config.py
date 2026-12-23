@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.core.env import read_bool_env, read_csv_env, read_float_env, read_int_env
+from app.core.env import read_bool_env, read_csv_env, read_float_env, read_int_env, read_seconds_env
 from app.domain.enums import PlaybackEncoder
 from app.domain.session_names import SESSION_NAME_MAX_LENGTH
 from app.pipeline.audio_filters import validate_filter_chain
@@ -1099,9 +1099,9 @@ class Settings:
                 f"PLAYBACK_ENCODER={self.playback_encoder!r} is not one of "
                 f"{', '.join(encoder.value for encoder in PlaybackEncoder)}; treated as auto."
             )
-        total_timeout = read_float_env("LLM_TOTAL_TIMEOUT_SECONDS", 0.0)
-        request_timeout = read_float_env(
-            "LLM_REQUEST_TIMEOUT_SECONDS", read_float_env("NVIDIA_REQUEST_TIMEOUT_SECONDS", 360.0)
+        total_timeout = read_seconds_env("LLM_TOTAL_TIMEOUT_SECONDS", default=0.0)
+        request_timeout = read_seconds_env(
+            "LLM_REQUEST_TIMEOUT_SECONDS", "NVIDIA_REQUEST_TIMEOUT_SECONDS", default=360.0
         )
         if 0 < total_timeout < request_timeout:
             warnings.append(

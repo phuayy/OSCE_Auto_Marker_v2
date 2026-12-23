@@ -402,7 +402,12 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
     rubric_assets = RubricAssetService(RubricAssetRepository(orm_database))
     assessments = AssessmentService(AssessmentRepository(orm_database))
     rubrics = RubricService(
-        active_settings, runner, artifacts, rubric_assets, CommunicationRubricVersionRepository(orm_database)
+        active_settings,
+        runner,
+        artifacts,
+        rubric_assets,
+        CommunicationRubricVersionRepository(orm_database),
+        auth=auth,
     )
     # One lease per process: transcription (any engine) and person detection
     # both load a model into the same card and must take turns on it.

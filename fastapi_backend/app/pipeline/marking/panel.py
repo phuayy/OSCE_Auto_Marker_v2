@@ -150,7 +150,8 @@ class PanelAdjudicatorRunner:
             self.settings.scorer_python_bin,
             args,
             "Panel adjudication",
-            env=self.marker.python_env(llm_env),
+            # It calls no model without an adjudicator, so it gets no key either.
+            env=self.settings.subprocess_env() if without_adjudicator else self.marker.python_env(llm_env),
             on_output=self.events.log_sink(session_id, log_source),
         )
         if not output_path.exists():

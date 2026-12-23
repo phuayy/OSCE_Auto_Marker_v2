@@ -31,6 +31,7 @@ from llm_bootstrap import (
     describe_routing,
     read_float_env,
     read_int_env,
+    request_timeout_from_env,
     validator_from,
 )
 from scorer_env_allowlist import NEMOTRON_PREPROCESSOR_ENV_ALLOWLIST
@@ -42,7 +43,7 @@ load_env_file(ROOT_DIR, allowed_keys=NEMOTRON_PREPROCESSOR_ENV_ALLOWLIST)
 # the scorers use. See scripts/llm_bootstrap.py.
 
 
-REQUEST_TIMEOUT_SECONDS = read_int_env("NVIDIA_REQUEST_TIMEOUT_SECONDS", 360)
+REQUEST_TIMEOUT_SECONDS = request_timeout_from_env(360.0)
 # Retry count and backoff are the router's policy (LLM_MAX_ATTEMPTS_PER_MODE),
 # shared with the scorers so all three behave the same under a rate limit.
 

@@ -219,6 +219,9 @@ class LLMRouter:
                     self._remaining(deadline, attempts)
                 except Exception as error:
                     elapsed = self._clock() - started
+                    # Every adapter's failure passes here, and a script writes
+                    # this text into files a marker can read.
+                    provider.redact_error(error)
                     normalized = self._normalize(error, target.provider_id, model)
                     attempts.append(
                         AttemptRecord(

@@ -200,17 +200,16 @@ class AnthropicProvider(LLMProvider):
         try:
             body = response.json()
         except Exception:
-            body = {"error": {"message": response.text[:2000]}}
+            body = {"error": {"message": self.redact(response.text)[:2000]}}
         if not isinstance(body, dict):
-            body = {"error": {"message": str(body)[:2000]}}
+            body = {"error": {"message": self.redact(str(body))[:2000]}}
         return body, response.status_code, response.headers
 
-    @staticmethod
-    def _error_message(body: dict[str, Any]) -> str:
+    def _error_message(self, body: dict[str, Any]) -> str:
         error = body.get("error")
         if isinstance(error, dict):
             return str(error.get("message") or error)
-        return str(error or body)[:2000]
+        return self.redact(str(error or body))[:2000]
 
     @staticmethod
     def _retry_after(headers: Any) -> float | None:

@@ -20,6 +20,7 @@ from app.core.config import Settings
 from app.core.json_utils import extract_json_object
 from app.core.process import CommandRunner
 from app.domain.actors import provenance_user_id
+from app.llm.credentials import with_default_key
 from app.services.auth_service import AuthService
 from app.services.event_service import EventService
 
@@ -259,23 +260,20 @@ class TranscriptPreprocessor:
         # the cleanup pass too rather than only to marking.
         self.llm_settings = llm_settings
 
-    def python_env(self) -> dict[str, str]:
-        env = {"PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-        if self.auth.runtime.nvidia_api_key:
-            env["NVIDIA_API_KEY"] = self.auth.runtime.nvidia_api_key
-        return env
-
     async def preprocess_env(self, owner_id: str | None) -> dict[str, str]:
-        env = self.python_env()
-        if self.llm_settings is None:
-            return env
-        try:
-            env.update(await self.llm_settings.subprocess_env(owner_id))
-        except Exception:
-            logger.exception(
-                "Failed to resolve LLM routing for transcript preprocess; using environment defaults."
-            )
-        return env
+        env: dict[str, str] = {}
+        if self.llm_settings is not None:
+            try:
+                env = await self.llm_settings.subprocess_env(owner_id)
+            except Exception:
+                logger.exception(
+                    "Failed to resolve LLM routing for transcript preprocess; using environment defaults."
+                )
+        return {
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONIOENCODING": "utf-8",
+            **with_default_key(env, self.auth.runtime.nvidia_api_key),
+        }
 
     async def run(self, session: dict[str, Any], transcript_path: Path) -> dict[str, Any]:
         if not self.settings.llm_preprocess_script_path.exists():

@@ -14,7 +14,7 @@ commercial platform worth adding today speaks one of these two.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 from app.llm.base import ChatRequest, LLMProvider, ProviderCredentials, RequestMode
 from app.llm.custom import API_FORMAT_ANTHROPIC, ENDPOINT_ADDRESS_POLICY, CustomProviderSpec
@@ -44,6 +44,9 @@ class CustomOpenAIProvider(OpenAICompatibleProvider):
         # providers declare: every custom provider is the same class with a
         # different descriptor.
         self.descriptor = spec.to_descriptor()
+
+    def request_extras(self) -> Mapping[str, Any]:
+        return {**super().request_extras(), **self.spec.connection_extras()}
 
     def client(self, timeout_seconds: float) -> Any:
         from openai import OpenAI  # imported lazily, as in the shared base
@@ -102,6 +105,9 @@ class CustomAnthropicProvider(AnthropicProvider):
         super().__init__(credentials)
         self.spec = spec
         self.descriptor = spec.to_descriptor()
+
+    def request_extras(self) -> Mapping[str, Any]:
+        return {**super().request_extras(), **self.spec.connection_extras()}
 
     def _headers(self) -> dict[str, str]:
         key = self.credentials.api_key

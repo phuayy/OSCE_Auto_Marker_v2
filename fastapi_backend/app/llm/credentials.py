@@ -22,6 +22,7 @@ import os
 from typing import Mapping, TYPE_CHECKING
 
 from app.llm.base import ProviderCredentials
+from app.llm.routing import ROUTING_ENV_VAR
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard
     from app.llm.catalog import ProviderCatalog
@@ -109,3 +110,16 @@ def credential_env_for(
         if descriptor.base_url_env and credentials.base_url and credentials.base_url != descriptor.default_base_url:
             forwarded[descriptor.base_url_env] = credentials.base_url
     return forwarded
+
+
+def with_default_key(env: Mapping[str, str], nvidia_api_key: str) -> dict[str, str]:
+    """``env`` for a script that will call a model, routing resolved or not.
+
+    A resolved routing travels with the key of every provider it names, and no
+    other key belongs beside it. Without one the script falls back to its NVIDIA
+    defaults (:func:`app.llm.runtime.legacy_routing`), so it is given that key.
+    A script that calls no model must not be started through this.
+    """
+    if ROUTING_ENV_VAR in env or not nvidia_api_key:
+        return dict(env)
+    return {"NVIDIA_API_KEY": nvidia_api_key, **env}

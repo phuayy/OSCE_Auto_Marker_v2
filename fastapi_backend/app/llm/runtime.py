@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 from typing import Mapping
 
+from app.core.env import read_seconds_env
 from app.llm import credentials as credential_resolver
 from app.llm import registry
 from app.llm.base import ChatRequest, ReasoningPolicy
@@ -107,6 +108,13 @@ def build_router_from_env(env: Mapping[str, str] | None = None) -> LLMRouter:
     return LLMRouter(providers, config)
 
 
+def request_timeout_from_env(default: float, env: Mapping[str, str] | None = None) -> float:
+    """The per-request timeout the deployment set, else the caller's own default."""
+    return read_seconds_env(
+        "LLM_REQUEST_TIMEOUT_SECONDS", "NVIDIA_REQUEST_TIMEOUT_SECONDS", default=default, env=env
+    )
+
+
 def request_defaults_from_env(env: Mapping[str, str] | None = None, **overrides: object) -> ChatRequest:
     """A :class:`ChatRequest` pre-filled from the sampling environment variables.
 
@@ -122,13 +130,9 @@ def request_defaults_from_env(env: Mapping[str, str] | None = None, **overrides:
         temperature=_read_float(source, "LLM_TEMPERATURE", _read_float(source, "NVIDIA_TEMPERATURE", 0.2)),
         top_p=_read_float(source, "LLM_TOP_P", _read_float(source, "NVIDIA_TOP_P", 0.9)),
         max_tokens=_read_int(source, "LLM_MAX_TOKENS", _read_int(source, "NVIDIA_MAX_TOKENS", 24_576)),
-        timeout_seconds=_read_float(
-            source,
-            "LLM_REQUEST_TIMEOUT_SECONDS",
-            _read_float(source, "NVIDIA_REQUEST_TIMEOUT_SECONDS", 360.0),
-        ),
+        timeout_seconds=request_timeout_from_env(360.0, source),
         # Unset: derived from the per-request timeout (ChatRequest.deadline_seconds).
-        total_timeout_seconds=_read_float(source, "LLM_TOTAL_TIMEOUT_SECONDS", None),
+        total_timeout_seconds=read_seconds_env("LLM_TOTAL_TIMEOUT_SECONDS", default=None, env=source),
         reasoning=ReasoningPolicy(
             enabled=thinking,
             effort="high" if thinking else "none",
