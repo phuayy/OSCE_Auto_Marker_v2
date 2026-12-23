@@ -4,7 +4,8 @@ from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import Select, delete, func, select
+from sqlalchemy import Select, delete, exists, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -17,11 +18,14 @@ from app.database.models import (
     StudentRecord,
     utc_now,
 )
+from app.core.exceptions import SessionDeletedError
 from app.core.utils import utc_iso
 from app.database.orm import OrmDatabase
 from app.domain.enums import AssessmentResultStatus
 from app.domain.mark_sheet import ScoredStudentInfo
 from app.domain.results_export import CriterionExportRow, ResultsExportFilter, ScoredResultType
+from app.repositories.session_repository import LOADED_VERSION_KEY
+from app.repositories.upsert import insert_for
 
 
 def _communication_rubric_id(payload: dict[str, Any]) -> str | None:
@@ -38,6 +42,10 @@ def _communication_rubric_id(payload: dict[str, Any]) -> str | None:
     return str(legacy) if legacy else None
 
 
+def _student_external_id(session: dict[str, Any]) -> str:
+    return str(session.get("studentId") or session.get("id"))
+
+
 class AssessmentRepository:
     def __init__(self, database: OrmDatabase) -> None:
         self.database = database
@@ -50,61 +58,63 @@ class AssessmentRepository:
     ) -> None:
         now = utc_now()
         async with self.database.transaction() as db_session:
-            student = await self._get_or_create_student(db_session, session, now)
-            examiner = await self._get_or_create_examiner(db_session, now)
-            assessment = await self._get_or_create_assessment(db_session, session, student.id, now)
-            self._update_assessment(assessment, session, student.id, now)
+            await self._claim_session(db_session, session)
+            student_id = await self._upsert_student(db_session, session, now)
+            examiner_id = await self._upsert_examiner(db_session, now)
+            assessment = await self._get_or_create_assessment(db_session, session, student_id, now)
+            self._update_assessment(assessment, session, student_id, now)
 
             for result_payload in results:
                 await self._upsert_result(
                     db_session,
                     assessment.id,
-                    examiner.id,
+                    examiner_id,
                     result_payload,
                     now,
                 )
 
-    async def _get_or_create_student(
-        self,
-        session: AsyncSession,
-        payload: dict[str, Any],
-        now,
-    ) -> StudentRecord:
-        external_id = str(payload.get("studentId") or payload.get("id"))
-        display_name = str(payload.get("studentName") or payload.get("name") or external_id)
-        student = await session.scalar(select(StudentRecord).where(StudentRecord.external_id == external_id))
-        if student is None:
-            student = StudentRecord(
-                id=str(uuid4()),
-                external_id=external_id,
-                display_name=display_name,
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(student)
-        else:
-            student.display_name = display_name
-            student.updated_at = now
-        await session.flush()
-        return student
+    async def _claim_session(self, db_session: AsyncSession, session: dict[str, Any]) -> None:
+        """Hold the session's row until its marks are stored, so a delete runs
+        wholly before or wholly after them. A document read from a row that is
+        gone since is refused, as ``SessionRepository.write`` refuses it:
+        storing the marks would bring a deleted student's name back."""
+        await self.database.ensure_write_locked(db_session)
+        session_id = str(session["id"])
+        # KEY SHARE is enough: it conflicts with a delete, not with the
+        # ordinary writes of the run's own steps. Taken first, before any row
+        # or change counter a rename could be waiting on us for.
+        row = await db_session.scalar(
+            select(SessionRecord.id)
+            .where(SessionRecord.id == session_id)
+            .with_for_update(read=True, key_share=True)
+        )
+        if row is None and session.get(LOADED_VERSION_KEY):
+            raise SessionDeletedError(session_id)
 
-    async def _get_or_create_examiner(self, session: AsyncSession, now) -> ExaminerRecord:
-        external_id = "ai-pipeline"
-        examiner = await session.scalar(select(ExaminerRecord).where(ExaminerRecord.external_id == external_id))
-        if examiner is None:
-            examiner = ExaminerRecord(
-                id=str(uuid4()),
-                external_id=external_id,
-                display_name="AI Pipeline",
-                examiner_type="ai",
-                created_at=now,
-                updated_at=now,
-            )
-            session.add(examiner)
-        else:
-            examiner.updated_at = now
-        await session.flush()
-        return examiner
+    async def _upsert_student(self, db_session: AsyncSession, payload: dict[str, Any], now) -> str:
+        external_id = _student_external_id(payload)
+        display_name = str(payload.get("studentName") or payload.get("name") or external_id)
+        stmt = insert_for(self.database, StudentRecord).values(
+            id=str(uuid4()), external_id=external_id, display_name=display_name, created_at=now, updated_at=now
+        )
+        return await db_session.scalar(
+            stmt.on_conflict_do_update(
+                index_elements=["external_id"], set_={"display_name": display_name, "updated_at": now}
+            ).returning(StudentRecord.id)
+        )
+
+    async def _upsert_examiner(self, db_session: AsyncSession, now) -> str:
+        stmt = insert_for(self.database, ExaminerRecord).values(
+            id=str(uuid4()),
+            external_id="ai-pipeline",
+            display_name="AI Pipeline",
+            examiner_type="ai",
+            created_at=now,
+            updated_at=now,
+        )
+        return await db_session.scalar(
+            stmt.on_conflict_do_update(index_elements=["external_id"], set_={"updated_at": now}).returning(ExaminerRecord.id)
+        )
 
     async def _get_or_create_assessment(
         self,
@@ -244,6 +254,56 @@ class AssessmentRepository:
             )
             await db_session.delete(assessment)
         return True
+
+    async def delete_student_of(self, session: dict[str, Any]) -> None:
+        """Forget the student a deleted session was scored for, unless another
+        assessment still names them.
+
+        For a deleted session only: a re-run or re-score also drops the
+        assessment rows, but the student row stays so its id does not change.
+        The foreign key is the check: ``assessment_sessions.student_id`` has no
+        index, so asking first would read that table twice."""
+        async with self.database.transaction() as db_session:
+            await self.database.ensure_write_locked(db_session)
+            try:
+                async with db_session.begin_nested():
+                    await db_session.execute(
+                        delete(StudentRecord).where(StudentRecord.external_id == _student_external_id(session))
+                    )
+            except IntegrityError:
+                pass
+
+    async def delete_orphaned_students(self) -> int:
+        """Remove the student rows that session deletes used to leave behind.
+
+        A student is kept while an assessment names them or their session still
+        exists: a session being re-run has no assessment rows until it is
+        scored again. A student is stored in the transaction that stores its
+        assessment, and only once its session is committed, so no snapshot
+        shows one being created without one of the two.
+
+        ``assessment_sessions.student_id`` has no index, so the assessed
+        students are read once as a set, never looked up per student. SQLite
+        would still read the whole table for each row it deletes, to check the
+        foreign key, so there the deletes run under an index that is dropped
+        before the commit. PostgreSQL checks the key some twenty times faster,
+        and its index would lock the table against a worker storing marks."""
+        orphans = (
+            select(StudentRecord.id)
+            .where(~exists().where(SessionRecord.id == StudentRecord.external_id))
+            .except_(select(AssessmentSessionRecord.student_id))
+        )
+        async with self.database.transaction() as db_session:
+            await self.database.ensure_write_locked(db_session)
+            if await db_session.scalar(orphans.limit(1)) is None:
+                return 0
+            on_sqlite = self.database.engine.dialect.name == "sqlite"
+            if on_sqlite:
+                await db_session.execute(text("CREATE INDEX sweep_student_id ON assessment_sessions (student_id)"))
+            result = await db_session.execute(delete(StudentRecord).where(StudentRecord.id.in_(orphans)))
+            if on_sqlite:
+                await db_session.execute(text("DROP INDEX sweep_student_id"))
+        return int(result.rowcount or 0)
 
     # Analytics rows are read as one page for the client-side cross-tab
     # filtering CLAUDE.md documents ("Analytics filters are over recordings,

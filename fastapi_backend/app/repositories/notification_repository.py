@@ -5,11 +5,11 @@ from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import and_, delete, exists, func, literal, select
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
+from app.core.utils import utc_iso
 from app.database.models import NotificationReadRecord, NotificationRecord, utc_now
 from app.database.orm import OrmDatabase
+from app.repositories.upsert import insert_for
 
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ def _record_to_dict(record: NotificationRecord, *, read: bool) -> dict[str, Any]
         "eventType": record.event_type,
         "title": record.title,
         "body": record.body,
-        "createdAt": record.created_at.isoformat() if record.created_at else None,
+        "createdAt": utc_iso(record.created_at) if record.created_at else None,
         "read": read,
     }
 
@@ -147,26 +147,32 @@ class NotificationRepository:
         once per notification. Idempotent by construction — a notification
         already read by this viewer is excluded by the same predicate
         :meth:`unread_count` uses, so a retry after a lost response changes
-        nothing and reports 0.
+        nothing and reports 0. Two tabs dismissing at once each see the same
+        rows as unread, so a marker the other tab wrote first is skipped, and
+        the rows go in id order so neither tab waits on the other in a circle.
+        The lock is the one the marker's foreign key takes anyway, taken in the
+        read so that a notification being deleted is skipped, not an error.
         """
-        select_unread = select(
-            NotificationRecord.id,
-            literal(viewer_id),
-            literal(utc_now()),
-        ).where(_unread_predicate(viewer_id))
+        select_unread = (
+            select(NotificationRecord.id, literal(viewer_id), literal(utc_now()))
+            .where(_unread_predicate(viewer_id))
+            .order_by(NotificationRecord.id)
+            .with_for_update(read=True, key_share=True, of=NotificationRecord)
+        )
         async with self.database.transaction() as db:
-            result = await db.execute(
-                NotificationReadRecord.__table__.insert().from_select(
-                    ["notification_id", "user_id", "read_at"], select_unread
-                )
+            # RETURNING, not rowcount: psycopg reports -1 for this statement.
+            marked = await db.scalars(
+                insert_for(self.database, NotificationReadRecord)
+                .from_select(["notification_id", "user_id", "read_at"], select_unread)
+                .on_conflict_do_nothing(index_elements=["notification_id", "user_id"])
+                .returning(NotificationReadRecord.notification_id)
             )
-        return int(result.rowcount or 0)
+            return len(marked.all())
 
     def _upsert_read(self, notification_id: str, viewer_id: str):
         """Insert-or-ignore a (notification, viewer) read marker — a repeat
         mark-read of the same notification by the same viewer must not raise
         on the primary key."""
         values = {"notification_id": notification_id, "user_id": viewer_id, "read_at": utc_now()}
-        insert = pg_insert if self.database.engine.dialect.name == "postgresql" else sqlite_insert
-        stmt = insert(NotificationReadRecord.__table__).values(**values)
+        stmt = insert_for(self.database, NotificationReadRecord).values(**values)
         return stmt.on_conflict_do_nothing(index_elements=["notification_id", "user_id"])

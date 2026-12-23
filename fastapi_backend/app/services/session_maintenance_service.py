@@ -196,7 +196,8 @@ class SessionMaintenanceService:
     async def delete_session(self, session_id: str) -> dict[str, Any]:
         """Delete a session and every child clip-assessment session, wiping all
         associated database rows (sessions, assessments + results + criteria,
-        jobs, notifications, source videos) and on-disk artifacts."""
+        the student they name, jobs, notifications, source videos) and
+        on-disk artifacts."""
         target = await self.sessions.read(session_id)  # raises FileNotFoundError -> 404
         child_ids = await self.sessions.repository.list_child_ids(session_id)
         # Delete children first, parent last — after the children are gone the
@@ -226,18 +227,14 @@ class SessionMaintenanceService:
 
         # Every step here is required, in this order: jobs first (so a live
         # local worker stops writing the row before anything else moves), the
-        # session row last (so a crash after some rows are gone still leaves
-        # something for a retry to find and finish). The first failure raises
+        # session row with its marks last (so a crash after some rows are gone
+        # still leaves something for a retry to find and finish). The first failure raises
         # straight out of this method — see ``_required`` — before artifact
         # removal runs, so a DB failure never leaves a visible session whose
         # files are already gone.
         delete_failure_message = "Session deletion did not complete; nothing more was removed. Try again."
         await self._required(
             "purge jobs", session_id, self.jobs.purge_session(session_id),
-            failure_message=delete_failure_message, stage="session_delete",
-        )
-        await self._required(
-            "delete assessments", session_id, self.assessments.delete_session_results(session_id),
             failure_message=delete_failure_message, stage="session_delete",
         )
         await self._required(
@@ -253,7 +250,13 @@ class SessionMaintenanceService:
         deleted: dict[str, Any] = {}
 
         async def delete_row() -> None:
-            document = await self.sessions.repository.delete(session_id)
+            # One transaction, the session row first: a run storing its marks at
+            # this moment holds that row, so its marks are either deleted here
+            # with the student they name or refused.
+            async with self.assessments.repository.database.unit_of_work():
+                document = await self.sessions.repository.delete(session_id)
+                await self.assessments.delete_session_results(session_id)
+                await self.assessments.repository.delete_student_of(document or {"id": session_id})
             if isinstance(document, dict):
                 deleted.update(document)
 

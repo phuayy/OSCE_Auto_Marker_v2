@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select, update
 
+from app.core.utils import utc_iso
 from app.database.models import CommunicationRubricVersionRecord, utc_now
 from app.database.orm import OrmDatabase
 from app.domain.communication_rubric import (
@@ -26,7 +27,7 @@ MAX_LIST_LIMIT = 200
 
 
 def _iso(value: datetime | None) -> str | None:
-    return value.isoformat().replace("+00:00", "Z") if value else None
+    return utc_iso(value) if value else None
 
 
 def _summary(record: CommunicationRubricVersionRecord) -> dict[str, Any]:

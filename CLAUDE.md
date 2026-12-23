@@ -1059,7 +1059,7 @@ Defined in [models.py](fastapi_backend/app/database/models.py):
 | `sessions` | `SessionRecord` | Session state + full payload JSON. `created_by` mirrors `payload.createdBy.userId` (indexed, nullable) the way `parent_session_id` mirrors the parent — see **Who created a session** |
 | `rubric_assets` | `RubricAsset` | Deduped case-study PDFs and communication rubrics |
 | `source_videos` | `VideoRecord` | Video file provenance per session |
-| `students` | `StudentRecord` | Student entities |
+| `students` | `StudentRecord` | One row per scored session, named after the student; keeps its id across a re-run, goes with the session on delete (see **A deleted session takes the student's name with it**) |
 | `examiners` | `ExaminerRecord` | Examiner entities (AI or human) |
 | `assessment_sessions` | `AssessmentSessionRecord` | Per-student assessment link |
 | `assessment_results` | `AssessmentResultRecord` | Per-scorer result + scores |
@@ -1121,6 +1121,27 @@ has no ORM `relationship()` wiring between `jobs` and `job_events` to let
 SQLAlchemy infer that insert order on its own, so skipping the flush silently
 reordered two pending inserts within one combined flush and tripped the
 `job_events` foreign key.
+
+**A row two requests may both be the first to write goes through `ON CONFLICT`**
+(`insert_for`, [repositories/upsert.py](fastapi_backend/app/repositories/upsert.py)):
+app settings, a personal settings row, provider keys and definitions, the
+student and examiner of an assessment, notification read markers. Read first,
+two at once both insert and the second is a 500. A personal settings save also
+merges into the document that upsert returns, never one it read earlier: the
+upsert holds the row until the merge commits, so two cards saved at once both
+stay.
+
+**A deleted session takes the student's name with it.** The session row, its
+assessment rows and its `students` row (unless another assessment names it) go
+in one transaction, session row first. Storing marks locks that same row
+(`AssessmentRepository._claim_session`) and refuses a document whose row is gone
+with `SessionDeletedError`, so a worker still scoring cannot bring the name
+back. A re-run or re-score drops only the assessment rows. Rows left by older
+builds are removed at API startup (`delete_orphaned_students`: no assessment and
+no session). It is a sweep, not a revision, because a new Alembic head would
+stop an older build from starting after a rollback. `assessment_sessions.student_id`
+has no index, so the sweep reads the assessed students once as a set; a lookup
+per student kept startup busy for 50 s at 8,000 students on SQLite.
 
 **`JobRepository.write` is for rows nobody else can be writing.** It is a
 whole-row `merge()` of the caller's snapshot, so it is only used to create a
@@ -2487,7 +2508,7 @@ result, and two different things are called a "session" on it: the *scored*
 session (`sessionId` — a clip child of a long recording, the upload itself
 otherwise; one per `studentId`) and the *recording* it belongs to
 (`rootSessionId` / `rootSessionName` / `rootSessionCreatedAt` — the parent of a
-clip child, the session itself otherwise). Every timestamp on a row is UTC ISO-8601 with `Z`
+clip child, the session itself otherwise). Every timestamp on a row, as in every repository's answer, is UTC ISO-8601 with `Z`
 (`core.utils.utc_iso`: SQLite's naive stored values are UTC), because a browser reads an
 offset-less string as local time and the page's date window would then disagree with the
 export's UTC comparison. The recording of a long workflow is

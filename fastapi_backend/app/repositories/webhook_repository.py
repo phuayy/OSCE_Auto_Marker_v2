@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from sqlalchemy import delete, select
 
+from app.core.utils import utc_iso
 from app.database.models import WebhookDeliveryRecord, WebhookSubscriptionRecord, utc_now
 from app.database.orm import OrmDatabase
 
@@ -49,9 +50,9 @@ def subscription_to_dict(record: WebhookSubscriptionRecord, *, include_secret: b
         "eventTypes": list(record.event_types or []),
         "active": bool(record.active),
         "secretPreview": mask_secret(record.secret),
-        "createdAt": record.created_at.isoformat() if record.created_at else None,
-        "updatedAt": record.updated_at.isoformat() if record.updated_at else None,
-        "lastDeliveryAt": record.last_delivery_at.isoformat() if record.last_delivery_at else None,
+        "createdAt": utc_iso(record.created_at) if record.created_at else None,
+        "updatedAt": utc_iso(record.updated_at) if record.updated_at else None,
+        "lastDeliveryAt": utc_iso(record.last_delivery_at) if record.last_delivery_at else None,
         "lastStatusCode": record.last_status_code,
         "lastError": record.last_error,
         "consecutiveFailures": int(record.consecutive_failures or 0),
@@ -73,7 +74,7 @@ def delivery_to_dict(record: WebhookDeliveryRecord) -> dict[str, Any]:
         "statusCode": record.status_code,
         "error": record.error,
         "durationMs": record.duration_ms,
-        "createdAt": record.created_at.isoformat() if record.created_at else None,
+        "createdAt": utc_iso(record.created_at) if record.created_at else None,
     }
 
 

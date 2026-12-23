@@ -10,7 +10,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.core.utils import sanitize_file_name
+from app.core.utils import sanitize_file_name, utc_iso
 from app.database.models import RubricAsset, utc_now
 from app.database.orm import OrmDatabase
 
@@ -166,6 +166,6 @@ class RubricAssetRepository:
             "publicUrl": asset.public_url,
             "storageRef": asset.storage_ref_json or {},
             "timesUsed": asset.times_used,
-            "createdAt": asset.created_at.isoformat() if asset.created_at else None,
-            "lastUsedAt": asset.last_used_at.isoformat() if asset.last_used_at else None,
+            "createdAt": utc_iso(asset.created_at) if asset.created_at else None,
+            "lastUsedAt": utc_iso(asset.last_used_at) if asset.last_used_at else None,
         }

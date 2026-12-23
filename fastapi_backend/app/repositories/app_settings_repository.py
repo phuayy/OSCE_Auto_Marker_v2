@@ -9,6 +9,7 @@ from app.core.snapshot_cache import SnapshotCache
 from app.database.models import AppSettingRecord, utc_now
 from app.database.orm import OrmDatabase
 from app.domain.enums import ScoreDisplay
+from app.repositories.upsert import insert_for
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard
     from app.services.change_feed_service import ChangeFeedService
@@ -121,14 +122,18 @@ class AppSettingsRepository:
         return dict(await self._snapshot())
 
     async def set_values(self, values: dict[str, Any]) -> dict[str, Any]:
-        async with self.database.transaction() as db:
-            for key, value in values.items():
-                record = await db.get(AppSettingRecord, key)
-                if record is None:
-                    db.add(AppSettingRecord(key=key, value=value))
-                else:
-                    record.value = value
-                    record.updated_at = utc_now()
+        now = utc_now()
+        # Key order, so two saves that share keys lock them in the same order.
+        rows = [{"key": key, "value": values[key], "updated_at": now} for key in sorted(values)]
+        if rows:
+            stmt = insert_for(self.database, AppSettingRecord).values(rows)
+            async with self.database.transaction() as db:
+                await db.execute(
+                    stmt.on_conflict_do_update(
+                        index_elements=["key"],
+                        set_={"value": stmt.excluded.value, "updated_at": stmt.excluded.updated_at},
+                    )
+                )
         # Evicted here rather than left to the trigger's announcement. With the
         # PostgreSQL listener connected the token is served from memory, so this
         # process's counter does not move until its own notification arrives —
