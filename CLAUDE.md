@@ -550,7 +550,10 @@ backend accepts region focus under any preset, but a predefined preset can
 name a people count the enabled zone(s) can never satisfy — "pair" needs 2
 people while one side alone only ever shows one on a wide two-person shot —
 and that failure is silent: zero clips found trips `_enforce_clip_count_bounds`
-and degrades straight to bell detection with no error surfaced, so the
+and degrades straight to bell detection with only a note in the timeline editor
+(`bellFallback` on each clip `public_session` sends, read from the stored
+`clip.source.fallbackFrom`, so it lives as long as that clip list and not as the
+steps of the last run), so the
 operator sees a plausible-looking clip list from the wrong method. The panel
 (`isRegionFocusLocked` in [regionFocus.js](src/lib/regionFocus.js), including
 its live frame preview and the per-preset scenario diagrams in the picker
@@ -2304,7 +2307,9 @@ exactly that.
   reading starts at 0, and crediting it in advance is what used to pull the
   bar back when that reading arrived. Every state sits on one bar:
   `assembling` 0.05, `queued` 0.1, and a processing run (either workflow) on a
-  span that starts at 0.15. The
+  span that starts at 0.15. A claimed job that has recorded no step yet stays at
+  0.1, because it may be a join, whose span is 0.1 to 0.15; once the join is
+  completed the row stays at 0.15 while the next job is queued. The
   scalars remain — they are now a *projection* of `steps`, derived in one place
   (`sync_current_step` in [domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py)),
   which is what stops the card ever pairing one step's name with another step's
@@ -2380,7 +2385,10 @@ rules it is built on, and what `test/skeletons.test.mjs` pins:
   and never flash bone. A state that starts empty needs a "has loaded" flag
   before it may show an empty state — `CorporaManager.hasLoaded`, the
   dashboard's `hasLoadedSessionIndex`, `useNotifications().hasLoaded` (set in
-  the poll's `finally`, reset on logout; `NotificationBell` / `NotificationFeed`
+  the poll's `finally` once no other poll or mark-read is out, reset on logout. A
+  poll's answer is dropped only when a newer one was applied, or a dismiss or a
+  logout came after it was sent, and the last mark-read out re-reads the feed;
+  `NotificationBell` / `NotificationFeed`
   default it to `true` for a caller that does not track it), the rubric
   panel's `isLoading` starting `true` — because "No corpora yet" before the
   first response is a false answer, not a wait.
@@ -2583,7 +2591,10 @@ to every marker) because `assessment_criteria` is not in the rows the page
 loaded; `criteriaExportParams` maps the page's filter onto those parameters,
 sending `filterWindow` (the window `applyFilter` itself uses) as exact instants,
 so a preset or a custom range in any browser time zone yields exactly the rows
-the page shows. A custom range is whole days of the browser's own calendar,
+the page shows. Both CSVs and the file names carry the reader's local day:
+`criteriaExportParams` also sends the browser's zone as `timeZone`: an IANA name,
+or a UTC offset (`+00:00` is how Chrome names GMT). The server resolves it
+(`parse_time_zone`; anything else is a 422, an absent one means UTC) and it never moves `from` / `to`. A custom range is whole days of the browser's own calendar,
 local midnight of the first to the millisecond before the local midnight that
 ends the last (so a zone falling back at midnight loses no hour; the zone is
 shown beside the inputs); both ends are parsed as local date-times, because a

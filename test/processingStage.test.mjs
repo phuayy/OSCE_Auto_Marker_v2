@@ -144,7 +144,8 @@ test('the long-workflow gauge survives a session with no step recorded', () => {
   const stage = describeProcessingStage(processing({ workflow: 'long' }));
 
   assert.equal(stage.label, 'Detecting student boundaries');
-  assert.equal(stage.fraction, PROCESSING_FLOOR);
+  // Not the floor: the job may turn out to be a join, whose span is below it.
+  assert.equal(stage.fraction, 0.1);
 });
 
 test('an unrecognised step falls back to a generic stage', () => {
@@ -472,4 +473,41 @@ test('a finished join does not distort the pipeline or segmentation gauges', () 
 
 test('a failed join is not in flight and shows nothing special', () => {
   assert.equal(describeProcessingStage({ status: 'failed', steps: { stitching: { status: 'failed' } } }), null);
+});
+
+// The job claim, the join's own writes, the hand-off and the next job's claim
+// are separate session writes, so a list poll can land after any of them.
+test('a joined recording never moves the bar back, whichever workflow follows', () => {
+  const joined = { stitching: { status: 'completed', progress: 98 } };
+  const joining = (state) => ({ steps: { stitching: state }, currentStep: 'stitching', stepProgress: state.progress ?? null });
+  const join = (workflow) => [
+    { status: 'assembling', workflow },
+    { status: 'queued', workflow, steps: null },
+    { status: 'processing', workflow, steps: {} },
+    { status: 'processing', workflow, ...joining({ status: 'running' }) },
+    { status: 'processing', workflow, ...joining({ status: 'running', progress: 1 }) },
+    { status: 'processing', workflow, ...joining({ status: 'running', progress: 99 }) },
+    { status: 'queued', workflow, steps: joined },
+    { status: 'processing', workflow, steps: joined },
+  ];
+  assertNeverMovesBack('joined, standard', [
+    ...join('standard'),
+    processing({ steps: { ...joined, audio_extraction: running() }, currentStep: 'audio_extraction' }),
+    processing({ steps: { ...joined, audio_extraction: done, transcription: running(5) }, currentStep: 'transcription' }),
+  ]);
+  assertNeverMovesBack('joined, long', [
+    ...join('long'),
+    processing({ workflow: 'long', steps: { ...joined, person_detection: running() }, currentStep: 'person_detection' }),
+    processing({
+      workflow: 'long', steps: { ...joined, person_detection: running(5) }, currentStep: 'person_detection', stepProgress: 5,
+    }),
+  ]);
+});
+
+test('a retried join starts at its own span, not at the next workflow\'s', () => {
+  assertNeverMovesBack('retry', [
+    { status: 'queued', steps: { stitching: { status: 'failed', progress: 40 } } },
+    processing({ steps: { stitching: { status: 'failed', progress: 40 } } }),
+    processing({ steps: { stitching: running() } }),
+  ]);
 });

@@ -493,6 +493,9 @@ class SessionService:
                         # A draft has a range but no MP4 yet: the export job has
                         # not reached it. Assessment is refused until it has.
                         "isDraft": bool(clip.get("isDraft")),
+                        # Person detection failed and bell sounds placed this
+                        # boundary. The reason stays here: it is a raw error.
+                        "bellFallback": isinstance(clip.get("source"), dict) and bool(clip["source"].get("fallbackFrom")),
                     }
                     for clip in clips
                 ]

@@ -83,10 +83,47 @@ test('a deleted recording falls back to its id, as the table does', () => {
   assert.ok(line.startsWith('rec1,,'));
 });
 
-test('file names carry the UTC day', () => {
-  const now = new Date('2026-03-04T23:30:00Z');
-  assert.equal(resultsFileName(now), 'osce-results-2026-03-04.csv');
-  assert.equal(criteriaFileName(now), 'osce-criteria-2026-03-04.csv');
+function inZone(tz, run) {
+  const previous = process.env.TZ;
+  process.env.TZ = tz;
+  try {
+    return run();
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+}
+
+test('dates and file names are the local day, and the server is told the zone', () => {
+  for (const [tz, instant, day] of [
+    ['UTC', '2026-11-19T23:30:00.000000Z', '2026-11-19'],
+    ['Asia/Kuala_Lumpur', '2026-11-19T23:30:00.000000Z', '2026-11-20'],
+    ['America/New_York', '2026-10-31T04:00:00Z', '2026-10-31'], // 00:00 at UTC-4
+    ['America/New_York', '2026-11-02T04:59:59.999999Z', '2026-11-01'], // 23:59 at UTC-5, clocks back that day
+    ['Australia/Adelaide', '2026-01-10T13:29:59Z', '2026-01-10'], // UTC+10:30
+    ['Australia/Adelaide', '2026-01-10T13:30:00Z', '2026-01-11'],
+  ]) {
+    inZone(tz, () => {
+      const cells = lines(resultRowsToCsv([row({ createdAt: instant, rootSessionCreatedAt: instant })]))[1].split(',');
+      assert.deepEqual([cells[1], cells[9]], [day, day], `${tz} ${instant}`);
+      const now = new Date(instant);
+      assert.equal(resultsFileName(now), `osce-results-${day}.csv`);
+      assert.equal(criteriaFileName(now), `osce-criteria-${day}.csv`);
+      assert.equal(criteriaExportParams(emptyFilter(), { now }).get('timeZone'), tz);
+    });
+  }
+});
+
+test('a browser that cannot name its zone sends none', () => {
+  const original = Intl.DateTimeFormat;
+  try {
+    for (const timeZone of [undefined, 'Etc/Unknown']) {
+      Intl.DateTimeFormat = () => ({ resolvedOptions: () => ({ timeZone }) });
+      assert.equal(criteriaExportParams(emptyFilter(), { now: NOW }).toString(), 'format=long');
+    }
+  } finally {
+    Intl.DateTimeFormat = original;
+  }
 });
 
 test('the blocker explains an empty selection and is blank otherwise', () => {
@@ -97,9 +134,13 @@ test('the blocker explains an empty selection and is blank otherwise', () => {
 const NOW = new Date('2026-03-10T12:00:00Z');
 const paramsOf = (filter, layout) => Object.fromEntries([...criteriaExportParams(filter, { layout, now: NOW })].map(([k, v]) => [k, v]));
 
-test('no filter sends only the layout, defaulting to long', () => {
-  assert.equal(criteriaExportParams(emptyFilter(), { now: NOW }).toString(), 'format=long');
-  assert.equal(criteriaExportParams(emptyFilter(), { layout: 'wide', now: NOW }).toString(), 'format=wide');
+// Asked each time: the tests above move the process's zone.
+const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+const zoneParam = () => new URLSearchParams({ timeZone: timeZone() }).toString();
+
+test('no filter sends only the layout and the zone, the layout defaulting to long', () => {
+  assert.equal(criteriaExportParams(emptyFilter(), { now: NOW }).toString(), `format=long&${zoneParam()}`);
+  assert.equal(criteriaExportParams(emptyFilter(), { layout: 'wide', now: NOW }).toString(), `format=wide&${zoneParam()}`);
 });
 
 test('recordings repeat and the student is one studentIds value', () => {
@@ -119,6 +160,7 @@ test('a custom range sends from as local midnight of the first day and to as the
   const custom = { ...emptyFilter(), preset: 'custom' };
   assert.deepEqual(paramsOf({ ...custom, dateFrom: '2026-01-01', dateTo: '2026-01-31' }), {
     format: 'long',
+    timeZone: timeZone(),
     from: new Date('2026-01-01T00:00:00').toISOString(),
     to: new Date('2026-01-31T23:59:59.999').toISOString().replace(/Z$/, '999Z'),
   });
@@ -128,8 +170,8 @@ test('a custom range sends from as local midnight of the first day and to as the
 
 test('a half-typed or invalid date sends nothing rather than failing the download', () => {
   const custom = { ...emptyFilter(), preset: 'custom' };
-  assert.deepEqual(paramsOf({ ...custom, dateFrom: 'not a date', dateTo: '' }), { format: 'long' });
-  assert.deepEqual(paramsOf({ ...custom, dateFrom: 'x', dateTo: 'y' }), { format: 'long' });
+  assert.deepEqual(paramsOf({ ...custom, dateFrom: 'not a date', dateTo: '' }), { format: 'long', timeZone: timeZone() });
+  assert.deepEqual(paramsOf({ ...custom, dateFrom: 'x', dateTo: 'y' }), { format: 'long', timeZone: timeZone() });
 });
 
 // What the server does with `from`/`to`: both inclusive, to the microsecond.
@@ -209,7 +251,7 @@ test('requestCriteriaExport returns the blob and the dated file name', async () 
   );
   assert.equal(got, blob);
   assert.equal(fileName, 'osce-criteria-2026-03-10.csv');
-  assert.equal(seen[0].url, '/api/analytics/export?format=wide&rootSessionIds=r1');
+  assert.equal(seen[0].url, `/api/analytics/export?format=wide&${zoneParam()}&rootSessionIds=r1`);
 });
 
 test('the Excel mark sheet is the same request for the selected sessions, saved as .xlsx', async () => {
@@ -219,7 +261,7 @@ test('the Excel mark sheet is the same request for the selected sessions, saved 
     { layout: MARK_SHEET_FORMAT, now: NOW, fetchImpl: fakeFetch({ ok: true, status: 200, blob: async () => new Blob(['x']) }, seen) },
   );
   assert.equal(fileName, 'osce-mark-sheet-2026-03-10.xlsx');
-  assert.equal(seen[0].url, '/api/analytics/export?format=xlsx&rootSessionIds=r1&rootSessionIds=r2');
+  assert.equal(seen[0].url, `/api/analytics/export?format=xlsx&${zoneParam()}&rootSessionIds=r1&rootSessionIds=r2`);
 });
 
 test('a 422 surfaces the server message as an ApiError', async () => {

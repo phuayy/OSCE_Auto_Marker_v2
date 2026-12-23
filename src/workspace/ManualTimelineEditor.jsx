@@ -103,6 +103,12 @@ export default function ManualTimelineEditor({
         </div>
       ) : null}
 
+      {session?.outputs?.videoClips?.some((clip) => clip.bellFallback) ? (
+        <div role="note" className="mb-3 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+          Person detection did not work on this recording, so it was split by bell sounds. Check the boundaries.
+        </div>
+      ) : null}
+
       {hasDraftClips ? (
         <div className="mb-3 rounded-xl border border-violet-200 bg-violet-50 px-3 py-2 text-xs text-violet-900">
           Auto-detected <span className="font-semibold">{sessionClipCount}</span> session clip

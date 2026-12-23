@@ -27,9 +27,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 import re
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, timezone, tzinfo
 from enum import StrEnum
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # Over this many criterion rows the export is refused rather than started: a
 # file that stops half way looks finished, so the caller narrows the filter
@@ -90,6 +91,26 @@ def parse_range_end(text: str) -> datetime | None:
         # Only the "+ one step" can land here (the last day / microsecond of
         # datetime's range): there is no later moment to exclude from.
         return None
+
+
+_UTC_OFFSET = re.compile(r"([+-])([0-9]{2}):([0-5][0-9])")
+
+
+def parse_time_zone(name: str) -> tzinfo:
+    """The time zone a caller named: IANA (``Asia/Kuala_Lumpur``), or an offset
+    (``+08:00``), which is how a browser names GMT and a clock with no place.
+    Raises ``ValueError`` for a name this server's time zone database does not
+    have, and for an offset no place on earth uses."""
+    if offset := _UTC_OFFSET.fullmatch(name):
+        sign, hours, minutes = offset.groups()
+        delta = timedelta(hours=int(hours), minutes=int(minutes)) * (-1 if sign == "-" else 1)
+        if not timedelta(hours=-12) <= delta <= timedelta(hours=14):
+            raise ValueError(name)
+        return timezone(delta)
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, OSError):  # OSError: the name of a directory
+        raise ValueError(name) from None
 
 
 # The third ``format``: the examiners' workbook (``app.domain.mark_sheet``). Not
@@ -160,8 +181,8 @@ def result_type_label(result_type: str) -> str:
     return result_type.replace("_", " ").capitalize()
 
 
-def _day(iso_timestamp: str | None) -> str:
-    return iso_timestamp[:10] if iso_timestamp else ""
+def _day(iso_timestamp: str | None, zone: tzinfo) -> str:
+    return datetime.fromisoformat(iso_timestamp).astimezone(zone).date().isoformat() if iso_timestamp else ""
 
 
 def _yes_no(value: bool | None) -> str:
@@ -190,10 +211,10 @@ LONG_HEADER: tuple[str, ...] = (
 )
 
 
-def long_row(row: CriterionExportRow) -> list[Any]:
+def long_row(row: CriterionExportRow, zone: tzinfo = UTC) -> list[Any]:
     return [
         row.root_session_name,
-        _day(row.root_session_created_at),
+        _day(row.root_session_created_at, zone),
         row.session_id,
         row.student_name,
         result_type_label(row.result_type),
@@ -236,7 +257,8 @@ class WideLayout:
     depend on which students happen to be in the filter beyond that.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, zone: tzinfo = UTC) -> None:
+        self._zone = zone
         self._columns: dict[ColumnKey, int] = {}
         # Per result type: each distinct criteria set, numbered from 1 in the
         # order first seen.
@@ -267,7 +289,7 @@ class WideLayout:
         first = group[0]
         cells: list[Any] = [
             first.root_session_name,
-            _day(first.root_session_created_at),
+            _day(first.root_session_created_at, self._zone),
             first.session_id,
             first.student_name,
             result_type_label(first.result_type),

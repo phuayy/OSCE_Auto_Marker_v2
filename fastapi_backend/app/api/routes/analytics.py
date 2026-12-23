@@ -18,6 +18,7 @@ from app.domain.results_export import (
     ScoredResultType,
     parse_range_end,
     parse_range_start,
+    parse_time_zone,
 )
 from app.services.container import AppContainer
 
@@ -43,6 +44,7 @@ async def export_criterion_marks(
     student_ids: list[str] = Query(default=[], alias="studentIds"),
     date_from: str | None = Query(default=None, alias="from"),
     date_to: str | None = Query(default=None, alias="to"),
+    time_zone: str | None = Query(default=None, alias="timeZone"),
     container: AppContainer = Depends(get_container),
 ) -> Response:
     """Per-criterion marks as a CSV attachment, streamed, or with
@@ -59,7 +61,19 @@ async def export_criterion_marks(
     midnight, ``to`` includes the day) or an ISO-8601 instant with an offset
     (``2026-11-20T00:00:00+08:00``): ``from`` is inclusive and ``to`` is
     inclusive, to the microsecond, on the assessment's creation time.
+
+    ``timeZone`` is the zone (IANA name or ``+08:00``) whose calendar days the
+    CSV's dates and the file name are written in (UTC when absent); it does not
+    move ``from`` or ``to``.
     """
+    try:
+        zone = UTC if time_zone is None else parse_time_zone(time_zone)
+    except ValueError:
+        raise AppError(
+            "'timeZone' must be an IANA time zone name this server knows (Asia/Kuala_Lumpur) "
+            "or a UTC offset (+08:00).",
+            status_code=422,
+        ) from None
     export_layout = None if layout == MARK_SHEET_FORMAT else _parse_layout(layout)
     export_filter = ResultsExportFilter(
         result_types=_parse_result_types(result_type),
@@ -76,14 +90,14 @@ async def export_criterion_marks(
     ):
         raise AppError("'from' must not be after 'to'.", status_code=422)
 
-    today = datetime.now(UTC).date().isoformat()
+    today = datetime.now(zone).date().isoformat()
     if export_layout is None:
         return Response(
             await container.assessments.export_mark_sheet(export_filter),
             media_type=_XLSX_MEDIA_TYPE,
             headers={"Content-Disposition": f'attachment; filename="osce-mark-sheet-{today}.xlsx"'},
         )
-    body = await container.assessments.open_results_export(export_filter, export_layout)
+    body = await container.assessments.open_results_export(export_filter, export_layout, zone)
     filename = f"osce-criteria-{today}.csv"
     return StreamingResponse(
         body,
