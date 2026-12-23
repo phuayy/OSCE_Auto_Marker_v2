@@ -395,12 +395,9 @@ def run_in_thread(fn):
     return thread, box
 
 
-def test_heartbeat_keeps_a_slow_holder_from_being_stolen(tmp_path: Path, monkeypatch) -> None:
-    """The holder's work outlives LOCK_STALE_SECONDS; without the heartbeat the
-    waiter would steal the lock and run a second extraction."""
+def test_a_slow_holder_is_waited_for(tmp_path: Path, monkeypatch) -> None:
     path = write_case(tmp_path, DETERMINISTIC_TEXT)
     cache = tmp_path / "cache"
-    monkeypatch.setattr(case_study_rubric, "LOCK_STALE_SECONDS", 0.6)
     slow = SlowExtract(case_study_rubric._extract, seconds=1.6)
     monkeypatch.setattr(case_study_rubric, "_extract", slow)
 
@@ -413,25 +410,26 @@ def test_heartbeat_keeps_a_slow_holder_from_being_stolen(tmp_path: Path, monkeyp
     assert slow.calls == 1
     assert slow.max_active == 1
     assert holder_box["value"].source == "extracted"
-    # Waited well past one stale window (the old 20 s cap, scaled down) and adopted.
     assert waiter_box["value"].source == "cache"
 
 
-def test_waiter_gives_up_at_the_hard_cap_and_extracts_itself(tmp_path: Path, monkeypatch) -> None:
+def test_waiter_gives_up_at_the_hard_cap_and_the_first_result_wins(tmp_path: Path, monkeypatch) -> None:
     path = write_case(tmp_path, DETERMINISTIC_TEXT)
     cache = tmp_path / "cache"
-    monkeypatch.setattr(case_study_rubric, "LLM_LOCK_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(rubric_llm_fallback, "extraction_budget_seconds", lambda: 0.3)
     slow = SlowExtract(case_study_rubric._extract, seconds=1.2)
     monkeypatch.setattr(case_study_rubric, "_extract", slow)
 
-    holder, _ = run_in_thread(lambda: load(path, cache_dir=cache))
+    holder, holder_box = run_in_thread(lambda: load(path, cache_dir=cache))
     time.sleep(0.2)
     waiter, waiter_box = run_in_thread(lambda: load(path, cache_dir=cache))
     holder.join(10)
     waiter.join(10)
 
     assert slow.calls == 2
-    assert waiter_box["value"].source == "extracted"
+    assert holder_box["value"].source == "extracted"
+    # Its own extraction finished second, so it returns the published one.
+    assert waiter_box["value"].source == "cache"
 
 
 def test_waiter_takes_over_when_the_holder_fails_one_at_a_time(tmp_path: Path, monkeypatch) -> None:
@@ -550,27 +548,3 @@ def test_rubric_source_anchor_names_the_extraction_method():
     assert case_study_rubric.rubric_source_anchor("llm") == "#llm-extracted-rubric"
     assert case_study_rubric.rubric_source_anchor("deterministic") == "#rubric-section"
     assert case_study_rubric.rubric_source_anchor(None) == "#rubric-section"
-
-
-def test_a_lock_taken_by_another_waiter_is_not_mistaken_for_a_timeout(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """Regression: the wait ended because the holder released the lock, and by
-    the time the waiter looked again another waiter had taken it. That used to
-    read as "holder outlived the cap" and run an unlocked, uncached extraction
-    beside the new holder's. Only a real timeout may do that now."""
-    path = write_case(tmp_path, DETERMINISTIC_TEXT)
-    cache = tmp_path / "cache"
-    cache.mkdir()
-    lock_path = case_study_rubric.entry_path(cache, case_study_rubric.file_digest(path)).with_suffix(".lock")
-    lock_path.write_text("")  # live: another waiter now holds it
-
-    attempts = iter([False, True])
-    monkeypatch.setattr(case_study_rubric, "_acquire_lock", lambda _path: next(attempts))
-    monkeypatch.setattr(case_study_rubric, "_await_entry", lambda *a, **k: (None, False))
-
-    rubric = load(path, cache_dir=cache)
-
-    assert rubric.source == "extracted"
-    # Extracted under the lock (second round), so the entry was published.
-    assert case_study_rubric.entry_path(cache, rubric.digest).exists()

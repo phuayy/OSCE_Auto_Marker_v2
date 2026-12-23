@@ -14,6 +14,8 @@ if str(SCRIPTS) not in sys.path:
 
 import rubric_llm_fallback as fb  # noqa: E402
 from llm_bootstrap import LLMError, LLMValidationError  # noqa: E402
+from parse_communication_rubric import payload_from_llm  # noqa: E402
+from app.domain.communication_rubric import validate_edited_rubric  # noqa: E402
 
 DOC = (
     "[Page 1]\nCase study: a patient presents with an itchy rash on the foot for two weeks.\n"
@@ -163,6 +165,85 @@ def test_communication_defaults_and_ungrounded_indicators_dropped():
     assert result.payload["criteria"][0]["indicators"] == ["Does not interrupt the patient"]
     assert result.payload["criteria"][1]["indicators"] == []
     assert any("indicator" in w for w in result.warnings)
+
+
+LONG_LABEL = "Builds rapport by " + " ".join(f"word{i}" for i in range(50))
+LONG_INDICATOR = "Explores the concern " + " ".join(f"point{i}" for i in range(80))
+# Two behaviours run together, longer than the editor would let anyone save.
+MERGED = " ".join(f"behaviour{i}" for i in range(120))
+LONG_DOC = f"Communication Rubric\n1. {LONG_LABEL}\n- {LONG_INDICATOR}\n2. Listens actively\n- {MERGED}\n"
+
+
+def long_reply(*merged):
+    return {"title": "T", "criteria": [
+        {"section": "OSCE Skills", "label": LONG_LABEL, "indicators": [LONG_INDICATOR]},
+        {"section": "OSCE Skills", "label": "Listens actively", "indicators": list(merged)},
+    ]}
+
+
+def saved_unchanged(extraction):
+    rubric = payload_from_llm(extraction.payload)
+    return validate_edited_rubric(rubric)["criteria"] == rubric["criteria"]
+
+
+def test_an_extraction_with_long_wording_can_be_saved_unchanged():
+    assert (len(LONG_LABEL), len(LONG_INDICATOR)) == (357, 650)
+    result = fb.extract_rubric_with_llm("communication", LONG_DOC, router=FakeRouter([long_reply()]))
+    assert result.payload["criteria"][0]["label"] == LONG_LABEL
+    assert result.payload["criteria"][0]["indicators"] == [LONG_INDICATOR]
+    assert saved_unchanged(result)
+
+
+INDICATORS = [f"Shows behaviour number {i}" for i in range(35)]
+NOTES = " ".join(f"note{i}" for i in range(800))
+OVER_LIMIT_DOC = (
+    "Station guide\n1. Builds rapport\n- " + "\n- ".join(INDICATORS)
+    + f"\n2. Listens actively\n- {MERGED}\nScale: {NOTES}\n"
+)
+
+
+def test_a_rubric_over_the_editors_limits_is_kept_whole_with_warnings():
+    """Asking again costs a call and invites the model to drop rubric text, so
+    the administrator is told what to trim instead."""
+    reply = {"title": "Rubric " * 36, "notes": NOTES, "criteria": [
+        {"label": "Builds rapport", "indicators": INDICATORS},
+        {"label": "Listens actively", "indicators": [MERGED]},
+    ]}
+    router = FakeRouter([reply])
+    result = fb.extract_rubric_with_llm("communication", OVER_LIMIT_DOC, router=router)
+    assert len(router.requests) == 1
+    assert result.payload["criteria"][0]["indicators"] == INDICATORS
+    assert result.payload["criteria"][1]["indicators"] == [MERGED]
+    assert result.payload["notes"] == NOTES
+    assert result.warnings == [
+        "Before this rubric can be saved from the editor: The title is longer than 200 characters.",
+        "Before this rubric can be saved from the editor: The notes are longer than 5000 characters.",
+        "Before this rubric can be saved from the editor: Criterion 1: has 35 indicators (at most 30).",
+        "Before this rubric can be saved from the editor: Criterion 2: indicator 1 is longer than 1000 characters.",
+    ]
+
+
+def test_a_real_fault_is_still_repaired_and_still_fails():
+    bad = {"notes": NOTES, "criteria": [{"label": "Builds rapport", "indicators": INDICATORS}]}
+    router = FakeRouter([bad] * (fb.MAX_REPAIR_PASSES + 1))
+    with pytest.raises(fb.RubricLlmFallbackFailed, match="at least 2 are required"):
+        fb.extract_rubric_with_llm("communication", OVER_LIMIT_DOC, router=router)
+    assert len(router.requests) == fb.MAX_REPAIR_PASSES + 1
+
+
+@pytest.mark.parametrize("kind", ["content", "communication"])
+def test_text_past_the_document_limit_is_reported(kind):
+    reply = {"criteria": [{"label": "Builds rapport"}, {"label": "Listens actively"}]}
+    text = OVER_LIMIT_DOC + "x" * fb.MAX_DOCUMENT_CHARS
+    result = fb.extract_rubric_with_llm(kind, text, router=FakeRouter([reply]))
+    assert any("first 60,000 characters" in warning for warning in result.warnings)
+
+
+def test_a_long_content_criterion_has_no_editor_limit():
+    label = MERGED[:-1]
+    reply = {"criteria": [{"label": label}, {"label": "Listens actively"}]}
+    result = fb.extract_rubric_with_llm("content", LONG_DOC, router=FakeRouter([reply]))
+    assert result.payload["criteria"][0]["label"] == label
 
 
 def test_markdown_fenced_json_is_accepted():

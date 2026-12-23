@@ -139,6 +139,8 @@ class FakeScorerRunner:
         env = dict(kwargs.get("env") or {})
         call = {"script": Path(args[0]).name, "args": list(args), "label": label, "env": env}
         self.calls.append(call)
+        if call["script"] == "case_study_rubric.py":
+            return CommandResult(stdout=json.dumps([label for label, _critical in RUBRIC]), stderr="")
         output = Path(self._flag(args, "--output"))
 
         if call["script"] == "nvidia_osce_assessor.py":

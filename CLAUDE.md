@@ -2965,8 +2965,16 @@ repeated them again against the *same* case study — the cache collapses all of
 that to one.
 
 The markers of a panel start simultaneously, so a cold cache would be missed by
-all of them at once; one process takes an `O_CREAT | O_EXCL` lock and the others
-adopt its result. Every failure path — no `--rubric-cache`, an unwritable
+all of them at once; one process takes an operating-system file lock and the others
+adopt its result. The lock lasts exactly as long as its holder's process (no
+heartbeat, no clock compared), so a killed holder is replaced at once. A waiter
+gives up after `extraction_budget_seconds()`, every model call one extraction can
+make (45 minutes by default); a holder that is suspended rather than dead therefore
+blocks the others that long, the price of never extracting beside a slow one. An
+extraction made without the lock still publishes through `_publish`, where the
+first entry wins and later extractors return that one. Two markers can still get
+different lists when the entry cannot be stored (an unwritable folder, or a file
+another program keeps open for more than about 13 s; both are logged). Every failure path — no `--rubric-cache`, an unwritable
 directory, a corrupt entry, a lock holder that died — falls back to extracting
 in-process, so the cache can make a run faster and never makes one fail. The
 adjudicator reads the same entry the markers wrote, which is also why it cannot
@@ -3199,7 +3207,7 @@ passed:**
 | A marker gave no usable Yes/No for a non-critical criterion | It has no vote there (`MarkerVote.answered`): not in unanimity, majority, tie-break, agreement or κ, and the adjudicator is not shown it as a position. `panel.criteria[].votes` says `No answer`, one remaining vote is `sole_marker`, and `warnings` names the criterion and the marker. When no marker answered it, the final sheet carries the flagged placeholder "No" (`unanswered`) |
 | A criterion no marker answered would decide the pass/fail | Final sheet = one marker's own, verbatim: only sheets that match every critical verdict the panel settled are considered (all of them when none does), then the one whose shown marks differ from the panel's verdicts on the fewest criteria (`contradicted_verdicts`, which the notes below list too, so the choice and the text agree), then panel order, so a critical "No" the panel overruled never fails the student while another marker's sheet was right. Its feedback is that marker's too, and `panel.degraded` names the criterion and the marker; the step completes and the marker sheets stay. The adjudicator's checkpoint stays too, so refreshing the degraded sheet over the same marker sheets does not pay again for a reply it already has (an adjudicator that never answered is asked again). `panel.warnings`, on screen and in the CSV, says what the sheet contradicts (`one_marker_sheet_notes`: each other marker's own pass/fail, and every criterion where it differs from the panel's settled verdict) and keeps the panel's own notes (a dead or dropped marker, an adjudicator that did not settle every dispute); a refresh rebuilds them from the marker sheets |
 | A marker sheet from another rubric | `SheetAlignmentError`: the run fails rather than reconcile unrelated criteria item-by-item |
-| Restart mid-panel | Marker sheets on disk are adopted (`marker_sheet_needs_refresh`: well-formed **and** written by the model the marker names — the sheet records the *requested* model id, so the check is exact); a half-finished marker resumes from the assessor's own checkpoint; the adjudicator checkpoints every reply under `.<id>.json.checkpoint.json` and resumes without re-asking. A repair replaces only what it answers usably (`_completion_with_repairs`), so a verdict an earlier reply gave is never lost to a bad repair, resumed or not |
+| Restart mid-panel | Marker sheets on disk are adopted when they were marked against the criteria a marker started now would use, and marked again otherwise (except when only one marker's sheet is left: nothing is aligned then, so it becomes the degraded sheet as it is, and the next run redoes it), because the adjudicator never aligns such a sheet (`PanelMarking._criteria_labels` asks `scripts/case_study_rubric.py`, whose loading rules alone decide which cached list counts; it runs after the markers that have no sheet, and extracts the list, once, if it is gone), and they pass `marker_sheet_needs_refresh` (well-formed **and** written by the model the marker names — the sheet records the *requested* model id, so the check is exact); a half-finished marker resumes from the assessor's own checkpoint; the adjudicator checkpoints every reply under `.<id>.json.checkpoint.json` and resumes without re-asking. A repair replaces only what it answers usably (`_completion_with_repairs`), so a verdict an earlier reply gave is never lost to a bad repair, resumed or not |
 | Mode / marker / adjudicator / tie-break changed | `final_sheet_needs_refresh` is mode-aware: a single sheet under panel (and vice versa), a swapped marker key or adjudicator, a degraded sheet, or a tie-break change that actually decided something all refresh; marker sheets are still reused |
 
 **The final sheet is today's schema plus provenance.** `scores/<id>.json` keeps
@@ -3421,6 +3429,14 @@ owns it for both rubric kinds.
   fewer than 2 criteria. Communication (`parse_communication_rubric.py`): the
   parser raised, or the quality gate failed — fewer than 2 criteria, empty
   labels, non-contiguous ids, or no indicators recognised.
+* **The editor's limits never refuse an extraction.** A rubric whose only fault is
+  a limit of `validate_edited_rubric` (a label or indicator over 1000 characters,
+  more than 30 indicators, long notes or title) is kept whole, with no repair
+  call: asking again costs a call and invites the model to drop rubric text. An
+  LLM extraction names each one in its `warnings`, and the editor lists them under
+  "Fix before saving". Text past `MAX_DOCUMENT_CHARS` is not read, which is a
+  warning too. The browser's copy of the limits is pinned by
+  `test_communication_rubric_domain.py`.
 * **Scanned PDFs are never sent.** A PDF with no extractable text layer is
   refused rather than shipped to a model.
 * **Grounding check.** Every extracted criterion/indicator must be found in
@@ -3466,10 +3482,8 @@ owns it for both rubric kinds.
   would make two sessions of one case study use different criteria; it is
   recorded in the provenance only. The adjudicator's `allow_llm_fallback=False`
   means "never extract", not "never read an LLM entry" — it still adopts the
-  markers' current entry. The `O_EXCL`
-  lock holder heartbeats while the LLM call runs, so concurrent markers adopt
-  its result instead of treating a slow call as a dead holder and extracting
-  again. The panel adjudicator never runs its own extraction: it reads the
+  markers' current entry. The lock is held for as long as the LLM call runs, so
+  concurrent markers adopt its result instead of extracting again. The panel adjudicator never runs its own extraction: it reads the
   entry the markers wrote, which also keeps it from disagreeing with them.
 * **Communication upload is atomic.** The new PDF is parsed (fallback
   included) before anything is replaced; a failed parse leaves the previous
@@ -3506,7 +3520,9 @@ is the only place a `communication-rubric-v1` payload is assembled
 `validate_edited_rubric`); the deterministic parser, the LLM fallback and the
 editor all build through it, and `scripts/parse_communication_rubric.py`
 imports it through `llm_bootstrap` rather than keeping a copy
-(`test_parser_uses_domain_functions` pins that). The browser mirrors the
+(`test_parser_uses_domain_functions` pins that). A section keeps the author's
+spelling ("OSCE Skills"); names differing only in case are one section, under the
+first spelling. The browser mirrors the
 rules in [lib/rubricEditor.js](src/lib/rubricEditor.js) so the form can say
 what is wrong before the round trip; the server stays the gate.
 

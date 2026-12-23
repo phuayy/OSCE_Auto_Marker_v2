@@ -38,9 +38,11 @@ from llm_bootstrap import (
     clip_text,
     describe_routing,
     read_bool_env,
+    request_defaults_from_env,
     safe_extract_payload,
     validator_from,
 )
+from app.domain.communication_rubric import RubricValidationError, validate_edited_rubric
 from rubric_section import affirmed_flags, has_extractable_text, locate_phrase
 
 # Identifies the prompt *and* the validation that decides what is accepted from
@@ -169,6 +171,13 @@ def fallback_enabled(env: dict[str, str] | None = None) -> bool:
     if raw in {"0", "false", "no", "n", "off"}:
         return False
     return True
+
+
+def extraction_budget_seconds() -> float:
+    """The longest one extraction can take: its first call and every repair, each
+    ended by the router's own deadline. (Three or more fallback targets with no
+    ``LLM_TOTAL_TIMEOUT_SECONDS`` can take a little longer.)"""
+    return (MAX_REPAIR_PASSES + 1) * request_defaults_from_env().deadline_seconds()
 
 
 # ---------------------------------------------------------------- prompts
@@ -485,6 +494,15 @@ def _validate_payload(
             "criteria": criteria,
             "notes": notes.strip() if isinstance(notes, str) else "",
         }
+        if not issues:
+            # Not a fault of the extraction: a repair would pay for a call that
+            # invites the model to drop rubric text. A person trims it instead.
+            try:
+                validate_edited_rubric(payload)
+            except RubricValidationError as error:
+                warnings.extend(
+                    f"Before this rubric can be saved from the editor: {issue}" for issue in error.issues
+                )
     return payload, issues, warnings
 
 
@@ -528,6 +546,12 @@ def extract_rubric_with_llm(
         raise RubricLlmFallbackUnavailable("No LLM target is configured for the rubric fallback.")
 
     document = clip_text(document_text, MAX_DOCUMENT_CHARS, "rubric document")
+    unread = []
+    if len(document_text) > MAX_DOCUMENT_CHARS:
+        unread.append(
+            f"Only the first {MAX_DOCUMENT_CHARS:,} characters of the PDF's {len(document_text):,} were read; "
+            "check that the rubric does not continue after them."
+        )
     base_messages = build_extraction_messages(kind, document)
     messages = base_messages
     validator = validator_from(_json_object_check)
@@ -554,7 +578,7 @@ def extract_rubric_with_llm(
             last_data = data
             payload, issues, warnings = _validate_payload(kind, data, document, drop_ungrounded=False)
             if not issues:
-                return _success(kind, payload, response, warnings)
+                return _success(kind, payload, response, unread + warnings)
             last_issues = issues
         if attempt < MAX_REPAIR_PASSES:
             _log(f"{kind}: attempt {attempt + 1} invalid ({len(last_issues)} issue(s)); repairing")
@@ -563,7 +587,7 @@ def extract_rubric_with_llm(
     if last_data is not None:
         payload, issues, warnings = _validate_payload(kind, last_data, document, drop_ungrounded=True)
         if not issues:
-            return _success(kind, payload, response, warnings)
+            return _success(kind, payload, response, unread + warnings)
         last_issues = issues
     shown = "; ".join(last_issues[:5])
     raise RubricLlmFallbackFailed(f"LLM rubric extraction produced no valid {kind} rubric: {shown}")
@@ -600,6 +624,7 @@ __all__ = [
     "RubricLlmFallbackFailed",
     "LlmRubricExtraction",
     "fallback_enabled",
+    "extraction_budget_seconds",
     "extract_rubric_with_llm",
     "deterministic_provenance",
     "build_extraction_messages",

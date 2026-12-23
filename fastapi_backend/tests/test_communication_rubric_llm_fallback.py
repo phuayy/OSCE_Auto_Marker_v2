@@ -138,6 +138,15 @@ def test_gate_flags_empty_label() -> None:
     assert any("empty label" in i for i in parser.rubric_quality_issues(_payload([_c(1, label="  "), _c(2)])))
 
 
+def test_text_only_the_editor_would_refuse_costs_no_model_call(no_llm: list[Any]) -> None:
+    """The parser read it; the editor names what to trim before a save."""
+    long_text = "x" * 1500
+    payload = parser.build_payload(_text(3).replace("\nNotes:", f" {long_text}\nNotes:"))
+    assert long_text in payload["criteria"][-1]["indicators"][-1]
+    assert payload["extraction"] == {"method": "deterministic"}
+    assert no_llm == []
+
+
 # --- shared builder ---------------------------------------------------------
 
 

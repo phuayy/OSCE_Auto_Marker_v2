@@ -25,37 +25,50 @@ recorded as provenance only.
 
 Concurrency matters here because the markers of a panel start at the same
 moment and would otherwise all miss a cold cache together. One process takes an
-exclusive lock and extracts; the others wait for its result and adopt it. Every
-failure mode falls back to extracting in-process, so the cache can make a run
-faster but never makes one fail: no cache directory, an unwritable one, a
+exclusive lock and extracts; the others wait for its result and adopt it. The
+lock is the operating system's (``_try_lock``), so it is held exactly as long as
+its holder lives: a slow holder keeps it, a killed one drops it at once, and no
+clock is compared. An extraction made without the lock (the wait ran out, the
+lock file cannot be opened) still goes through ``_publish``, where the first
+entry wins and every later extractor returns that one instead of its own.
+
+Every failure mode falls back to extracting in-process, so the cache can make a
+run faster but never makes one fail: no cache directory, an unwritable one, a
 corrupt entry and a lock holder that dies all end in the same plain extraction
 the scripts did before this module existed.
 """
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import errno
 import hashlib
 import json
 import os
-import tempfile
-import threading
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from content_marking import (
     extract_rubric_criteria_from_case_study_rubric,
     read_file_as_context_text,
 )
 import rubric_llm_fallback
+import llm_bootstrap  # noqa: F401  (puts fastapi_backend on sys.path)
+from app.core.utils import atomic_replace
 from rubric_section import (
     diagnose_missing_rubric_section,
     has_extractable_text,
     locate_phrase,
     split_case_study_context_and_rubric,
 )
+from env_loader import load_env_file
+from scorer_env_allowlist import LLM_SCORER_ENV_ALLOWLIST
+from scorer_inputs import optional_directory, required_file, run_main
 
 
 # Bump when the extraction above starts producing different output for the same
@@ -68,29 +81,12 @@ CACHE_SCHEMA = "case-study-rubric-cache-v1"
 # rubric: the marker cannot produce a usable sheet from it.
 MIN_RUBRIC_CRITERIA = 2
 
-# A lock older than this belonged to a process that died holding it. Stealing it
-# is safe because the worst case is two processes extracting at once, which is
-# exactly the behaviour this module replaces.
-LOCK_STALE_SECONDS = 60.0
+# Windows refuses to replace an entry another program has open (a backup, a virus
+# scanner). Nine attempts wait about 13 s in all.
+_REPLACE_ATTEMPTS = 9
 
-# How long a process that lost the race waits for the holder's entry. A
-# deterministic extraction is well under a second, but an LLM extraction can take
-# minutes, not milliseconds. While the lock holder is
-# alive its lock is kept fresh (see ``_LockHeartbeat``), so waiters keep waiting
-# for it up to this hard cap. Sharing matters more
-# than speed here: markers routed to different models would otherwise each run
-# their own extraction, get different criteria lists and fail the panel's
-# alignment check.
-LLM_LOCK_WAIT_SECONDS = 600.0
-
-# How often a live holder touches its lock. Must stay well under
-# LOCK_STALE_SECONDS or a healthy holder looks dead.
-LOCK_HEARTBEAT_SECONDS = 5.0
-
-# When a holder releases the lock without publishing an entry (its extraction
-# failed), a waiter goes back and tries to take the lock itself, so extractions
-# still run one at a time. This bounds that loop.
-MAX_LOCK_ROUNDS = 8
+# How long to wait for another process's publish: longer than its attempts above.
+_PUBLISH_WAIT_SECONDS = 30.0
 
 _LOCK_POLL_SECONDS = 0.05
 
@@ -155,43 +151,31 @@ def load_case_study_rubric(
     if cached is not None:
         return cached
 
-    lock_path = cache_path.with_suffix(".lock")
-    for _round in range(MAX_LOCK_ROUNDS):
-        if _acquire_lock(lock_path):
-            with _LockHeartbeat(lock_path):
-                try:
-                    # Look again now that the lock is ours. The miss above was
-                    # read before the lock was tried, and a holder can run its
-                    # whole cycle - extract, publish, release - inside that gap;
-                    # the lock being free then means "finished", not "nobody
-                    # started", and its entry is already on disk.
-                    cached = _read_entry(cache_path, digest=digest, min_criteria=min_criteria)
-                    if cached is not None:
-                        return cached
-                    rubric = extract()
-                    _write_entry(cache_path, rubric)
-                    return rubric
-                finally:
-                    with contextlib.suppress(OSError):
-                        lock_path.unlink()
+    lock = _open_lock(cache_path.with_suffix(".lock"))
+    if lock is not None:
+        try:
+            # Another process may be extracting this exact PDF: its result is
+            # ours too, because markers routed to different models would each
+            # extract a different criteria list and fail the panel's alignment
+            # check. The wait covers every model call one extraction can make.
+            # When the holder ends without an entry, whoever gets the lock next
+            # extracts, so extractions stay one at a time.
+            deadline = time.monotonic() + rubric_llm_fallback.extraction_budget_seconds()
+            while not _try_lock(lock) and time.monotonic() < deadline:
+                cached = _read_entry(cache_path, digest=digest, min_criteria=min_criteria)
+                if cached is not None:
+                    return cached
+                time.sleep(_LOCK_POLL_SECONDS)
+            # Look again: the holder may have published and released since the
+            # last read, and a free lock then means "finished".
+            cached = _read_entry(cache_path, digest=digest, min_criteria=min_criteria)
+            if cached is not None:
+                return cached
+            return _publish(cache_path, extract(), min_criteria=min_criteria)
+        finally:
+            os.close(lock)
 
-        # Another process is extracting this exact PDF. Its result is ours too.
-        waited, timed_out = _await_entry(cache_path, lock_path, digest=digest, min_criteria=min_criteria)
-        if waited is not None:
-            return waited
-        if timed_out:
-            # Still held and fresh at the hard wait cap: stop waiting. Decided
-            # by the wait itself, not by re-checking the lock: another waiter
-            # may have taken it in the meantime, and reading that as "the
-            # holder outlived the cap" would put two extractions in flight.
-            break
-        # Released with no entry (the holder's extraction failed) or stale: go
-        # round again and try to take the lock, so extractions stay one at a
-        # time and a later success is shared.
-
-    # Cache directory unusable, or the holder outlived the wait cap: extract
-    # here, uncached by lock, as before the cache existed.
-    return extract()
+    return _publish(cache_path, extract(), min_criteria=min_criteria)
 
 
 def file_digest(path: Path) -> str:
@@ -311,7 +295,7 @@ def _read_entry(cache_path: Path, *, digest: str, min_criteria: int) -> CaseStud
     not be a way for a run to fail."""
     try:
         payload = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError: not JSON, or not even text
         return None
 
     if not isinstance(payload, dict):
@@ -330,7 +314,7 @@ def _read_entry(cache_path: Path, *, digest: str, min_criteria: int) -> CaseStud
         return None
     if not isinstance(context_text, str):
         return None
-    if not all(isinstance(item, dict) for item in criteria):
+    if not all(isinstance(item, dict) and isinstance(item.get("label"), str) for item in criteria):
         return None
 
     # Entries written before provenance existed are deterministic parses (the
@@ -372,14 +356,28 @@ def _llm_entry_is_current(extraction: dict[str, Any]) -> bool:
     return extraction.get("prompt_version") == rubric_llm_fallback.RUBRIC_EXTRACTION_PROMPT_VERSION
 
 
-def _write_entry(cache_path: Path, rubric: CaseStudyRubric) -> None:
-    """Publish an entry atomically, or leave the cache untouched.
+def _publish(cache_path: Path, rubric: CaseStudyRubric, *, min_criteria: int) -> CaseStudyRubric:
+    """Store ``rubric`` unless a usable entry is already there; the entry that
+    stands is returned, so everyone who extracted ends up with the same one."""
+    lock = _open_lock(cache_path.with_suffix(".publish.lock"))
+    try:
+        deadline = time.monotonic() + _PUBLISH_WAIT_SECONDS
+        while lock is not None and not _try_lock(lock) and time.monotonic() < deadline:
+            time.sleep(_LOCK_POLL_SECONDS)
+        published = _read_entry(cache_path, digest=rubric.digest, min_criteria=min_criteria)
+        if published is not None:
+            return published
+        _write_entry(cache_path, rubric)
+        return rubric
+    finally:
+        if lock is not None:
+            os.close(lock)
 
-    Temp file plus ``os.replace`` in the same directory, so a reader never sees
-    a half-written entry and a crash mid-write leaves nothing behind but a temp
-    file. A cache that cannot be written is not an error — the value is already
-    in hand.
-    """
+
+def _write_entry(cache_path: Path, rubric: CaseStudyRubric) -> None:
+    """Write an entry atomically, or leave the cache untouched. A cache that
+    cannot be written is not an error, the value is already in hand, but it is
+    reported: the next marker will extract a list of its own."""
     payload = {
         "schema": CACHE_SCHEMA,
         "extractorVersion": EXTRACTOR_VERSION,
@@ -390,133 +388,53 @@ def _write_entry(cache_path: Path, rubric: CaseStudyRubric) -> None:
         "contextText": rubric.context_text,
         "extraction": rubric.extraction,
     }
+    temp_path = cache_path.with_name(f".{cache_path.name}.{uuid4().hex}.tmp")
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=cache_path.parent,
-            prefix=f".{cache_path.stem}.",
-            suffix=".tmp",
-            delete=False,
+        temp_path.write_text(json.dumps(payload), encoding="utf-8")
+        atomic_replace(temp_path, cache_path, attempts=_REPLACE_ATTEMPTS)
+    except OSError as error:
+        print(
+            f"[case-study-rubric] The extracted criteria could not be stored in {cache_path}: {error}. "
+            "Other markers of this case study may extract a different list.",
+            file=sys.stderr,
+            flush=True,
         )
-        temp_path = Path(handle.name)
-        try:
-            with handle:
-                json.dump(payload, handle, ensure_ascii=True)
-            os.replace(temp_path, cache_path)
-        except BaseException:
-            with contextlib.suppress(OSError):
-                temp_path.unlink()
-            raise
-    except OSError:
-        return
+    finally:
+        with contextlib.suppress(OSError):
+            temp_path.unlink(missing_ok=True)
 
 
 # --- single-flight lock ------------------------------------------------------
 
 
-def _acquire_lock(lock_path: Path) -> bool:
-    """True when this process should do the extraction.
-
-    ``O_CREAT | O_EXCL`` is the portable "create it only if it does not exist"
-    primitive — it works the same on Windows and POSIX and needs no third-party
-    file-locking package. A lock that cannot be created for any reason other
-    than "already held" is reported as not acquired, which degrades to an
-    uncached extraction rather than to a failure.
-    """
+def _open_lock(lock_path: Path) -> int | None:
+    """A descriptor to lock, or ``None`` when the cache folder cannot be used.
+    The empty file stays behind: removing it could hand two processes a lock on
+    two different files of one name."""
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except FileExistsError:
-        return _steal_if_stale(lock_path)
-    except OSError:
-        return False
-    os.close(descriptor)
-    return True
-
-
-def _steal_if_stale(lock_path: Path) -> bool:
-    """Take over a lock whose holder died. False while the holder is alive."""
-    try:
-        age = time.time() - lock_path.stat().st_mtime
-    except OSError:
-        # It disappeared between the failed create and now: the holder finished.
-        return False
-    if age < LOCK_STALE_SECONDS:
-        return False
-    with contextlib.suppress(OSError):
-        lock_path.unlink()
-    try:
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-    except OSError:
-        return False
-    os.close(descriptor)
-    return True
-
-
-def _lock_age(lock_path: Path) -> float | None:
-    try:
-        return time.time() - lock_path.stat().st_mtime
+        return os.open(lock_path, os.O_CREAT | os.O_RDWR)
     except OSError:
         return None
 
 
-def _lock_is_live(lock_path: Path) -> bool:
-    """The lock exists and its holder has touched it recently."""
-    age = _lock_age(lock_path)
-    return age is not None and age < LOCK_STALE_SECONDS
+def _try_lock(descriptor: int) -> bool:
+    """Take the lock without waiting; False while another process holds it.
+    Closing the descriptor, or the process ending in any way, releases it."""
+    try:
+        if os.name == "nt":
+            import msvcrt
 
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
 
-class _LockHeartbeat:
-    """Keeps a held lock's mtime fresh from a daemon thread.
-
-    Without it a holder doing a minutes-long LLM extraction would look dead
-    after LOCK_STALE_SECONDS and get its lock stolen, putting two (differently
-    routed) extractions in flight.
-    """
-
-    def __init__(self, lock_path: Path) -> None:
-        self._lock_path = lock_path
-        self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._run, name="rubric-lock-heartbeat", daemon=True)
-
-    def _run(self) -> None:
-        interval = max(0.01, min(LOCK_HEARTBEAT_SECONDS, LOCK_STALE_SECONDS / 3))
-        while not self._stop.wait(interval):
-            with contextlib.suppress(OSError):
-                os.utime(self._lock_path)
-
-    def __enter__(self) -> "_LockHeartbeat":
-        self._thread.start()
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self._stop.set()
-        self._thread.join(timeout=2.0)
-
-
-def _await_entry(
-    cache_path: Path, lock_path: Path, *, digest: str, min_criteria: int
-) -> tuple[CaseStudyRubric | None, bool]:
-    """Poll for the lock holder's entry: ``(entry, timed_out)``.
-
-    Waits as long as the lock exists and is fresh (its holder is alive), up to
-    LLM_LOCK_WAIT_SECONDS. Returns early when the lock is released without an
-    entry (the holder's extraction failed) or goes stale (the holder died); the
-    caller then retries the lock itself rather than every waiter extracting at
-    once. ``timed_out`` is true only when the hard cap ran out with the lock
-    still live.
-    """
-    deadline = time.monotonic() + LLM_LOCK_WAIT_SECONDS
-    while time.monotonic() < deadline:
-        entry = _read_entry(cache_path, digest=digest, min_criteria=min_criteria)
-        if entry is not None:
-            return entry, False
-        if not _lock_is_live(lock_path):
-            return _read_entry(cache_path, digest=digest, min_criteria=min_criteria), False
-        time.sleep(_LOCK_POLL_SECONDS)
-    return _read_entry(cache_path, digest=digest, min_criteria=min_criteria), True
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        # Anything else is a filesystem without locks: carry on without one.
+        return error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
+    return True
 
 
 __all__ = [
@@ -530,3 +448,23 @@ __all__ = [
     "file_digest",
     "load_case_study_rubric",
 ]
+
+
+def main() -> int:
+    """Print the criteria labels as one line of JSON: how the API learns which
+    list a marker started now would mark against, by the markers' own rules."""
+    parser = argparse.ArgumentParser(description="Print a case study's criteria labels as JSON.")
+    parser.add_argument("--case-study", required=True, help="The case-study PDF.")
+    parser.add_argument("--rubric-cache", help="Directory of extracted rubrics, shared with the markers.")
+    args = parser.parse_args()
+    load_env_file(Path(__file__).resolve().parents[1], allowed_keys=LLM_SCORER_ENV_ALLOWLIST)
+    rubric = load_case_study_rubric(
+        required_file(args.case_study, flag="--case-study", label="Case-study PDF"),
+        cache_dir=optional_directory(args.rubric_cache),
+    )
+    print(json.dumps([item["label"] for item in rubric.criteria]))
+    return 0
+
+
+if __name__ == "__main__":
+    run_main(main, script_name="case_study_rubric")
