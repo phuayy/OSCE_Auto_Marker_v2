@@ -46,12 +46,23 @@ the script does, for anyone setting it up by hand or debugging it.
 | Project, billing, APIs | Picks or creates the project, links a billing account, enables Compute, Cloud Run, Cloud Build, Artifact Registry, Secret Manager, IAM and Storage |
 | GPU and zone | Reads the region's L4/T4 quota and picks a zone offering both, so the T4 fallback can work. It sets `GATE_MACHINE_PROFILES` to whichever of `g2-standard-8` and `n1-standard-8+nvidia-tesla-t4` have quota. With no quota it stops and says which quotas to request |
 | 1. The VM | Creates a Deep Learning VM image (NVIDIA driver preinstalled; newest CUDA 12.8+ family) on a `pd-balanced` disk (N1-compatible), with guest attributes on, a static IP and its own service account. Its startup script ([setup/vm-startup.sh](setup/vm-startup.sh)) installs the app on first boot: ffmpeg, PostgreSQL, uv, Node 22, `uv sync`, `npm run build`, the systemd unit from `deploy/systemd/`, the shutdown sudoers rule and the `.env` above. On later boots it does nothing unless setup shipped a new code bundle |
+| Backups | Creates the snapshot schedule `osce-marker-daily` and attaches it to the VM's disk. An existing deployment gets it on its next `setup.sh` or `setup.sh --update` (see **Daily backups** below) |
 | HTTPS and DNS | Caddy on the VM gets its own certificate. With no `--domain`, the name is `<ip>.sslip.io`, which resolves to the static IP with no DNS setup. `TRUSTED_PROXY_COUNT=1` and `TRUSTED_PROXY_IPS=127.0.0.1` are set for it |
 | 2. The gate | Creates `osceGate` (bound on the instance only) plus `osceGateOps` (`compute.zoneOperations.get`, on the project), the session secret in Secret Manager and a history bucket. It deploys the gate with `--env-vars-file`, because `--set-env-vars` splits the profile list at its comma |
 | Google sign-in | **Not automatable.** Google has no API for OAuth Web clients. The script prints the clicks and the exact origin (`https://osce-gate-<project-number>.<region>.run.app`, Cloud Run's deterministic URL), then waits for the client ID |
 | Weights | `TRANSCRIPTION_PREFETCH_MODELS` (on by default) downloads them in the background on the first boot |
 
-Settings that are not secret are saved to `gs://<project>-osce-deploy/config.env`, so a run from another computer finds them. Secrets (first admin password, gate cookie key, HuggingFace token) are in Secret Manager. `AUTH_SECRET`, `CREDENTIAL_ENCRYPTION_KEY` and the database password are generated on the VM once, in `/var/lib/osce-marker/secrets.env`, and never leave it. Put your own `.env` overrides in `/var/lib/osce-marker/extra.env`: they are appended last and survive updates. `setup.sh --update` ships the current commit; the VM applies it on its next start. `setup.sh --no-gate` builds everything except the start page and its Google sign-in client: the VM is created and started as usual, and once it has switched itself off you start it with `gcloud compute instances start osce-marker --zone <zone>`. Run setup again without the flag to add the start page.
+Settings that are not secret are saved to `gs://<project>-osce-deploy/config.env`, so a run from another computer finds them. Secrets (first admin password, gate cookie key, HuggingFace token) are in Secret Manager. `AUTH_SECRET`, `CREDENTIAL_ENCRYPTION_KEY` and the database password are generated on the VM once, in `/var/lib/osce-marker/secrets.env`, and never leave it. Put your own `.env` overrides in `/var/lib/osce-marker/extra.env` (see **Your own settings** below). `setup.sh --update` ships the current commit; the VM applies it on its next start. `setup.sh --no-gate` builds everything except the start page and its Google sign-in client: the VM is created and started as usual, and once it has switched itself off you start it with `gcloud compute instances start osce-marker --zone <zone>`. Run setup again without the flag to add the start page.
+
+### Your own settings (`extra.env`)
+
+`/var/lib/osce-marker/extra.env` holds `NAME=value` lines. They win over the values setup generates, survive updates, and are read at each install or update, not at every start.
+
+- **No comment after a value.** `NAME=5  # why` sets the value to `5  # why`. Put comments on their own line, starting with `#`.
+- **The first of two lines with the same name wins**, so change a line rather than adding a second one.
+- **A blank value does not clear a generated one.** `NAME=` is as if the line were not there.
+- **Switching off.** `IDLE_SHUTDOWN_MINUTES` must be a plain number (`0` means never switch off). Any other `IDLE_SHUTDOWN_` line is ignored, so a typing mistake cannot leave the GPU running; `/var/log/osce-install.log` then says `IGNORED line`.
+- **Lines from before this version.** They used to have no effect when setup generated the same name. They take effect at the next update, so read the file through before you update.
 
 ### The optional Cohere Transcribe engine (`--cohere`)
 
@@ -130,6 +141,78 @@ answers ready.
    updates are refused (`/var/lib/osce-marker/update-needs-operator`) until an
    operator fixes the VM and removes that file.
 
+## Daily backups
+
+Videos, scores, accounts and the database all live on the VM's one disk.
+`setup.sh` gives that disk a daily snapshot, taken by Google between 18:00 and
+19:00 UTC and kept for 14 days (`OSCE_SNAPSHOT_DAYS` and `OSCE_SNAPSHOT_TIME` in
+[setup/common.sh](setup/common.sh); change the days and run setup again).
+A new number of days applies to snapshots taken from then on. The ones that
+already exist keep the days they were made with, so delete those by hand if they
+must go sooner.
+
+- **The VM can be off.** The schedule belongs to the disk, not to the VM.
+  Check it once, the day after setup:
+  `gcloud compute snapshots list --filter=labels.osce_backup=daily`.
+- **Deleted videos stay in the snapshots.** A video deleted in the app, or
+  removed by `SESSION_VIDEO_RETENTION_DAYS`, can still be recovered from a
+  snapshot for up to 14 more days. Google then keeps the deleted snapshot in the
+  project's [recycle bin](https://docs.cloud.google.com/compute/docs/disks/retain-deleted-resources)
+  for 3 days more, whether the schedule, you or `teardown.sh` deleted it. So
+  count about **17 days** in what you tell students. The same goes for
+  transcripts, scores and accounts. Anyone who may read snapshots in the project
+  can read this data. The snapshots are stored in the VM's own region.
+- **To remove something at once**, delete the snapshots that hold it and then
+  empty them from the recycle bin. This cannot be undone:
+
+  ```bash
+  gcloud compute snapshots list --filter=labels.osce_backup=daily
+  gcloud compute snapshots delete NAME ...
+  gcloud beta compute recoverable-snapshots list --format="yaml(name, purgeTimestamp, originalResource)"
+  gcloud beta compute recoverable-snapshots delete RECOVERABLE_NAME
+  ```
+
+  The name in the recycle bin is the one its list shows. Setup leaves the bin's
+  3 days as they are, because the setting covers the whole project. To turn the
+  bin off for standard snapshots deleted from then on (not for those already in
+  it): `gcloud beta compute snapshot-recycle-bin-policy update --set-rule=default --standard-snapshots-retention-duration-days=0`.
+  The recycle bin is a Google preview feature, so check
+  [its page](https://docs.cloud.google.com/compute/docs/disks/configure-recycle-bin)
+  if a command is refused.
+- **Cost.** About US$0.05 per GB per month. The first snapshot holds what is in
+  use on the disk and later ones only what changed, so expect a few US dollars a
+  month, up to about US$10 for a full 200 GB disk, plus the videos deleted in
+  the last 14 days.
+- **Permissions.** No extra Google Cloud service is needed. The person who runs
+  setup needs *Compute Instance Admin (v1)*, which an owner or editor has. The
+  VM's and the gate's own accounts get nothing new.
+- **Removal.** `teardown.sh` deletes the VM with its disks, checks that the
+  disks are gone, and then deletes their scheduled snapshots. If a run stops half
+  way, run it again on the same computer and it finishes the rest. The recycle
+  bin still holds the snapshots for 3 days. With `--keep-disk` it keeps the
+  disks, their snapshots and the schedule.
+- **What it leaves, it lists.** At the end it names every disk that still exists
+  in the project: the marker's (backed up by the schedule, or on the VM until
+  now) with the commands to remove them, and any other as possibly the marker's,
+  because it cannot tell. Scheduled snapshots it does not know to be of a disk it
+  deleted (one you kept earlier, the old one after a restore, or after a second
+  run from another computer) are listed and left. The schedule then stays too,
+  because a snapshot whose schedule is gone never expires. Snapshots you took by
+  hand hold student data as well and are never touched: look for them with
+  `gcloud compute snapshots list`.
+
+To go back to a snapshot, with the VM switched off:
+
+```bash
+gcloud compute disks create osce-marker-restored --zone ZONE --type pd-balanced --source-snapshot SNAPSHOT
+gcloud compute instances detach-disk osce-marker --zone ZONE --disk osce-marker
+gcloud compute instances attach-disk osce-marker --zone ZONE --disk osce-marker-restored --boot
+bash deploy/gcp/setup.sh --update      # also gives the new disk its daily backup
+```
+
+Keep the old disk until the marker works on the new one, then delete it: it goes
+on being backed up, and `teardown.sh` lists it but leaves it.
+
 ## 1. The VM
 
 Create a GPU VM (for example `g2-standard-8` with one L4) from an image with
@@ -195,7 +278,7 @@ for the read side.
 cd deploy/gcp/gate
 gcloud run deploy osce-gate --source . --region REGION \
   --service-account osce-gate@PROJECT.iam.gserviceaccount.com \
-  --allow-unauthenticated --min-instances 0 --max-instances 2 \
+  --allow-unauthenticated --min-instances 0 --max-instances 1 \
   --set-env-vars GATE_PROJECT=PROJECT,GATE_ZONE=ZONE,GATE_INSTANCE=osce \
   --set-env-vars GATE_APP_URL=https://marker.example.org \
   --set-env-vars GATE_GOOGLE_CLIENT_ID=xxxx.apps.googleusercontent.com \

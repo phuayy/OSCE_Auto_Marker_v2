@@ -69,7 +69,7 @@ class ComputeClient(Protocol):
     def get_instance(self) -> InstanceState: ...
     def start_instance(self) -> str: ...
     def get_boot_attribute(self) -> str | None: ...
-    def operation_error(self, operation: str) -> str | None: ...
+    def get_operation(self, operation: str) -> OperationResult | None: ...
     def wait_operation(self, operation: str) -> OperationResult: ...
     def set_machine_type(self, machine_type: str) -> str: ...
     def set_accelerators(self, accelerators: tuple[tuple[str, int], ...]) -> str: ...
@@ -147,13 +147,16 @@ class RestComputeClient:
                 return str(item.get("value", ""))
         return None
 
-    def operation_error(self, operation: str) -> str | None:
-        """The start operation's error in plain words, or None while it is fine."""
+    def get_operation(self, operation: str) -> OperationResult | None:
+        """How the operation stands, or None for one there is no point in asking
+        about again: Google does not know it (it forgets finished ones after
+        some days), or this account may not read it."""
         response = self.session.get(f"{self.ref.base}/operations/{operation}", timeout=10)
-        if response.status_code == 404:
+        # Too many requests can also be a 403; that one passes.
+        if response.status_code in (400, 403, 404) and "ratelimitexceeded" not in response.text.lower():
             return None
         response.raise_for_status()
-        return describe_start_error(_operation_result(operation, response.json()))
+        return _operation_result(operation, response.json())
 
     def wait_operation(self, operation: str) -> OperationResult:
         """Block until the operation is done, or Compute's own wait gives up
