@@ -214,6 +214,9 @@ export function allowanceCovers(batch, needed, nowMs = Date.now()) {
  * aborted — cutting it off would strand a half-sent session, and its bytes are
  * already most of the way there.
  *
+ * `uploadSignal` is the sign-in the run belongs to: it cuts the transfers off
+ * too (see `submitUpload`), and the caller aborts `signal` with it.
+ *
  * A recording that fails after its session was reserved is marked failed on
  * its card and its upload aborted, because a failed upload keeps counting
  * against the account's concurrent-uploads cap until it is.
@@ -239,6 +242,7 @@ export async function runBatch({
   onSessionCreated,
   onItemFinished,
   signal,
+  uploadSignal,
   sleep = defaultSleep,
   retry = IN_FLIGHT_RETRY,
   batch: previousBatch = null,
@@ -334,6 +338,7 @@ export async function runBatch({
           api,
           transports,
           initiateHeaders,
+          signal: uploadSignal,
           onSessionCreated: (session) => {
             sessionId = session.id;
             if (initiateHeaders && allowance) allowance.remaining -= 1;
@@ -361,7 +366,7 @@ export async function runBatch({
         if (sessionId !== null) {
           tracker.fail(sessionId, message);
           if (uploadId) {
-            await api.apiJson(`/api/uploads/${uploadId}`, { method: 'DELETE', fallbackMessage: 'Could not abort the upload.' }).catch(() => {});
+            await api.apiJson(`/api/uploads/${uploadId}`, { method: 'DELETE', signal: uploadSignal, fallbackMessage: 'Could not abort the upload.' }).catch(() => {});
           }
         }
         return;
@@ -373,7 +378,7 @@ export async function runBatch({
     while (queue.length > 0 && !signal?.aborted) {
       const id = queue.shift();
       await upload(id);
-      onItemFinished?.(current.find((item) => item.id === id));
+      if (!uploadSignal?.aborted) onItemFinished?.(current.find((item) => item.id === id));
     }
   };
   await Promise.all(Array.from({ length: Math.min(batchConcurrency(limits), queue.length) }, worker));

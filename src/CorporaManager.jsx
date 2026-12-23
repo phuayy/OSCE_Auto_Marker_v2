@@ -9,8 +9,9 @@ import { apiJson } from '@/lib/apiFetch';
 // dashboard modal so the exact same UI serves both the Settings page and the
 // upload pre-flight "Manage corpora" modal. Self-contained: owns its own
 // fetching; parents that track the corpus picker pass onChanged/onCreated to
-// stay in sync.
-export default function CorporaManager({ onClose = null, onCreated = null, onChanged = null, titleId }) {
+// stay in sync. `readOnly` is for a marker: the API refuses their writes, so
+// they get the lists and the terms with nothing to edit or save.
+export default function CorporaManager({ readOnly = false, onClose = null, onCreated = null, onChanged = null, titleId }) {
   const [corpora, setCorpora] = useState([]);
   // False until the first list response, success or failure. `corpora` starts
   // empty, so without this the card said "No corpora yet" for the whole first
@@ -102,7 +103,7 @@ export default function CorporaManager({ onClose = null, onCreated = null, onCha
       <CardHeader>
         <CardTitle id={titleId} className="flex items-center gap-2 text-lg">
           <Mic className="h-5 w-5 text-cyan-700" aria-hidden="true" />
-          {editor ? (editor.id ? 'Edit corpus' : 'New corpus') : 'Transcription corpora'}
+          {editor ? (readOnly ? 'Corpus' : editor.id ? 'Edit corpus' : 'New corpus') : 'Transcription corpora'}
         </CardTitle>
         <CardDescription>
           Term lists that bias transcription towards case-specific vocabulary. Sessions keep a
@@ -126,6 +127,7 @@ export default function CorporaManager({ onClose = null, onCreated = null, onCha
                 type="text"
                 value={editor.name}
                 maxLength={120}
+                readOnly={readOnly}
                 autoFocus
                 onChange={(event) => setEditor({ ...editor, name: event.target.value })}
                 placeholder="e.g. Asthma (Adult)"
@@ -141,21 +143,26 @@ export default function CorporaManager({ onClose = null, onCreated = null, onCha
                 value={editor.termsText}
                 onChange={(event) => setEditor({ ...editor, termsText: event.target.value })}
                 rows={10}
+                readOnly={readOnly}
                 placeholder={'nasal block\nrunny nose\nparacetamol'}
                 className="mt-1 w-full resize-y rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800 outline-none focus:border-cyan-500 focus:ring-2 focus:ring-cyan-100"
               />
-              <p className="mt-1 text-xs text-slate-500">
-                Up to 200 terms; symptoms, medicines and phrases from this case study's rubric work best.
-              </p>
+              {!readOnly && (
+                <p className="mt-1 text-xs text-slate-500">
+                  Up to 200 terms; symptoms, medicines and phrases from this case study's rubric work best.
+                </p>
+              )}
             </div>
             <div className="flex items-center justify-end gap-2 pt-1">
               <Button variant="outline" size="sm" onClick={() => setEditor(null)} disabled={saving}>
                 Back
               </Button>
-              <Button size="sm" className="gap-2" onClick={saveEditor} disabled={saving}>
-                {saving && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-                Save corpus
-              </Button>
+              {!readOnly && (
+                <Button size="sm" className="gap-2" onClick={saveEditor} disabled={saving}>
+                  {saving && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+                  Save corpus
+                </Button>
+              )}
             </div>
           </>
         ) : (
@@ -168,7 +175,7 @@ export default function CorporaManager({ onClose = null, onCreated = null, onCha
               ) : null}
               {hasLoaded && corpora.length === 0 && (
                 <div className="rounded-xl border border-dashed border-slate-300 p-4 text-center text-sm text-slate-500">
-                  No corpora yet. Create one for this case study.
+                  No corpora yet. {readOnly ? 'An administrator can add one.' : 'Create one for this case study.'}
                 </div>
               )}
               {corpora.map((corpus) => (
@@ -182,16 +189,18 @@ export default function CorporaManager({ onClose = null, onCreated = null, onCha
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     <Button variant="outline" size="sm" onClick={() => openEditor(corpus)}>
-                      Edit
+                      {readOnly ? 'View' : 'Edit'}
                     </Button>
-                    <Button
-                      variant="destructive"
-                      size="sm"
-                      aria-label={`Delete corpus ${corpus.name}`}
-                      onClick={() => removeCorpus(corpus)}
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    </Button>
+                    {!readOnly && (
+                      <Button
+                        variant="destructive"
+                        size="sm"
+                        aria-label={`Delete corpus ${corpus.name}`}
+                        onClick={() => removeCorpus(corpus)}
+                      >
+                        <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      </Button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -204,10 +213,12 @@ export default function CorporaManager({ onClose = null, onCreated = null, onCha
               ) : (
                 <span />
               )}
-              <Button size="sm" className="gap-2" onClick={() => openEditor()}>
-                <Sparkles className="h-4 w-4" aria-hidden="true" />
-                New corpus
-              </Button>
+              {!readOnly && (
+                <Button size="sm" className="gap-2" onClick={() => openEditor()}>
+                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  New corpus
+                </Button>
+              )}
             </div>
           </>
         )}

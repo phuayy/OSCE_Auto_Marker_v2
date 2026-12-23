@@ -996,6 +996,22 @@ the list, so removing a row never repeats one. Cancel stops
 takes no allowance (the server refuses a batch of one). Each rubric asset is
 deduplicated by content hash server-side, so one PDF per session costs one asset.
 
+**An upload ends with the sign-in that started it.** The fetch shim attaches
+whatever token is stored when a request leaves, so an upload that outlived a
+sign-out went on as the next account. Every `submitUpload` takes
+`signInSignal()` (`auth.js`), aborted on a sign-out and on an expired session,
+and sends nothing after it fires. A sign-out clears the tab at once and then
+tries to discard the unfinished upload (`DELETE /api/uploads/{id}`) with the old
+token, held in memory only: an `initiate` still unanswered is let finish, since
+only its answer names the upload, and `POST /api/auth/logout` waits for the
+discard, at most 5 s and no longer than the page. An answer later than that, and
+an expired session, leave the upload to the expiry sweep; a Drive import whose
+acceptance (the 202) has reached the browser finishes on its own, and one still
+unanswered is discarded; a batch allowance reserved but unspent
+stays open until it expires, as there is no route to hand it back.
+A password change is not the end of a sign-in, and leaving the dashboard page
+does not stop an upload.
+
 **An early look at the video while it uploads.** `GET /api/uploads/{id}/probe`
 (owner-gated like its siblings, not an expensive operation) runs ffprobe over
 the first `HEAD_MAX_BYTES` (16 MiB) of the video as the local backend already
@@ -1353,7 +1369,9 @@ from deadlocking with a run storing a child's state. Analytics prefers the live
 Reads never write: unnamed legacy rows are named once at API startup
 (`SessionService.backfill_missing_names`) and get a read-time fallback
 otherwise. In the browser, [lib/sessionRename.js](src/lib/sessionRename.js)
-makes the server name win whenever a row is not being edited, reverts a refused
+makes the server name win whenever a row is not being edited, sends nothing when
+the text is still the name the edit began with (it may have been renamed
+elsewhere since), reverts a refused
 rename with an inline error, and the field is read-only for non-owners.
 
 **Who created a session.** Every session records its creator as a
@@ -2147,7 +2165,8 @@ opened-session view, and loads as its own chunk.
 - The identity (`userId, username, role, displayName, email`) is stored beside
   the token by `auth.js`; `AppShell` re-reads `/api/auth/me` once per token so a
   role changed by an administrator reaches the header on the next load. The
-  dashboard has no role logic: `AppShell` passes `onOpenUsers` only for an admin.
+  dashboard's only role logic is `lib/authz.js`: a marker's corpora dialog is
+  read-only (`CorporaManager readOnly`), and `AppShell` passes `onOpenUsers` only for an admin.
 - Every pre-login screen composes `components/AuthShell.jsx` — the dark frame
   the login screen always had, extracted so four screens share one.
 
@@ -2514,7 +2533,13 @@ structural test that fails if a bare `fetch(` comes back.
 
 Credentials are attached in exactly one place: `installFetchAuthShim` patches
 `window.fetch` for `/api/*` and clears the session on a 401, so `apiFetch` and
-anything else inherit it. (`authFetch` was a second, caller-less implementation
+anything else inherit it; a 401 for a token the same account has since replaced
+(a password change) is sent again on the new one instead, but never after a
+sign-out, so nothing asked for in one sign-in is replayed in the next. A 401
+that overtakes the password answer waits for it (at most 5 s) and is judged
+then. A token answered too late, to a password change whose sign-in has ended or
+to a login a later one replaced, is never stored: it is revoked, and the caller
+gets an aborted `ApiError`. (`authFetch` was a second, caller-less implementation
 of the same thing; it is gone.)
 
 **Analytics filters are over recordings, students, and the cascade between

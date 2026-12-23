@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, test } from 'node:test';
-import { clearStoredAuth, getStoredAuth, installFetchAuthShim, refreshIdentity, setStoredAuth } from '../src/auth.js';
+import { clearStoredAuth, getStoredAuth, installFetchAuthShim, logout, refreshIdentity, setStoredAuth } from '../src/auth.js';
 
 const originalWindow = globalThis.window;
 const originalFetch = globalThis.fetch;
@@ -59,6 +59,43 @@ for (const path of ['/api/auth/login', '/api/auth/login/?next=dashboard', '/api/
     assert.deepEqual(events, []);
   });
 }
+
+test('a request refused on a token its own account has since replaced is sent again on the new one', async () => {
+  const account = (userId, token) => setStoredAuth({ token, expiresAt: Date.now() + 3_600_000, username: userId, userId });
+  for (const [next, expected] of [['alice', ['Bearer old', 'Bearer new']], ['bob', ['Bearer old']]]) {
+    requests = [];
+    account('alice', 'old');
+    respond = async () => {
+      if (requests.length > 1) return new Response('{}');
+      account(next, 'new');
+      return new Response('{}', { status: 401 });
+    };
+    const response = await window.fetch('/api/uploads/u1/parts/2', { method: 'PUT', body: 'bytes' });
+    assert.deepEqual(requests.map(({ init }) => init.headers.get('Authorization')), expected);
+    assert.equal(response.status, next === 'alice' ? 200 : 401);
+    assert.equal(getStoredAuth().token, 'new');
+  }
+  assert.deepEqual(events, []);
+});
+
+test('a sign-out refused after the same account signed in again is not sent on the new token', async () => {
+  const account = (token) => setStoredAuth({ token, expiresAt: Date.now() + 3_600_000, username: 'alice', userId: 'alice' });
+  account('old');
+  let refuse;
+  respond = () => requests.length > 2 ? new Response('{}') : new Promise((resolve) => {
+    refuse = () => resolve(new Response('{}', { status: 401 }));
+  });
+  const deletion = window.fetch('/api/sessions/s1', { method: 'DELETE' });
+  const refuseDeletion = refuse;
+  logout();
+  account('new');
+  refuse();
+  refuseDeletion();
+  assert.equal((await deletion).status, 401);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(requests.map(({ init }) => init.headers.get('Authorization')), ['Bearer old', 'Bearer old']);
+  assert.equal(getStoredAuth().token, 'new');
+});
 
 test('missing credentials request login rather than announcing revocation', async () => {
   clearStoredAuth();
