@@ -69,7 +69,7 @@ class MultiSessionStore(SessionUpdateMixin):
     async def write(self, session: dict[str, Any]) -> None:
         self.sessions[str(session["id"])] = copy.deepcopy(session)
 
-    async def create_named(self, session: dict[str, Any]) -> None:
+    async def create_named(self, session: dict[str, Any], **_: Any) -> None:
         self.created.append(str(session["id"]))
         await self.write(session)
 

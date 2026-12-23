@@ -38,8 +38,9 @@ class SessionListFilter:
         workflow: str | None = None,
     ) -> "SessionListFilter":
         """Validate raw request values. Raises ``ValueError`` (the caller's 422)."""
-        # NFC like the names it is matched against (domain/session_names.py).
-        term = unicodedata.normalize("NFC", search or "").strip()
+        # NFC, single spaces and casefold, like the ``name_key`` it is matched
+        # against (domain/session_names.py).
+        term = " ".join(unicodedata.normalize("NFC", search or "").split())
         if len(term) > SESSION_SEARCH_MAX_LENGTH:
             raise ValueError(f"Search text must be at most {SESSION_SEARCH_MAX_LENGTH} characters.")
         known = {status.value for status in SessionStatus}
@@ -52,8 +53,8 @@ class SessionListFilter:
         except ValueError:
             raise ValueError("Workflow must be 'standard' or 'long'.") from None
         return cls(
-            # Lowercased here, not in SQL, so the cache key and the query agree.
-            search=term.lower() or None,
+            # Folded here, not in SQL, so the cache key and the query agree.
+            search=term.casefold() or None,
             statuses=tuple(sorted(requested)),
             created_by=(created_by or "").strip() or None,
             workflow=parsed_workflow,

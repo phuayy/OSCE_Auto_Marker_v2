@@ -10,6 +10,7 @@ from app.core.config import Settings
 from app.core.exceptions import AppError, StaleSessionError
 from app.core.utils import parse_iso
 from app.domain.session_names import (
+    SESSION_NAME_MAX_NUMBER,
     fallback_session_name,
     normalize_session_name,
     session_name_key,
@@ -119,11 +120,18 @@ class SessionService:
         """Ids of the clip-assessment children of a long-video session."""
         return await self.repository.list_child_ids(parent_session_id)
 
-    async def create_named(self, session: dict) -> None:
+    async def create_named(
+        self, session: dict, *,
+        numbered_name: Callable[[int], str] | None = None, reserved_keys: set[str] = frozenset(),
+    ) -> None:
+        """Create ``session`` under its name, or a numbered one when that is
+        taken; ``reserved_keys`` are names a number must not spell."""
         validate_session_payload(session)
         preferred_name = str(session.get("name") or "")
+        reserved = reserved_keys - {session_name_key(preferred_name)}
         await self.repository.write(
-            session, allocate_name=lambda used: self.reserve_unique_session_name(used, preferred_name),
+            session,
+            allocate_name=lambda used: self.reserve_unique_session_name(used | reserved, preferred_name, numbered_name),
         )
 
     async def backfill_missing_names(self) -> int:
@@ -241,16 +249,22 @@ class SessionService:
         result = await self.repository.rename(str(session_id), name)
         return await self.read(session_id), result
 
-    def reserve_unique_session_name(self, used_keys: set[str], preferred_name: str = "") -> str:
+    def reserve_unique_session_name(
+        self, used_keys: set[str], preferred_name: str = "", numbered_name: Callable[[int], str] | None = None,
+    ) -> str:
+        """``numbered_name(2)``, ``(3)`` ... spell the variants of a name whose end must not be cut."""
         base_preferred = normalize_session_name(preferred_name)[: self.settings.session_name_max_length]
         if base_preferred:
             base_key = session_name_key(base_preferred)
             if base_key not in used_keys:
                 used_keys.add(base_key)
                 return base_preferred
-            for index in range(2, 51):
+            for index in range(2, SESSION_NAME_MAX_NUMBER + 1):
                 suffix = f" {index}"
-                candidate = f"{base_preferred[:self.settings.session_name_max_length - len(suffix)]}{suffix}"
+                candidate = (
+                    numbered_name(index) if numbered_name is not None
+                    else f"{base_preferred[:self.settings.session_name_max_length - len(suffix)]}{suffix}"
+                )
                 key = session_name_key(candidate)
                 if key not in used_keys:
                     used_keys.add(key)
