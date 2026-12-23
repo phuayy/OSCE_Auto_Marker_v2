@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable
@@ -52,6 +53,10 @@ logger = logging.getLogger(__name__)
 # the router shipped carry the older "whisperx" key, which the frontend stage
 # gauge still recognises.
 TRANSCRIPTION_STEP = PipelineStep.TRANSCRIPTION
+
+
+def _digest(path: Path) -> str | None:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
 def _assign_output(key: str, value: Any) -> SessionMutator:
@@ -308,6 +313,8 @@ class PipelineService:
         transcript = await self._read_json(transcript_path)
         self._assert_transcript_has_segments(transcript, f"Cached transcript {transcript_path.name}")
 
+        await self._finish_interrupted_preprocess(session, transcript, transcript_path)
+
         if self.media.settings.enable_audio_professionalism:
             await self._ensure_audio_output(session)
 
@@ -435,6 +442,37 @@ class PipelineService:
         except Exception:
             logger.exception("Corpus correction failed for session %s; using uncorrected transcript.", session.get("id"))
 
+    async def _finish_interrupted_preprocess(
+        self, session: dict[str, Any], transcript: dict[str, Any], transcript_path: Path
+    ) -> None:
+        """Finish a clean-up an earlier attempt left ``running``: the run was
+        killed or cancelled inside it, and the scorers must not read the
+        uncorrected transcript because of that. A step in any other state is
+        settled, whatever the setting says now."""
+        step = PipelineStep.LLM_PREPROCESS
+        state = ((session.get("pipeline") or {}).get("steps") or {}).get(step) or {}
+        if state.get("status") != StepStatus.RUNNING:
+            return
+        outputs = session["outputs"]
+        marked = (OutputKey.AUDIO_PROFESSIONALISM, OutputKey.COMMUNICATION_SCORES, OutputKey.SCORES)
+        if not transcript.get("llmPreprocess") and any(outputs.get(key) for key in marked):
+            # An older build scored past the interruption. Rewriting the
+            # transcript now would leave the marks kept from then about a text
+            # nobody can read any more.
+            await self._mark_pipeline_step(
+                session,
+                step,
+                StepStatus.FAILED,
+                error="Interrupted before it finished; the marks were made against the uncorrected transcript. "
+                "Re-run the session to clean it up.",
+            )
+            return
+        subtitles = {
+            name: (outputs.get(key) or {}).get("absolutePath")
+            for name, key in (("srtAbsolutePath", OutputKey.SUBTITLE), ("vttAbsolutePath", OutputKey.SUBTITLE_TRACK))
+        }
+        await self._run_llm_preprocess(session, transcript, subtitles, transcript_path)
+
     async def _run_llm_preprocess(
         self,
         session: dict[str, Any],
@@ -447,32 +485,45 @@ class PipelineService:
         read live from the DB so a toggle applies to every subsequent run —
         clip children and Hatchet workers included. Best-effort: a failure is
         recorded on the step but never fails the run; scoring proceeds with
-        the uncorrected transcript (same policy as corpus corrections)."""
+        the uncorrected transcript (same policy as corpus corrections).
+
+        A transcript that already carries its report was cleaned by an attempt
+        killed before it could say so: only what follows the rewrite is done."""
         step = PipelineStep.LLM_PREPROCESS
-        enabled = (
-            self.preprocessor is not None
-            and self.preferences is not None
-            and await self.preferences.llm_preprocess_enabled(provenance_user_id(session))
-        )
-        if not enabled:
-            await self._mark_pipeline_step(session, step, StepStatus.SKIPPED)
-            return
-        await self._mark_pipeline_step(session, step, StepStatus.RUNNING)
+        report = transcript.get("llmPreprocess")
+        if not report:
+            enabled = (
+                self.preprocessor is not None
+                and self.preferences is not None
+                and await self.preferences.llm_preprocess_enabled(provenance_user_id(session))
+            )
+            if not enabled:
+                await self._mark_pipeline_step(session, step, StepStatus.SKIPPED)
+                return
+            await self._mark_pipeline_step(session, step, StepStatus.RUNNING)
+        subtitle_paths = [
+            Path(str(whisperx_outputs[key])) for key in ("srtAbsolutePath", "vttAbsolutePath") if whisperx_outputs.get(key)
+        ]
         try:
-            payload = await self.preprocessor.run(session, transcript_path)
-            rejected: list[dict[str, Any]] = []
-            changes = merge_corrected_segments(transcript, payload.get("segments") or [], rejected=rejected)
-            transcript["llmPreprocess"] = {
-                "applied": True,
-                "model": payload.get("model"),
-                "changes": changes,
-                # Corrections that would have changed what was said, not how
-                # it was transcribed; those segments keep the original text.
-                "rejected": rejected,
-            }
-            # Rewrite even with zero changes: the llmPreprocess report block is
-            # part of the transcript artifact.
-            await asyncio.to_thread(write_json_file, transcript_path, transcript)
+            if not report:
+                payload = await self.preprocessor.run(session, transcript_path)
+                rejected: list[dict[str, Any]] = []
+                changes = merge_corrected_segments(transcript, payload.get("segments") or [], rejected=rejected)
+                report = transcript["llmPreprocess"] = {
+                    "applied": True,
+                    "model": payload.get("model"),
+                    "changes": changes,
+                    # Corrections that would have changed what was said, not how
+                    # it was transcribed; those segments keep the original text.
+                    "rejected": rejected,
+                    # The subtitles these changes are still to be made in: a file
+                    # that no longer reads so has them, and is not patched twice.
+                    "subtitleDigests": {path.name: _digest(path) for path in subtitle_paths},
+                }
+                # Rewrite even with zero changes: the llmPreprocess report block is
+                # part of the transcript artifact.
+                await asyncio.to_thread(write_json_file, transcript_path, transcript)
+            changes, rejected = report["changes"], report.get("rejected") or []
             size_bytes = transcript_path.stat().st_size
 
             def record_size(current: dict[str, Any]) -> Any:
@@ -489,12 +540,10 @@ class PipelineService:
                 for replacement in diff_replacements(change["original"], change["corrected"])
             ]
             if subtitle_replacements:
-                for output_key in ("srtAbsolutePath", "vttAbsolutePath"):
-                    subtitle_path = whisperx_outputs.get(output_key)
-                    if subtitle_path:
-                        await asyncio.to_thread(
-                            apply_replacements_to_file, Path(str(subtitle_path)), subtitle_replacements
-                        )
+                for path in subtitle_paths:
+                    current_digest = _digest(path)
+                    if report.get("subtitleDigests", {}).get(path.name, current_digest) == current_digest:
+                        await asyncio.to_thread(apply_replacements_to_file, path, subtitle_replacements)
             await self.events.publish(
                 str(session["id"]),
                 "log",
@@ -595,8 +644,17 @@ class PipelineService:
         vtt_path = whisperx_outputs.get("vttAbsolutePath")
         if vtt_path:
             outputs_patch[OutputKey.SUBTITLE_TRACK] = artifact_metadata(Path(str(vtt_path)), f"/media/whisperx/{session_id}")
-        await self._commit(session, _merge_outputs(outputs_patch))
-        await self._mark_pipeline_step(session, PipelineStep.TRANSCRIPT_NORMALIZATION, StepStatus.COMPLETED)
+
+        def record_transcript(current: dict[str, Any]) -> Any:
+            # One write: once the transcript is recorded a retry reuses it, and
+            # has to find there that its clean-up is still to come.
+            _merge_outputs(outputs_patch)(current)
+            self._set_pipeline_step_state(current, PipelineStep.TRANSCRIPT_NORMALIZATION, StepStatus.COMPLETED)
+            self._set_pipeline_step_state(current, PipelineStep.LLM_PREPROCESS, StepStatus.RUNNING)
+            return None
+
+        await self._commit(session, record_transcript)
+        self._log_pipeline_step(session, PipelineStep.TRANSCRIPT_NORMALIZATION, StepStatus.COMPLETED)
         await self.events.publish(
             session_id,
             "milestone",

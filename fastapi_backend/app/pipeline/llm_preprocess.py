@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections import Counter
 from difflib import SequenceMatcher
 from enum import StrEnum
 from pathlib import Path
@@ -21,6 +22,7 @@ from app.core.json_utils import extract_json_object
 from app.core.process import CommandRunner
 from app.domain.actors import provenance_user_id
 from app.llm.credentials import with_default_key
+from app.pipeline.medicine_names import stated_prefixes
 from app.services.auth_service import AuthService
 from app.services.event_service import EventService
 
@@ -38,6 +40,8 @@ class PreprocessRejection(StrEnum):
     WORDS_REMOVED = "words_removed"
     NEGATION_CHANGED = "negation_changed"
     NUMBER_CHANGED = "number_changed"
+    OPPOSITE_FINDING = "opposite_finding"
+    WORDS_REORDERED = "words_reordered"
 
 
 # The floor on character similarity between the original and the proposed
@@ -101,6 +105,9 @@ NUMBER_WORDS = frozenset(
         "hundred", "thousand", "million", "half", "once", "twice",
     }
 )
+# Words whose place in a segment says nothing about it, so a grammar fix may move
+# one ("the pain in chest" -> "pain in the chest").
+_ARTICLES = frozenset({"a", "an", "the"})
 
 _APOSTROPHES = re.compile(r"['\u2019\u2018`]")
 _NON_WORD = re.compile(r"[^\w\s]")
@@ -132,6 +139,29 @@ def _is_number(word: str) -> bool:
 
 def _ratio(left: str, right: str) -> float:
     return SequenceMatcher(None, left, right, autojunk=False).ratio()
+
+
+def _says_the_opposite(before: list[str], after: list[str]) -> bool:
+    """A "hypo" that became a "hyper", or the reverse: opposite findings one
+    letter apart, never a respelling of each other. They are read in order, so
+    two that trade places count; one side may only say fewer of them (a dropped
+    stutter, a prefix no pattern recognises)."""
+    fewer, more = sorted((stated_prefixes(words) for words in (before, after)), key=len)
+    rest = iter(more)
+    return not all(prefix in rest for prefix in fewer)
+
+
+def _reordered(before: list[str], after: list[str]) -> bool:
+    """Whether the words both texts say come back in another order.
+
+    A respelling happens in place, so a moved word is a moved meaning: every
+    word of "I don't drink, I smoke" survives in "I drink, I don't smoke". Only
+    words said equally often in both are compared, so a dropped stutter or a
+    fragment that became part of a longer word does not count as a move.
+    """
+    said, proposed = Counter(before), Counter(after)
+    kept = {word for word, count in said.items() if proposed[word] == count and word not in _ARTICLES}
+    return [word for word in before if word in kept] != [word for word in after if word in kept]
 
 
 def judge_correction(original: str, proposed: str) -> PreprocessRejection | None:
@@ -166,6 +196,10 @@ def judge_correction(original: str, proposed: str) -> PreprocessRejection | None
         return PreprocessRejection.NEGATION_CHANGED
     if [w for w in before if _is_number(w)] != [w for w in after if _is_number(w)]:
         return PreprocessRejection.NUMBER_CHANGED
+    if _says_the_opposite(before, after):
+        return PreprocessRejection.OPPOSITE_FINDING
+    if _reordered(before, after):
+        return PreprocessRejection.WORDS_REORDERED
     return None
 
 

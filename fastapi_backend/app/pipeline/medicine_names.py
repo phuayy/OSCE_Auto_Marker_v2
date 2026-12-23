@@ -28,6 +28,7 @@ adjective "hypoglycaemic", the possessive "quinine's" and the hyphenated
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 MEDICINE_NAMES: frozenset[str] = frozenset(
     """
@@ -194,6 +195,30 @@ and a run over a general English word list are the sweeps that find the next
 one.
 """
 
+# What follows "hypo" or "hyper" in the words above, by its first letters
+# ("hyper|tensi|on"), then in other common words and as a transcriber hears it.
+_PREFIXED_WORD = re.compile(r"hyp(?:o|er)(\w{3,5})")
+_REMAINDERS: frozenset[str] = frozenset(
+    match[1] for match in map(_PREFIXED_WORD.match, CLINICAL_TERMS) if match
+) | frozenset(
+    """
+    tenshu tentio glyc glisee glysee gleyc thirio kali natri mobil troph lipid plas sensi reflex
+    volaem volem perfus uric activ acusis aesthe esthe emesis manic pnoea pnea keratot pituit
+    """.split()
+)
+_PREFIX_START = r"h(?:y|i|ie|ye|ay|igh|igher|eigh)pp?"
+# "e", "a", "i" or "u" and an "r" is "hyper"; an "o" is "hypo". "por", "power" and
+# "pro" could be either, so they are neither.
+_HYPER_SOUND = r"(?:[eaiu]{1,2}r+|r(?!o))e?"
+_HYPO_SOUND = r"e?o(?!o*u?r|wer)(?:le|e|w|h)?"
+_BEFORE_REMAINDER = f"(?={'|'.join(sorted(_REMAINDERS))})"
+_ANY_PREFIX = re.compile(f"{_PREFIX_START}(?:({_HYPER_SOUND})|{_HYPO_SOUND})")
+_NAMED_PREFIX = re.compile(
+    f"{_PREFIX_START}(?:({_HYPER_SOUND}){_BEFORE_REMAINDER}|{_HYPO_SOUND}{_BEFORE_REMAINDER})"
+)
+_LITERAL_PREFIX = re.compile(r"hyp(?:o|(er))")
+_NON_LETTERS = re.compile(r"[^a-z]+")
+
 PROTECTED_WORDS: frozenset[str] = MEDICINE_NAMES | CLINICAL_TERMS | COMMON_WORDS
 
 # Endings that make another form of the same word: "hypoglycaemic" and
@@ -237,3 +262,25 @@ def protected_stem(token: str) -> str | None:
     """
     stem = word_stem(fold_word(token))
     return stem if stem in PROTECTED_STEMS else None
+
+
+def stated_prefixes(words: Iterable[str], *, any_remainder: bool = False) -> list[str]:
+    """Every "hypo" and "hyper" the words say, in order.
+
+    The two state opposite findings, so nothing may turn one into the other. One
+    spelled out in a word always counts. One split or respelled across words
+    ("hi per tension", "high po glycaemia") counts when what follows it is
+    something the prefix is said of, so "hip operation" and "high potassium"
+    say neither. ``any_remainder`` drops that condition, for a caller that has
+    already matched the words to such a term.
+    """
+    pattern = _ANY_PREFIX if any_remainder else _NAMED_PREFIX
+    parts = [part for word in words for part in _NON_LETTERS.split(word.casefold()) if part]
+    kinds: list[str] = []
+    for index, part in enumerate(parts):
+        spelled = [match[1] for match in _LITERAL_PREFIX.finditer(part)]
+        if not spelled:
+            split = pattern.match("".join(parts[index:]))
+            spelled = [split[1]] if split else []
+        kinds.extend("hyper" if hyper else "hypo" for hyper in spelled)
+    return kinds
