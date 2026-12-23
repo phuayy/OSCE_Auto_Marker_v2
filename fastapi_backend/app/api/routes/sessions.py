@@ -7,6 +7,7 @@ from app.api.dependencies import (
     EXPENSIVE_OPERATION,
     charge_expensive_operation,
     current_actor,
+    get_auth_payload,
     get_container,
     require_session_owner,
 )
@@ -281,7 +282,9 @@ async def get_video_duration(session_id: str, container: AppContainer = Depends(
 
 
 @router.get("/{session_id}/events")
-async def session_events(session_id: str, container: AppContainer = Depends(get_container)) -> StreamingResponse:
+async def session_events(
+    session_id: str, request: Request, container: AppContainer = Depends(get_container)
+) -> StreamingResponse:
     if not container.settings.session_sse_enabled:
         raise HTTPException(
             status_code=410,
@@ -293,7 +296,7 @@ async def session_events(session_id: str, container: AppContainer = Depends(get_
         raise HTTPException(status_code=404, detail="Session not found.") from error
     stream = await container.events.connect(session_id)
     return StreamingResponse(
-        stream,
+        container.auth.guard_stream(get_auth_payload(request) or {}, stream),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",

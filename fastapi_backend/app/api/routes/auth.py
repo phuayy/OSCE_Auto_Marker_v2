@@ -69,15 +69,20 @@ async def me(request: Request, container: AppContainer = Depends(get_container))
 async def stream_ticket(request: Request, container: AppContainer = Depends(get_container)) -> dict[str, object]:
     """Mint a short-lived ticket for SSE/media URLs (requires a valid bearer token).
 
-    Stamped with the caller's own bearer ``tokenId`` as ``parentTokenId`` so
-    the ticket dies with that bearer on logout instead of outliving it — see
+    Stamped with the caller's own bearer ``tokenId`` and expiry so the ticket
+    dies with that bearer instead of outliving it — see
     ``AuthService.issue_stream_ticket``.
     """
     payload = get_auth_payload(request)
     if not payload:
         raise HTTPException(status_code=401, detail="Authentication required.")
     parent_token_id = str(payload.get("tokenId") or "") or None
-    ticket = await container.auth.issue_stream_ticket(str(payload["sub"]), parent_token_id=parent_token_id)
+    ticket = await container.auth.issue_stream_ticket(
+        str(payload["sub"]),
+        token_version=int(payload.get("tokenVersion") or 0),
+        parent_token_id=parent_token_id,
+        parent_expires_at=payload["expiresAt"],
+    )
     if ticket is None:
         raise HTTPException(status_code=401, detail="Authentication required.")
     return ticket

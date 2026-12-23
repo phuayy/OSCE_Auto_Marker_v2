@@ -169,6 +169,12 @@ def build_app(app_settings: Settings) -> FastAPI:
                 app_settings.max_pdf_upload_bytes + MULTIPART_OVERHEAD_BYTES,
                 "Case study",
             ),
+            RouteBodyLimit(
+                "POST",
+                re.compile(r"^/api/admin/communication-rubric(/drafts)?$"),
+                app_settings.max_pdf_upload_bytes + MULTIPART_OVERHEAD_BYTES,
+                "Communication rubric",
+            ),
         ),
     )
 

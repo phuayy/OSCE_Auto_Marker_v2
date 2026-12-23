@@ -1704,7 +1704,10 @@ actually runs cannot drift apart — the unit tests exercise real deliveries
 with it. Retries reuse `job_queue_service.compute_retry_backoff_seconds`
 rather than a fourth backoff implementation (see **Three backoff
 implementations** in the LLM Provider Layer section) — one equal-jitter curve,
-one place a redeployed schedule is tuned.
+one place a redeployed schedule is tuned. Each retry re-reads the
+subscription first: a rotated secret or a moved URL applies to it, and a
+subscription deleted, switched off or no longer listening for that event ends
+the delivery (the Test button is retried whatever event types are ticked).
 
 **The secret is stored in plaintext, deliberately.** It is not a credential
 *for* this system — it is the shared key the subscriber uses to verify our
@@ -1714,8 +1717,8 @@ creation; only a masked preview is.
 
 **A registered URL is a request-forgery surface, guarded once.**
 [core/webhook_url.py](fastapi_backend/app/core/webhook_url.py) resolves the
-host and refuses anything outside the public unicast range — loopback,
-link-local, the cloud metadata address — before a subscription is accepted
+host and refuses anything outside the public unicast range (loopback,
+link-local, the cloud metadata address, carrier-grade NAT) before a subscription is accepted
 and again before *every* delivery attempt, not just once before a delivery's
 retry loop (DNS can change between the two, and a retry's backoff is real
 wall-clock time for a hostname to rebind — `WebhookDispatcher.deliver`),
@@ -1774,8 +1777,10 @@ running first on the way in and last on the way out):
    limit; a route missing from it gets the generic cap): `PUT
    /api/uploads/{id}/parts/{n}`, capped at `UPLOAD_PART_SIZE_MB` (and
    `put_part` still checks the bytes it stored), and `PUT
-   /api/sessions/{id}/case-study`, capped at `MAX_PDF_UPLOAD_MB` plus a named
-   multipart-envelope allowance (the service checks the file's own bytes). The overrun is raised as `RequestBodyTooLarge`, a
+   /api/sessions/{id}/case-study` and the two rubric uploads, `POST
+   /api/admin/communication-rubric` and its `/drafts`, capped at
+   `MAX_PDF_UPLOAD_MB` plus a named multipart-envelope allowance (the service
+   checks the file's own bytes). The overrun is raised as `RequestBodyTooLarge`, a
    `fastapi.HTTPException` subclass, because FastAPI turns any other
    exception raised while parsing a body into a 400; for the same reason
    `http_error` passes an `HTTPException` through unchanged rather than
@@ -1892,7 +1897,19 @@ Short-lived **stream tickets** (`GET /api/auth/stream-ticket`) for SSE and
 bearer token that minted them: a ticket records that token's id as
 `parentTokenId`, and verification refuses it once that id is revoked, so a
 copied `?ticket=` URL stops working at logout rather than at its own expiry
-(a ticket minted before this carries no parent and lives out its TTL). `POST
+(a ticket minted before this carries no parent and lives out its TTL). A stream
+already open is re-checked the same way before every frame it sends, the
+keepalives of `/api/events` included (`AuthService.guard_stream`), and ends on a logout, a suspension, a delete, a
+password change, or when the bearer token behind it expires. The ticket carries
+that expiry too (`parentExpiresAt`), because a revocation is kept only until
+then; the ticket's own expiry does not end a stream. The browser shows the
+sign-in screen when its stream ended that way. During a database outage the
+caches answer with what they last read, so events are still sent; only when a
+cache must be rebuilt and cannot be are they held back, in the stream's bounded
+queue (256 on `/api/events`, `SSE_CLIENT_QUEUE_MAXSIZE` on the per-session
+stream). The per-session stream has no keepalive of its own, so a quiet one
+ends at its next event. A ticket is minted only on the token version its bearer
+was verified on, so a change landing in between leaves no ticket behind. `POST
 /api/auth/logout` revokes one token by writing its id to `revoked_tokens`
 (`token_revocation_repository.py`) — durable and cross-process, the same
 `SnapshotCache`-over-a-change-tracked-table shape `UserDirectory` uses over
@@ -1958,7 +1975,12 @@ the routes only translate. The last-admin rule is about the whole set, so it is
 judged on a count taken inside the write's own transaction, with the active
 admins locked (`UserRepository.active_admins_locked`: `FOR NO KEY UPDATE` in id
 order on PostgreSQL, the `BEGIN IMMEDIATE` write lock on SQLite). Two admins
-removing each other at once queue there, and the second is refused.
+removing each other at once queue there, and the second is refused. Accepting an
+invitation, a reset and an own password change hash first, then judge the link
+and the account again and write inside that same lock, so an account disabled or
+deleted while bcrypt ran stays that way. An invitation or reset link is judged
+and recorded inside it too (`_record_link`; the email goes out after), so none
+is recorded just after the suspension that should have voided it.
 
 **Account mail never holds a response up.** The reset email and the "password
 changed" notice go out from tracked background tasks
@@ -2577,7 +2599,7 @@ commit a filled-in sheet.
 | `SERVE_FRONTEND` / `FRONTEND_DIST_DIR` | `false` / `<root>/dist` | Serve the built frontend from the API at `/` (same origin as `/api`, so no CORS). `app/api/frontend.py`; a missing build is a startup warning and 404s, not a crash |
 | `DEV_SERVER_HOST` / `DEV_SERVER_PORT` / `PREVIEW_PORT` | `127.0.0.1` / `5173` / `4173` | Vite's own bind. The proxy target follows `API_HOST` / `API_PORT` (`scripts/dev-hosts.mjs` maps `0.0.0.0` to loopback) |
 | `CORS_ALLOW_ORIGINS` | `*` | Browser origins allowed to call `/api`. Moot when the frontend is served from the same origin; set it to that origin to clear the warning. `allow_credentials=False` is explicit alongside it — auth here is a bearer token the caller must already hold, never an ambient cookie, so a wildcard origin has nothing to ride |
-| `MAX_REQUEST_BODY_MB` | `2` | Body cap for every route except `PUT /api/uploads/{id}/parts/{n}`, which is capped at `UPLOAD_PART_SIZE_MB` instead. Enforced on the declared `Content-Length` and on the bytes actually received, so a chunked body cannot bypass it — see `app/core/body_limit.py` |
+| `MAX_REQUEST_BODY_MB` | `2` | Body cap for every route except the ones with a limit of their own: `PUT /api/uploads/{id}/parts/{n}` (`UPLOAD_PART_SIZE_MB`), and the case-study swap and communication-rubric uploads (`MAX_PDF_UPLOAD_MB`). Enforced on the declared `Content-Length` and on the bytes actually received, so a chunked body cannot bypass it — see `app/core/body_limit.py` |
 | `TRUSTED_PROXY_COUNT` | `0` | Reverse proxies in front. Must match the hop count or the login rate limit keys on the proxy's address. `scripts/run_api.py` starts uvicorn with `proxy_headers=False` so this app's own resolution (`client_ip()` in `api/dependencies.py`) is the only thing that ever honours `X-Forwarded-For` — uvicorn's own equivalent trusts loopback by default and would otherwise rewrite the client address *before* this setting is even consulted |
 | `TRUSTED_PROXY_IPS` | — (count-only) | The proxy's own address(es)/CIDRs, verified against the immediate TCP peer before `X-Forwarded-For` is trusted at all — hop-counting alone cannot tell a header the proxy added from one forged by a client reaching the API port directly, since both are the same length. Unset with `TRUSTED_PROXY_COUNT > 0`: a startup warning outside production; `ENVIRONMENT=production` refuses to start |
 | `TRUSTED_CLIENT_IP_HEADER` | — (off) | A header a trusted proxy *overwrites* with the real visitor address — `CF-Connecting-IP` behind a Cloudflare Tunnel, where the TCP peer is always loopback. Honoured only when the immediate peer is in `TRUSTED_PROXY_IPS` and the value parses as an IP; otherwise `client_ip()` falls through to the `X-Forwarded-For` logic. Set without `TRUSTED_PROXY_IPS`: a startup warning; `ENVIRONMENT=production` refuses to start. See [docs/deployment-self-hosted-pc.md](docs/deployment-self-hosted-pc.md) |
@@ -2625,7 +2647,7 @@ commit a filled-in sheet.
 | `IDLE_SHUTDOWN_MINUTES` | `0` | On-demand hosting ([deploy/gcp/README.md](deploy/gcp/README.md)): after this many minutes with no signed-in user acting and no job queued/running, upload assembling or upload still inside its transfer window (a direct-to-GCS transfer never touches the API), the API runs `IDLE_SHUTDOWN_COMMAND`. Work in flight restarts the window. `0` = always on. API role only (`services/idle_shutdown_service.py`) |
 | `UPLOAD_EXPIRY_SWEEP_INTERVAL_SECONDS` | `3600` (1h) | How often the API reclaims uploads abandoned mid-transfer (`AsyncUploadService.recover_expired_uploads`) after the one it always runs at startup; `0` disables the timer. API role only; shares `core.tasks.periodic_loop` with the video-retention sweep |
 | `IDLE_SHUTDOWN_CHECK_INTERVAL_SECONDS` / `IDLE_SHUTDOWN_COMMAND` | `60` / `sudo -n /usr/sbin/shutdown -h now` | How often the idle check runs, and what it runs (shlex-split, no shell; a failure is retried next tick) |
-| `BOOT_STAGE_REPORTING` | `false` | Write `"<stage> <unix seconds>"` to the GCE guest attribute `osce/boot` at each startup step (`app-starting`, `database`, `loading`, `ready`, and `stopping` before an idle shutdown), so the Cloud Run start gate can show the boot while HTTP is not up. Best effort; GCE only. The VM's install script and boot watchdog also write `failed <unix seconds>` there when the app will not come up; the gate shows it as `boot-failed` |
+| `BOOT_STAGE_REPORTING` | `false` | Write `"<stage> <unix seconds>"` to the GCE guest attribute `osce/boot` at each startup step (`app-starting`, `database`, `loading`, `ready`, and `stopping` before an idle shutdown, put back to `ready`, with its original time, if its command fails), so the Cloud Run start gate can show the boot while HTTP is not up. Best effort; GCE only. The VM's install script and boot watchdog also write `failed <unix seconds>` there when the app will not come up; the gate shows it as `boot-failed` |
 | `STORAGE_BACKEND` | `local` | `local` (parts through the API) or `gcs` (direct-to-bucket resumable uploads) |
 | `OBJECT_STORAGE_ROOT` | `storage/objects` | Local backend only: where committed objects live. Served verbatim by the `/media/source` mount |
 | `OBJECT_STORAGE_STAGING_ROOT` | `storage/objects_staging` | Local backend only: where an upload's parts are assembled while still in flight. Deliberately **not** under `OBJECT_STORAGE_ROOT` — that whole tree is public via `/media/source`, and a part on its way there is not something a stream ticket should be able to fetch |

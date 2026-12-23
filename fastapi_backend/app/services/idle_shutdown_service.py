@@ -125,11 +125,18 @@ class IdleShutdownService:
             idle // 60,
             self.threshold_seconds // 60,
         )
+        # Before the command, not after it: the shutdown it starts can end this
+        # process while it is still returning. A command that did not work takes
+        # the stage back, or the start page would hide the link of a running app.
         await self.boot_stage.report(BootStage.STOPPING)
-        if await self._run_command():
-            self._shutdown_issued = True
-            return True
-        return False
+        try:
+            self._shutdown_issued = await self._run_command()
+        except Exception:
+            await self.boot_stage.report(BootStage.READY)
+            raise
+        if not self._shutdown_issued:
+            await self.boot_stage.report(BootStage.READY)
+        return self._shutdown_issued
 
     async def loop(self) -> None:
         """Template: ``core.tasks.periodic_loop`` —
