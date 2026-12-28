@@ -144,7 +144,7 @@ class Sandbox:
                 export SANDBOX="{self.root}" OSCE_APP_DIR="{self.app}" OSCE_DATA_DIR="{self.data}"
                 export OSCE_LOG="{self.root}/install.log" OSCE_STARTUP_SOURCE_ONLY=1
                 export OSCE_READY_TRIES=2 OSCE_READY_SLEEP=0 OSCE_UV_BIN="{self.bin}/uv"
-                export PATH="{self.bin}:$PATH"
+                export PATH="$(cd "{self.bin}" && pwd):$PATH"  # bash splits C:\\x at its colon
                 set -Eeuo pipefail
                 source "{SCRIPT}"
                 as_user() {{ "$@"; }}
@@ -430,7 +430,7 @@ class Watchdog:
             "OSCE_APP_DIR": str(sb.app),
             "OSCE_UPTIME_FILE": str(uptime),
             "OSCE_WATCHDOG_STATE_DIR": str(sb.root / "wd"),
-            "PATH": f"{sb.bin}:{os.environ['PATH']}",
+            "PATH": f"{sb.bin}{os.pathsep}{os.environ['PATH']}",
             **(extra or {}),
         }
         return subprocess.run([BASH, str(self.script)], capture_output=True, text=True, timeout=30, env=env)

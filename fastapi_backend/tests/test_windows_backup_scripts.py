@@ -471,6 +471,12 @@ def test_a_folder_the_backup_may_not_read_is_not_taken_for_deleted(shell: str, h
     icacls(private / "a.mp4", "/deny", f"{user}:(RA)")
     icacls(private, "/deny", f"{user}:(RD)")
     try:
+        try:
+            os.listdir(private)
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("this account reads past a deny (an elevated administrator, as on a CI runner)")
         failures = _in_module(
             shell,
             host,
