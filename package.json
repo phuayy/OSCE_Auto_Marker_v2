@@ -22,6 +22,7 @@
     "db:check": "uv run --no-sync python scripts/check_database.py",
     "test:api": "uv run --no-sync python -m pytest fastapi_backend/tests",
     "test:ui": "node --test \"test/*.test.mjs\"",
+    "test:e2e": "node --test e2e/smoke.test.mjs",
     "lint": "npm run lint:ui && npm run lint:api && npm run enums:check",
     "lint:ui": "eslint src",
     "lint:api": "uv run --no-sync ruff check fastapi_backend/app scripts",
@@ -42,6 +43,7 @@
     "eslint": "10.12.0",
     "eslint-plugin-react-hooks": "7.1.1",
     "globals": "17.13.0",
+    "playwright-core": "1.66.1",
     "postcss": "^8.5.28",
     "tailwindcss": "^3.4.19",
     "vite": "^8.3.2"

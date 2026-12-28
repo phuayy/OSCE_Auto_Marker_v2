@@ -299,6 +299,7 @@ Invoke-RestMethod http://localhost:8787/api/health/ready
 
 npm run test:api      # backend pytest suite
 npm run test:ui       # frontend node --test suite
+npm run test:e2e      # browser smoke tests; build first, needs Chrome and ffmpeg
 npm run build         # production frontend build
 ```
 
