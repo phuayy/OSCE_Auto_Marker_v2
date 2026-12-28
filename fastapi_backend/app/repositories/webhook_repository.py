@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 from app.core.utils import utc_iso
 from app.database.models import WebhookDeliveryRecord, WebhookSubscriptionRecord, utc_now
 from app.database.orm import OrmDatabase
+from app.domain.enums import WebhookDeliveryStatus
 
 
 logger = logging.getLogger(__name__)
@@ -235,7 +236,7 @@ class WebhookRepository:
                     record.last_status_code = status_code
                     record.last_error = error
                     record.consecutive_failures = (
-                        0 if status == "succeeded" else int(record.consecutive_failures or 0) + 1
+                        0 if status == WebhookDeliveryStatus.SUCCEEDED else int(record.consecutive_failures or 0) + 1
                     )
             await self._prune_deliveries(subscription_id)
         except Exception:

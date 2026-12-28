@@ -19,6 +19,14 @@ test('reads message and issues from a dict detail', () => {
   });
 });
 
+test('reads the issues beside the error, as the API answers a refused save', () => {
+  const result = extractRubricIssues({
+    message: 'The rubric has problems.',
+    body: { error: 'The rubric has problems.', issues: ['Criterion 1 needs a label.'] },
+  });
+  assert.deepEqual(result, { message: 'The rubric has problems.', issues: ['Criterion 1 needs a label.'] });
+});
+
 test('falls back to the error message for a string detail', () => {
   const result = extractRubricIssues({ message: 'Draft expired.', body: { detail: 'Draft expired.' } });
   assert.deepEqual(result, { message: 'Draft expired.', issues: [] });

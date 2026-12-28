@@ -173,7 +173,7 @@ def test_a_marker_cannot_store_a_deployment_scoped_option(tmp_path: Path, option
         response = getattr(client, method)("/api/settings", json=payload, headers=_headers(marker_token))
         assert response.status_code in (400, 403), response.text
         if response.status_code == 403:
-            assert "deployment setting" in response.json()["detail"]
+            assert "deployment setting" in response.json()["error"]
 
     # Nothing reached the marker's row.
     assert client.get("/api/settings", headers=_headers(marker_token)).json()["overrides"] == {}
@@ -187,7 +187,7 @@ def test_a_valid_chain_from_a_marker_is_still_a_403(tmp_path: Path) -> None:
         headers=_headers(marker_token),
     )
     assert response.status_code == 403
-    assert "whisperx.audioFilters" in response.json()["detail"]
+    assert "whisperx.audioFilters" in response.json()["error"]
 
 
 def test_a_marker_may_still_tune_user_scoped_options(tmp_path: Path) -> None:

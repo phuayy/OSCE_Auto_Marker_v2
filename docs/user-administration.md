@@ -12,9 +12,11 @@ shape it has, and what was rejected.
 
 ## What was wanted
 
-* Two roles. **Admin**: everything, plus account management. **Marker**:
-  everything the app does — upload, assess, split, settings, analytics — but
-  no account management.
+* Two roles. **Marker**: upload, assess, split, analytics and their own
+  settings; sees every session but changes only their own. **Admin**: all of
+  that on anyone's sessions, plus account management and what the whole
+  deployment shares — default settings, provider keys, corpora, the
+  communication rubric, webhooks.
 * A first administrator that exists on first boot, and an upgraded deployment
   that keeps the credentials it already had.
 * Markers added by **email address**: the marker proves control of the mailbox

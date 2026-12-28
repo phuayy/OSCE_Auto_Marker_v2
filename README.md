@@ -477,12 +477,14 @@ for the providers actually named.
 | `GET .../transcript` · `/scores` · `/communication-scores` · `/audio-professionalism` | Result payloads |
 | `POST .../auto-crop` · `.../clips/manual` · `.../clips/{cid}/recrop` · `.../clips/{cid}/assess` | Long-video clip workflow (all 202, queue-driven) |
 | `GET /api/sessions/{id}/clip-summaries` | Aggregate per-student summary for a long session |
-| `GET/PUT/PATCH /api/settings` · `/transcription-engines` · `/segmentation-presets` · `/llm-providers*` | Global settings: model routing, marking mode, transcription engine, custom providers, provider keys |
+| `GET/PUT/PATCH /api/settings` · `DELETE .../{key}` · `GET .../transcription-engines` · `/segmentation-presets` · `/llm-providers` | The account's own settings (model routing, marking mode, transcription engine, score display) over the deployment defaults |
+| `GET/PUT/PATCH /api/admin/settings` · `.../llm-providers*` | Deployment defaults, custom providers, provider keys — administrators only |
 | `GET /api/analytics/assessments` | Flat per-result rows for the analytics page, with session/student filters |
-| `GET/POST/PUT/DELETE /api/corpora` | Clinical term corpus CRUD (transcript correction) |
-| `GET/POST/PUT/DELETE /api/webhooks` | Outbound event webhook subscriptions (SSRF-guarded URL validation) |
+| `GET /api/corpora` · `POST/PUT/DELETE /api/admin/corpora` | Clinical term corpora (transcript correction): every marker reads, administrators write |
+| `GET/POST/PUT/DELETE /api/admin/webhooks` | Outbound event webhook subscriptions (SSRF-guarded URL validation) — administrators only, reads included |
 | `GET/POST /api/notifications` | Task-completion notification history |
-| `GET /api/health` · `GET /api/health/ready` | Liveness / readiness (DB, storage, ffmpeg, transcription engine, human detector, caches) |
+| `GET /api/health` · `GET /api/health/ready` | Liveness / readiness (database, change tracking, storage; no sign-in) |
+| `GET /api/admin/health/diagnostics` | The same checks plus ffmpeg, transcription engine, human detector, caches (administrators only) |
 | `GET /media/...` | Auth-gated static artifacts (videos, clips, transcripts, scores) |
 
 ---
@@ -514,7 +516,7 @@ Keep it fresh after a batch of edits with `codegraph sync .` (seconds, increment
 | API hangs / "Loading sessions..." forever | You probably launched two API stacks. `taskkill` stray `python.exe` processes and start one instance |
 | CUDA out-of-memory during transcription | `WHISPERX_COMPUTE_TYPE=int8` in `.env` (~1.5 GB, near-identical accuracy) |
 | "Could not locate rubric section in case-study PDF" | The uploaded PDF has no embedded "Analytical Checklist" section — wrong file or a scanned/image-only PDF |
-| Human detection job says fallback to bells | First run needs internet for the ~80 MB RT-DETR weights, or torch/transformers missing — check `GET /api/health/ready` → `humanDetector` |
+| Human detection job says fallback to bells | First run needs internet for the ~80 MB RT-DETR weights, or torch/transformers missing — check `GET /api/admin/health/diagnostics` → `checks.humanDetector` (administrators only) |
 | A session that selected Cohere Transcribe was transcribed with WhisperX | Its environment is missing or incomplete: `uv sync --frozen --project engines/cohere-transcribe` (`npm run py:sync:cohere`). Or `WHISPERX_LANGUAGE` is one it does not know; Settings → Transcription says which |
 | Hatchet jobs sit queued | Ensure the worker is running (`npm run dev:worker`) and `HATCHET_CLIENT_TOKEN` is valid; the worker's redispatch loop recovers undispatched jobs |
 | Backend edits not applied | `npm run dev:api` runs without auto-reload by default — Ctrl+C and rerun, or use `uv run python scripts/run_api.py --reload` |

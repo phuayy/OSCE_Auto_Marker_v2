@@ -103,7 +103,7 @@ def test_an_upload_refused_by_the_concurrent_cap_does_not_spend_the_hourly_budge
     assert first.status_code == 201
     over_cap = client.post("/api/uploads/initiate", headers=headers, json=VALID_UPLOAD)
     assert over_cap.status_code == 429
-    assert "in flight" in over_cap.json()["detail"], "refused by the upload cap, not by the hourly budget"
+    assert "in flight" in over_cap.json()["error"], "refused by the upload cap, not by the hourly budget"
     assert client.delete(f"/api/uploads/{first.json()['uploadId']}", headers=headers).status_code == 200
 
     second = client.post("/api/uploads/initiate", headers=headers, json=VALID_UPLOAD)

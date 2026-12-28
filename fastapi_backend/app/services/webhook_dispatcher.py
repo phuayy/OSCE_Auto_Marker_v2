@@ -11,6 +11,7 @@ from typing import Any
 from app.core.config import Settings
 from app.core.logging_utils import log_context
 from app.core.webhook_url import WebhookUrlError, validate_webhook_url
+from app.domain.enums import WebhookDeliveryStatus
 from app.domain.notifications import NotificationType, event_types_match
 from app.repositories.webhook_repository import WebhookRepository
 
@@ -235,7 +236,7 @@ class WebhookDispatcher:
                     notification_id=notification.get("id"),
                     event_type=event_type,
                     attempt=attempt,
-                    status="failed",
+                    status=WebhookDeliveryStatus.FAILED,
                     error=str(error)[:_MAX_ERROR_CHARS],
                 )
                 logger.warning("Refusing webhook delivery to unsafe URL: %s", error, extra=context)
@@ -273,7 +274,7 @@ class WebhookDispatcher:
                 notification_id=notification.get("id"),
                 event_type=event_type,
                 attempt=attempt,
-                status="succeeded" if succeeded else "failed",
+                status=WebhookDeliveryStatus.SUCCEEDED if succeeded else WebhookDeliveryStatus.FAILED,
                 status_code=status_code,
                 error=None if succeeded else error,
                 duration_ms=duration_ms,

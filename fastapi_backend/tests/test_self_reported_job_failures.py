@@ -223,7 +223,7 @@ def _run_auto_crop(container, session_id: str, monkeypatch, failures: int):
         return 120.0
 
     async def bells(*_a, **_k):
-        return {"clipRanges": [{"start": 0.0, "end": 60.0}, {"start": 60.0, "end": 120.0}], "source": "bells"}
+        return {"clipRanges": [{"start": 0.0, "end": 60.0}, {"start": 60.0, "end": 120.0}], "source": {"detector": "bells"}}
 
     monkeypatch.setattr(container.clips.media, "get_video_duration_seconds", flaky_duration)
     monkeypatch.setattr(container.clips, "_run_segmentation", bells)

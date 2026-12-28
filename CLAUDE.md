@@ -266,7 +266,7 @@ OSCE-AI-FYP/
 │       │       ├── users.py             # /api/admin/users/** — router-level require_admin
 │       │       ├── health.py            # /api/health (liveness) + /api/health/ready (readiness, minimal) + /api/admin/health/diagnostics (binaries/caches/leases/media encoder, admin-only)
 │       │       ├── jobs.py              # /api/jobs/**
-│       │       ├── rubrics.py           # /api/rubrics/**
+│       │       ├── rubrics.py           # /api/communication-rubric/** (read, every marker) + /api/admin/communication-rubric/** (write)
 │       │       ├── media.py             # /media/** static file serving (auth-gated)
 │       │       ├── notifications.py     # /api/notifications (list, mark one read, mark all read)
 │       │       ├── corpora.py           # /api/corpora (read, every marker) + /api/admin/corpora (write)
@@ -371,7 +371,7 @@ The prefetch is the one startup step that is spawned rather than awaited: it dow
 
 Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. See [alembic/README.md](fastapi_backend/alembic/README.md).
 
-Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
+Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py`. Account and queue races, webhook deliveries and clip names have PostgreSQL cases too; the list CI runs is the `postgres` job in `.github/workflows/ci.yml`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
 
 ---
 
@@ -1109,7 +1109,7 @@ Defined in [models.py](fastapi_backend/app/database/models.py):
 | `llm_providers` | `CustomProviderRecord` | Scoring providers an operator defined at runtime — endpoint, auth placement, versions, extra headers/query/body. No key column: the credential lives in `provider_credentials` like every other provider's |
 | `users` | `UserRecord` | Accounts: `username` / `email` (lowercased, unique), `display_name`, `role` (`admin` \| `marker`), `status` (`invited` \| `active` \| `disabled`), bcrypt `password_hash` (null while invited), `token_version` — bumped by activation, a password change/reset and suspension, so every bearer token the account holds dies on its next request |
 | `user_action_tokens` | `UserActionTokenRecord` | The emailed capabilities: `purpose` (`invite` \| `password_reset`), SHA-256 `token_hash` (the token itself is never stored), `expires_at`, `used_at` (set by an atomic conditional update — single use, and a resend voids the earlier link) |
-| `app_settings` | `AppSettingRecord` | Global key/value settings — model routing, marking mode + panel, transcription engine, preprocess toggle — written by `PUT /api/settings` (replace) or `PATCH /api/settings` (merge only the keys sent; what the settings cards use, so no card can revert another's save) |
+| `app_settings` | `AppSettingRecord` | Global key/value settings — model routing, marking mode + panel, transcription engine, preprocess toggle — written by `PUT /api/admin/settings` (replace) or `PATCH /api/admin/settings` (merge only the keys sent; what the settings cards use, so no card can revert another's save) |
 | `user_settings` | `UserSettingRecord` | One row per account: its overrides of the user-scoped keys, as one JSON document — see **Two-tier settings** |
 | `corpora` | `CorpusRecord` | Named term lists (`terms: list[str]`) that bias WhisperX `--hotwords` and drive deterministic transcript correction; picked per session at upload time and snapshotted into the session payload, so editing or deleting a corpus never affects a session that already used it |
 | `webhook_subscriptions` | `WebhookSubscriptionRecord` | Outbound HTTP endpoints registered for notification events — URL, HMAC secret (plaintext; it is the shared signing key, not a credential *for* this system), subscribed event types, and a denormalised summary of the most recent delivery for the management UI |
@@ -1890,7 +1890,9 @@ that ever decides what a proxy is allowed to claim.
 Design and the reasoning behind it: [docs/user-administration.md](docs/user-administration.md).
 
 **Accounts are rows** (`users`), with two roles — `admin` is `marker` plus
-account management; a marker can do everything else — and three statuses
+everything under `/api/admin` (accounts, deployment settings and provider keys,
+corpora, the communication rubric, webhooks, prompt versions, diagnostics) and
+the right to change other people's sessions — and three statuses
 (`invited`, `active`, `disabled`). The vocabulary is
 [domain/users.py](fastapi_backend/app/domain/users.py) and is guarded by
 `test_status_vocabulary.py` like every other status word. There is no
@@ -1991,10 +1993,15 @@ password to mint.
 
 **Authorization is a router-level dependency.** `require_admin`
 ([api/dependencies.py](fastapi_backend/app/api/dependencies.py)) is declared on
-`APIRouter("/admin/users", dependencies=[Depends(require_admin)])`, so a route
+every router under `/api/admin` (users, settings, corpora, the communication
+rubric, webhooks, prompt versions, health diagnostics) as
+`APIRouter(prefix="/admin/…", dependencies=[Depends(require_admin)])`, so a route
 added there is protected by construction; `tests/test_admin_routes_are_guarded.py`
 walks the real app and fails if any `/api/admin/*` path lacks it. 401 with no
-session, 403 for a marker. Nothing else in the API is role-gated.
+session, 403 for a marker. Outside `/api/admin` the role decides three things: an
+admin passes the owner gate on sessions, jobs and uploads, may act on an orphaned
+job, and is the only one to whom `GET /api/settings/llm-providers` returns a
+custom provider's extra headers, query and body.
 
 **Invitations and password resets are emailed capabilities.**
 
@@ -2704,7 +2711,7 @@ commit a filled-in sheet.
 | `TRANSCRIPT_CORRECTION_MIN_PHONETIC_CHAR_RATIO` | `0.5` | Written-form floor a phonetic hit must still clear |
 | `TRANSCRIPT_CORRECTION_MAX_EXTRA_SPAN_WORDS` | `3` | Extra words a match may span beyond the term's own word count |
 | `TRANSCRIPT_HALLUCINATION_FILTER` | `true` | Screen normalized segments for the classic Whisper hallucination signature (low `avg_logprob`, high gzip ratio, repeated n-gram, known filler phrase) |
-| `TRANSCRIPT_HALLUCINATION_DROP` | `false` | Also remove flagged segments before scoring; `false` records them and keeps them. A segment flagged only for a phrase or a repeat people do say ("Thank you.", "No, no, no") is kept even then: dropping it takes low confidence, a high gzip ratio, eight repeats in a row, a subtitle phrase or a bracketed sound label ("[Music]") |
+| `TRANSCRIPT_HALLUCINATION_DROP` | `false` | Also remove flagged segments before scoring (all are kept when every segment is flagged); `false` records them and keeps them. A segment flagged only for a phrase or a repeat people do say ("Thank you.", "No, no, no") is kept even then: dropping it takes low confidence, a high gzip ratio, eight repeats in a row, a subtitle phrase or a bracketed sound label ("[Music]") |
 | `TRANSCRIPT_HALLUCINATION_MIN_AVG_LOGPROB` | `-1.0` | Segments below this decoder confidence are flagged (only engines that report one) |
 | `TRANSCRIPT_HALLUCINATION_MAX_COMPRESSION_RATIO` | `2.4` | gzip ratio above this = verbatim repetition |
 | `TRANSCRIPT_HALLUCINATION_MAX_NGRAM_REPEATS` | `2` | Consecutive repeats of one n-gram tolerated before flagging |
@@ -3264,7 +3271,7 @@ on_progress)`, a `MarkingMode` value, a branch in
 `sheets.final_sheet_needs_refresh`. Adding a marker to a *deployment* is a
 dropdown: any provider in the catalogue, custom ones included.
 
-`POST /api/settings/llm-providers/test` makes one small live call to a single
+`POST /api/admin/settings/llm-providers/test` makes one small live call to a single
 target (no fallback — the operator is asking about *that* provider) so a bad key
 surfaces in the settings screen rather than forty minutes into a run. It always
 returns 200: a failed probe is a result the screen renders, not an API error.
@@ -3274,7 +3281,7 @@ replaces a working one. Without it the test uses the key the server would
 actually use, and the verdict is recorded on the row so the screen still shows
 it after a reload.
 
-`PUT` / `DELETE /api/settings/llm-providers/{providerId}/key` store and revoke.
+`PUT` / `DELETE /api/admin/settings/llm-providers/{providerId}/key` store and revoke.
 Both answer with the same provider description every other settings read gets,
 so the screen refreshes in one round trip without the key travelling back.
 
@@ -3538,7 +3545,7 @@ the admin-only `/api/admin/communication-rubric` router
 | Route | What it does |
 |---|---|
 | `POST /drafts?mode=llm\|auto` (multipart `rubric`) | Parses the PDF into a **draft** under `auth/communication_rubric_drafts/<32-hex id>/` and answers 201 `{draft, rubric}`. `llm` (the screen's **Upload for AI extraction**) runs the parser with `--force-llm`: the deterministic parser is skipped and the model reads the PDF; a refusal (`RUBRIC_LLM_FALLBACK=false`, no usable model, an ungrounded reply) is a 422 with the reason. The active rubric is never touched. Drafts expire after 24 h and are swept on the next extraction |
-| `PUT ""` `{rubric, baseVersionId, draftId?}` | Saves an edited rubric. `baseVersionId` (required; the editor sends the active version it opened on) is compared with the active version under the service lock, so a save made after another administrator's save, upload, reset or restore is a 409 `{message, currentVersion}` and writes nothing; the editor offers "Reload the latest rubric". A request without it is a validation error. With `draftId` it also activates the draft's PDF (registered as a rubric asset, like an upload); without, it edits the active rubric in place and keeps its PDF/asset. 422 `{message, issues[]}` lists every problem at once; 404 for an expired/discarded draft |
+| `PUT ""` `{rubric, baseVersionId, draftId?}` | Saves an edited rubric. `baseVersionId` (required; the editor sends the active version it opened on) is compared with the active version under the service lock, so a save made after another administrator's save, upload, reset or restore is a 409 `{error, currentVersion}` and writes nothing; the editor offers "Reload the latest rubric". A request without it is a validation error. With `draftId` it also activates the draft's PDF (registered as a rubric asset, like an upload); without, it edits the active rubric in place and keeps its PDF/asset. 422 `{error, issues[]}` lists every problem at once; 404 for an expired/discarded draft |
 | `DELETE /drafts/{id}` | Discards a draft (204) |
 
 **One module owns the document.**

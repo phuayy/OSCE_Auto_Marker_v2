@@ -1,38 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
 
-from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from fastapi.testclient import TestClient
 
-from app.core.activity import counts_as_activity
-from app.api.dependencies import authorize_request
-from app.api.errors import error_response_content
-from app.api.routes import (
-    async_uploads,
-    auth,
-    corpora,
-    events as events_routes,
-    health,
-    jobs,
-    notifications,
-    prompt_versions,
-    rubrics,
-    sessions,
-    settings as settings_routes,
-    users as users_routes,
-    webhooks,
-)
 from app.core.config import Settings
-from app.core.exceptions import AppError
+from app.main import build_app
 from app.services.container import create_container
 from tests.fixtures.mail import RecordingEmailSender
+
+
+@asynccontextmanager
+async def _no_lifespan(_app):
+    yield
 
 
 def build_test_client(tmp_path: Path, **settings_overrides: object) -> TestClient:
@@ -58,64 +42,11 @@ def build_test_client(tmp_path: Path, **settings_overrides: object) -> TestClien
     # The bootstrap admin the tests sign in as; in the app this runs in startup().
     asyncio.run(container.user_admin.ensure_bootstrap_admin())
 
-    app = FastAPI()
+    # The app production builds, so its middleware and error shapes are what the
+    # tests meet. Startup is what the lines above did, minus the background work.
+    app = build_app(settings)
+    app.router.lifespan_context = _no_lifespan
     app.state.container = container
-
-    # Mirror the production middleware exactly via the shared authorizer so the
-    # tests exercise the real media/SSE/token logic.
-    @app.middleware("http")
-    async def require_auth(request: Request, call_next):
-        allowed, payload = await authorize_request(
-            request,
-            container,
-            protect_media=settings.protect_media_endpoints,
-        )
-        if not allowed:
-            return JSONResponse(status_code=401, content={"error": "Authentication required."})
-        if payload is not None:
-            request.state.auth_user = payload
-            if counts_as_activity(request.method, request.url.path):
-                container.activity.record()
-        return await call_next(request)
-
-    @app.exception_handler(AppError)
-    async def _app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=error_response_content(exc.message, retryable=exc.retryable),
-        )
-
-    # Production maps a schema rejection to 400 + {"error": ...}; without the
-    # same handler here the tests would assert FastAPI's default 422 shape and
-    # stop reflecting what clients actually receive.
-    @app.exception_handler(RequestValidationError)
-    async def _validation_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
-        first_error = exc.errors()[0] if exc.errors() else {}
-        message = str(first_error.get("msg") or "Invalid request payload.")
-        return JSONResponse(status_code=400, content={"error": message})
-
-    app.mount(
-        "/media/scores",
-        StaticFiles(directory=str(settings.paths.output_scores_dir), check_dir=False),
-        name="media-scores",
-    )
-    app.include_router(health.router, prefix="/api")
-    app.include_router(health.admin_router, prefix="/api")
-    app.include_router(auth.router, prefix="/api")
-    app.include_router(async_uploads.router, prefix="/api")
-    app.include_router(jobs.router, prefix="/api")
-    app.include_router(sessions.router, prefix="/api")
-    app.include_router(notifications.router, prefix="/api")
-    app.include_router(events_routes.router, prefix="/api")
-    app.include_router(webhooks.router, prefix="/api")
-    app.include_router(settings_routes.router, prefix="/api")
-    app.include_router(settings_routes.admin_router, prefix="/api")
-    app.include_router(corpora.router, prefix="/api")
-    app.include_router(corpora.admin_router, prefix="/api")
-    app.include_router(prompt_versions.router, prefix="/api")
-    app.include_router(rubrics.router, prefix="/api")
-    app.include_router(rubrics.admin_router, prefix="/api")
-    app.include_router(users_routes.router, prefix="/api")
     return TestClient(app)
 
 

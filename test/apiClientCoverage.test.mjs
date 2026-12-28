@@ -33,9 +33,9 @@ const SRC = fileURLToPath(new URL('../src/', import.meta.url));
 // EventSource rather than making a request.
 const EXEMPT = new Set(['lib/apiFetch.js', 'changeStream.js']);
 
-// The client's own indirection (`globalThis.fetch(...)`) and the auth shim's
-// capture/replacement of `window.fetch` are not call sites.
-const ALLOWED_FETCH = /(globalThis|window|original)\.?fetch/;
+// `auth.js` replaces `window.fetch` with the shim that attaches credentials.
+// Exempt by file: `window.fetch(...)` in any other module is a raw call too.
+const RAW_FETCH_EXEMPT = new Set([...EXEMPT, 'auth.js']);
 
 function sourceFiles(dir, prefix = '') {
   const found = [];
@@ -61,13 +61,19 @@ function rawFetchLines(text) {
   return text
     .split('\n')
     .map((line, index) => [index + 1, line])
-    .filter(([, line]) => !isComment(line) && /\bfetch\s*\(/.test(line) && !ALLOWED_FETCH.test(line));
+    .filter(([, line]) => !isComment(line) && /\bfetch\s*\(/.test(line));
 }
+
+test('a raw fetch is seen however it is reached', () => {
+  const calls = ["fetch('/api/x')", "window.fetch('/api/x')", "await globalThis.fetch('/api/x')"];
+  for (const line of calls) assert.equal(rawFetchLines(line).length, 1, line);
+  assert.deepEqual(rawFetchLines("apiFetch('/api/x')"), []);
+});
 
 test('no module outside the API client makes a raw fetch call', () => {
   const offenders = [];
   for (const [name, path] of sourceFiles(SRC)) {
-    if (EXEMPT.has(name)) continue;
+    if (RAW_FETCH_EXEMPT.has(name)) continue;
     for (const [lineNumber] of rawFetchLines(readFileSync(path, 'utf8'))) {
       offenders.push(`${name}:${lineNumber}`);
     }

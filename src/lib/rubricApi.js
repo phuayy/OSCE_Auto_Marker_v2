@@ -1,10 +1,9 @@
 // Small pure helpers for the communication-rubric editor's API calls.
 //
 // `apiJson` turns a refusal into an ApiError whose message comes from
-// `readErrorMessage`, which only understands a string `detail`. The rubric
-// save answers 422 with `detail: { message, issues: [...] }`, so the message
-// would fall back to a generic one and the issues would be lost; they are read
-// here from the raw body the error carries instead.
+// `readErrorMessage`. The rubric save answers 422 with `{ error, issues: [...] }`,
+// so the issues are read here from the raw body the error carries. A
+// `detail: { message, issues }` body is read the same way.
 
 export const AI_DRAFT_ENDPOINT = '/api/admin/communication-rubric/drafts?mode=llm';
 export const RUBRIC_ENDPOINT = '/api/admin/communication-rubric';

@@ -200,7 +200,11 @@ def build_app(app_settings: Settings) -> FastAPI:
 
     @application.exception_handler(HTTPException)
     async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
-        detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
+        # A refusal may carry more than a sentence (a rubric save lists its
+        # `issues`): the message becomes `error`, the rest travels beside it.
+        extra = dict(exc.detail) if isinstance(exc.detail, dict) else {}
+        message = extra.pop("message", None) if extra else exc.detail
+        detail = message if isinstance(message, str) else "Request failed."
         # `retryable` is set only on an HTTPException that started life as an
         # AppError and was converted by app/api/errors.py::http_error — the
         # path every route actually takes (see that module's docstring).
@@ -209,7 +213,7 @@ def build_app(app_settings: Settings) -> FastAPI:
         retryable = getattr(exc, "retryable", None)
         return JSONResponse(
             status_code=exc.status_code,
-            content=error_response_content(detail, retryable=retryable),
+            content={**extra, **error_response_content(detail, retryable=retryable)},
         )
 
     @application.exception_handler(AppError)

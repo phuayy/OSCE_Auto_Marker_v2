@@ -119,7 +119,7 @@ def test_refusals_by_session_state(tmp_path, overrides, message) -> None:
     response = _put(client, "s1")
 
     assert response.status_code == 409
-    assert message in response.json()["detail"]
+    assert message in response.json()["error"]
     assert old_path.read_bytes() == OLD_PDF
     stored = asyncio.run(client.app.state.container.sessions.read("s1"))
     assert "replacedAt" not in stored["files"]["caseStudy"]

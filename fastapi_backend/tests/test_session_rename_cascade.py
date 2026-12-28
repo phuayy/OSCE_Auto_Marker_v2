@@ -264,7 +264,7 @@ def test_rename_route_contract(tmp_path) -> None:
 
     conflict = client.patch(f"/api/sessions/{second}/name", json={"name": "alpha  "}, headers=h)
     assert conflict.status_code == 409
-    assert conflict.json()["detail"] == 'A session named "alpha" already exists.'
+    assert conflict.json()["error"] == 'A session named "alpha" already exists.'
 
     missing = client.patch("/api/sessions/nope/name", json={"name": "Whatever"}, headers=h)
     assert missing.status_code == 404

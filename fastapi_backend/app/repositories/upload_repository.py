@@ -142,7 +142,7 @@ class UploadRepository:
         async with self.database.transaction() as db:
             await db.execute(delete(UploadRecord).where(
                 UploadRecord.id == upload_id, UploadRecord.expires_at < utc_now(),
-                UploadRecord.status.in_(["expired", "aborted", "committed"]),
+                UploadRecord.status.in_([UploadStatus.EXPIRED, UploadStatus.ABORTED, UploadStatus.COMMITTED]),
                 # Not matched in Python against the row the sweep just read: SQLite
                 # hands back naive datetimes, which cannot be compared with now.
             ).execution_options(synchronize_session=False))
