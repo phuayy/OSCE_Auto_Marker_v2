@@ -27,6 +27,9 @@ from app.llm.panel import TieBreak
 
 YES = "Yes"
 NO = "No"
+# A marker that gave no usable Yes/No. Its sheet says "No" there, flagged as the
+# validator's placeholder; in a panel that is the absence of a vote, never a No.
+NO_ANSWER = "No answer"
 
 # Schema stamped on the ``panel`` block of a final sheet. Bump when the block's
 # shape changes; readers (the frontend, analytics) key on it.
@@ -44,8 +47,11 @@ RESOLUTION_TIE_BREAK_PREFIX = "tie_break:"
 # No adjudicator answered and a strict majority of the markers decided, which
 # only a panel of three or more can have.
 RESOLUTION_MAJORITY = "majority"
-# The one marker still standing decided everything — a degraded panel.
+# Only one marker answered, so its vote is the verdict. Every criterion of a
+# degraded panel, or one the other markers gave no usable answer for.
 RESOLUTION_SOLE_MARKER = "sole_marker"
+# No marker answered: the final sheet carries the placeholder "No".
+RESOLUTION_UNANSWERED = "unanswered"
 
 # The placeholder timestamp the validator writes when a marker cited none.
 UNKNOWN_TIMESTAMP = "00:00:00"
@@ -84,6 +90,10 @@ class MarkerVote:
     reason: str = ""
 
     @property
+    def answered(self) -> bool:
+        return self.value != NO_ANSWER
+
+    @property
     def cites_evidence(self) -> bool:
         return bool(self.timestamp) and self.timestamp != UNKNOWN_TIMESTAMP
 
@@ -117,7 +127,7 @@ class MarkerSheet:
                 continue
             votes.append(
                 MarkerVote(
-                    value=str(item.get("value") or "").strip(),
+                    value=NO_ANSWER if item.get("placeholder") else str(item.get("value") or "").strip(),
                     timestamp=str(item.get("timestamp") or UNKNOWN_TIMESTAMP).strip() or UNKNOWN_TIMESTAMP,
                     reason=str(item.get("reason") or "").strip(),
                 )
@@ -180,21 +190,31 @@ class AlignedCriterion:
         return tuple(vote.value for vote in self.votes)
 
     @property
+    def cast(self) -> tuple[MarkerVote, ...]:
+        """The votes of the markers that answered: the only ones that count."""
+        return tuple(vote for vote in self.votes if vote.answered)
+
+    @property
     def unanimous(self) -> bool:
-        return len(set(self.values)) <= 1
+        return len({vote.value for vote in self.cast}) <= 1
+
+    @property
+    def settled_resolution(self) -> str:
+        """How a unanimous criterion is labelled: agreement takes two markers."""
+        if not self.cast:
+            return RESOLUTION_UNANSWERED
+        return RESOLUTION_SOLE_MARKER if len(self.cast) == 1 else RESOLUTION_AGREED
 
     def settled_vote(self) -> MarkerVote:
         """The vote a unanimous criterion carries onto the final sheet.
 
-        Every marker said the same thing; the one that cited a real moment in
-        the transcript is the more useful record, so it wins ties on evidence.
-        Otherwise the first marker's vote stands, which keeps the choice
-        deterministic.
+        Every marker that answered said the same thing; the one that cited a
+        real moment in the transcript is the more useful record, so it wins
+        ties on evidence. Otherwise the first of them stands, which keeps the
+        choice deterministic.
         """
-        for vote in self.votes:
-            if vote.cites_evidence:
-                return vote
-        return self.votes[0]
+        votes = self.cast or self.votes
+        return next((vote for vote in votes if vote.cites_evidence), votes[0])
 
 
 def _fold_label(label: str) -> str:
@@ -222,7 +242,7 @@ def align_sheets(
                 f"Marker {sheet.key} scored {len(sheet.criteria)} criteria; the rubric has {expected}."
             )
         for vote in sheet.criteria:
-            if vote.value not in (YES, NO):
+            if vote.answered and vote.value not in (YES, NO):
                 raise SheetAlignmentError(
                     f"Marker {sheet.key} carries a value other than Yes/No ({vote.value!r}); "
                     "the sheet was not validated."
@@ -311,15 +331,14 @@ def agreement_summary(
     sheets: Sequence[MarkerSheet],
 ) -> dict[str, Any]:
     """The ``panel.agreement`` block: how alike the markers were, before anyone
-    settled anything."""
-    total = len(reconciliation.aligned)
+    settled anything. Only criteria at least two markers answered are counted:
+    on the others there is nothing to agree with."""
+    compared = [item for item in reconciliation.aligned if len(item.cast) >= 2]
+    total = len(compared)
     disputed = len(reconciliation.disputes)
     agreed = total - disputed
     kappa = (
-        cohen_kappa(
-            [vote.value for vote in sheets[0].criteria],
-            [vote.value for vote in sheets[1].criteria],
-        )
+        cohen_kappa([item.values[0] for item in compared], [item.values[1] for item in compared])
         if len(sheets) == 2
         else None
     )
@@ -336,9 +355,10 @@ def agreement_summary(
 
 
 def _majority_value(criterion: AlignedCriterion) -> str | None:
-    """The value a strict majority of the markers gave, or ``None`` on a tie."""
-    yes = sum(1 for value in criterion.values if value == YES)
-    no = len(criterion.values) - yes
+    """The value a strict majority of the markers that answered gave, or
+    ``None`` on a tie."""
+    yes = criterion.values.count(YES)
+    no = criterion.values.count(NO)
     if yes == no:
         return None
     return YES if yes > no else NO
@@ -350,7 +370,7 @@ def _tie_break_value(criterion: AlignedCriterion, policy: TieBreak) -> str:
         return YES
     if policy is TieBreak.STRICT:
         return NO
-    return criterion.votes[0].value
+    return criterion.cast[0].value
 
 
 def shuffled_order(seed: str, count: int) -> tuple[int, ...]:
@@ -453,7 +473,7 @@ def unadjudicated_resolution(criterion: AlignedCriterion, policy: TieBreak | str
         agreeing = sum(1 for item in criterion.values if item == value)
         reason = (
             f"Markers disagreed and no adjudication was available; settled by the "
-            f"majority ({agreeing} of {len(criterion.values)} markers)."
+            f"majority ({agreeing} of the {len(criterion.cast)} markers that answered)."
         )
     else:
         policy_name = TieBreak(str(policy))
@@ -492,9 +512,10 @@ def build_final_criteria(
                 {
                     "label": criterion.label,
                     "is_critical": criterion.is_critical,
-                    "value": vote.value,
+                    "value": vote.value if vote.answered else NO,
                     "timestamp": vote.timestamp,
                     "reason": vote.reason,
+                    **({} if vote.answered else {"placeholder": True}),
                 }
             )
             continue
@@ -527,7 +548,7 @@ def build_panel_criteria(
             "timestamps": [vote.timestamp for vote in criterion.votes],
         }
         if criterion.unanimous:
-            entry["resolution"] = RESOLUTION_AGREED
+            entry["resolution"] = criterion.settled_resolution
         else:
             resolution = resolutions[criterion.index]
             entry["resolution"] = resolution.resolution
@@ -536,6 +557,59 @@ def build_panel_criteria(
             entry["reason"] = resolution.reason
         entries.append(entry)
     return entries
+
+
+def unanswered_warnings(aligned: Sequence[AlignedCriterion], sheets: Sequence[MarkerSheet]) -> list[str]:
+    """One note per criterion some marker gave no usable answer for."""
+    # A one-marker sheet cannot speak for the markers it does not show.
+    nobody = "no marker gave a" if len(sheets) > 1 else f"marker {sheets[0].key} gave no"
+    notes: list[str] = []
+    for criterion in aligned:
+        silent = [sheet.key for sheet, vote in zip(sheets, criterion.votes, strict=True) if not vote.answered]
+        if not silent:
+            continue
+        name = f"Criterion {criterion.index + 1} ({criterion.label!r})"
+        notes.append(
+            f"{name}: no usable Yes/No from {', '.join(silent)}, so it was decided without that vote."
+            if criterion.cast
+            else f"{name}: {nobody} usable Yes/No; the No on the sheet is a placeholder."
+        )
+    return notes
+
+
+def contradicted_verdicts(shown: MarkerSheet, final_criteria: Sequence[Mapping[str, Any]]) -> list[tuple[int, str]]:
+    """Where the marks a marker's own sheet shows differ from what the panel
+    decided, as (index, mark shown). A criterion the marker left blank shows No;
+    one nobody answered was not decided."""
+    marks = [vote.value if vote.answered else NO for vote in shown.criteria]
+    return [
+        (index, mark)
+        for index, (mark, item) in enumerate(zip(marks, final_criteria, strict=True))
+        if not item.get("placeholder") and mark != item["value"]
+    ]
+
+
+def one_marker_sheet_notes(
+    shown: MarkerSheet, sheets: Sequence[MarkerSheet], final_criteria: Sequence[Mapping[str, Any]]
+) -> list[str]:
+    """What one marker's own sheet contradicts, when it stands for a whole panel:
+    the other markers' results, and the panel verdicts it differs from."""
+    others = [f"{sheet.key} {sheet.pass_fail}" for sheet in sheets if sheet is not shown]
+    differs: dict[str, list[str]] = {YES: [], NO: []}
+    for index, on_sheet in contradicted_verdicts(shown, final_criteria):
+        label = str(final_criteria[index]["label"])
+        short = label if len(label) <= 40 else f"{label[:39].rstrip()}…"
+        differs[on_sheet].append(f"{index + 1} ({short!r})")
+    whose = "markers' own results" if len(others) > 1 else "marker's own result"
+    return [
+        f"The other {whose}: {', '.join(others)}.",
+        *(
+            f"This sheet says {on_sheet} where the panel decided {NO if on_sheet == YES else YES}: "
+            f"{'criteria' if len(names) > 1 else 'criterion'} {', '.join(names)}."
+            for on_sheet, names in differs.items()
+            if names
+        ),
+    ]
 
 
 def build_panel_block(
@@ -584,6 +658,7 @@ def degraded_panel_sheet(
     feedback — and the panel block records that this is a panel of one and
     why, so nothing downstream mistakes it for a reconciled result.
     """
+    aligned = align_sheets([sheet], sheet_payload["criteria"])
     final = dict(sheet_payload)
     final["marking_mode"] = MARKING_MODE_PANEL
     final["model"] = panel_model_label([sheet], None)
@@ -592,19 +667,10 @@ def degraded_panel_sheet(
         sheets=[sheet],
         adjudicator={"provider_id": "", "model": "", "called": False, "reason": "single marker"},
         agreement=None,
-        criteria=[
-            {
-                "index": index,
-                "votes": [vote.value],
-                "reasons": [vote.reason],
-                "timestamps": [vote.timestamp],
-                "resolution": RESOLUTION_SOLE_MARKER,
-            }
-            for index, vote in enumerate(sheet.criteria)
-        ],
+        criteria=build_panel_criteria(aligned, {}),
         tie_break=tie_break,
         degraded={"reason": reason, "effective_mode": MARKING_MODE_SINGLE, "marker": sheet.key},
-        warnings=warnings,
+        warnings=[*warnings, *unanswered_warnings(aligned, [sheet])],
     )
     return final
 
@@ -614,12 +680,14 @@ __all__ = [
     "MARKING_MODE_PANEL",
     "MARKING_MODE_SINGLE",
     "NO",
+    "NO_ANSWER",
     "PANEL_BLOCK_SCHEMA",
     "RESOLUTION_ADJUDICATED",
     "RESOLUTION_AGREED",
     "RESOLUTION_MAJORITY",
     "RESOLUTION_SOLE_MARKER",
     "RESOLUTION_TIE_BREAK_PREFIX",
+    "RESOLUTION_UNANSWERED",
     "UNKNOWN_TIMESTAMP",
     "YES",
     "AlignedCriterion",
@@ -636,12 +704,15 @@ __all__ = [
     "check_sheet_labels",
     "closest_sheet_index",
     "cohen_kappa",
+    "contradicted_verdicts",
     "degraded_panel_sheet",
     "is_tie_break_resolution",
+    "one_marker_sheet_notes",
     "panel_model_label",
     "reconcile",
     "shuffled_order",
     "tie_break_resolution",
     "transcript_window",
     "unadjudicated_resolution",
+    "unanswered_warnings",
 ]

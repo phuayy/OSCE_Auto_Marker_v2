@@ -45,11 +45,17 @@ _ALLOWLIST = {
 }
 
 
+def _is_guarded(path: str) -> bool:
+    """The collection itself (``DELETE /api/sessions``) counts, not only what is
+    under it; a longer name that merely starts the same does not."""
+    return f"{path}/".startswith(_GUARDED_PREFIXES)
+
+
 def _mutating_routes() -> list[RouteContext]:
     return [
         route
         for route in api_routes()
-        if route.path.startswith(_GUARDED_PREFIXES) and route.methods & _MUTATING_METHODS
+        if _is_guarded(route.path) and route.methods & _MUTATING_METHODS
     ]
 
 
@@ -59,6 +65,11 @@ def _has_ownership_gate(route: RouteContext) -> bool:
 
 def test_there_are_mutating_session_routes_to_guard() -> None:
     assert _mutating_routes(), "expected mutating routes under /api/sessions, /api/jobs or /api/uploads"
+
+
+def test_the_collections_themselves_are_guarded() -> None:
+    assert _is_guarded("/api/sessions") and _is_guarded("/api/sessions/{session_id}/name")
+    assert not _is_guarded("/api/sessions-archive")
 
 
 def test_every_mutating_route_is_owner_gated_or_allowlisted() -> None:

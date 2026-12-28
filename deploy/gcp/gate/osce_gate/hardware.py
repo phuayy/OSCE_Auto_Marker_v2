@@ -36,6 +36,7 @@ from osce_gate.compute import (
 logger = logging.getLogger(__name__)
 
 _STOPPED = {"TERMINATED", "STOPPED", "SUSPENDED"}
+_COMING_UP = {"PENDING", "PROVISIONING", "STAGING", "RUNNING"}
 # Machine series whose GPU comes with the machine type. Their accelerators
 # cannot be changed with setMachineResources; changing the type changes them.
 _BUILT_IN_GPU_SERIES = ("a2-", "a3-", "a4-", "g2-", "g4-")
@@ -109,6 +110,8 @@ def parse_profiles(raw: str) -> tuple[MachineProfile, ...]:
 
 @dataclass
 class StartOutcome:
+    # False with an ``operation`` and no ``error``: Compute took the start, but
+    # it is not known whether the VM is coming up.
     started: bool
     operation: str = ""
     profile: MachineProfile | None = None
@@ -153,6 +156,14 @@ def _wait_until_stopped(compute: ComputeClient, sleep: Callable[[float], None], 
         sleep(3)
 
 
+def _status_or_blank(compute: ComputeClient) -> str:
+    try:
+        return compute.get_instance().status
+    except Exception:
+        logger.warning("Could not read the instance state.", exc_info=True)
+        return ""
+
+
 def _unavailable(result: OperationResult) -> bool:
     return bool(result.error_codes & (STOCKOUT_CODES | QUOTA_CODES))
 
@@ -166,11 +177,32 @@ def start_preferred(
 ) -> StartOutcome:
     """Start the VM on the first profile Google Cloud can provide.
 
+    Two people (or this and the CLI) can start it at once. Compute then refuses
+    the later one's call, which is not a failure when the VM is coming up.
+    """
+    try:
+        return _start_first_available(compute, profiles, zone=zone, sleep=sleep)
+    except Exception:
+        status = _status_or_blank(compute)
+        if status.upper() not in _COMING_UP:
+            raise
+        logger.info("Compute refused the start, but the VM is already %s.", status, exc_info=True)
+        return StartOutcome(started=False, status=status)
+
+
+def _start_first_available(
+    compute: ComputeClient,
+    profiles: tuple[MachineProfile, ...],
+    *,
+    zone: str,
+    sleep: Callable[[float], None],
+) -> StartOutcome:
+    """The walk down the list.
+
     With no profiles this is a plain start of the VM as it is. With profiles
     it waits for each start to succeed or fail (failing for want of a GPU is
-    quick) so it can fall back while the VM is still stopped. A start that is
-    still running when Compute's wait gives up is treated as under way: the
-    page goes on watching it.
+    quick) so it can fall back while the VM is still stopped. When the wait does
+    not tell, the VM's own state decides whether it is starting.
     """
     instance = compute.get_instance()
     if instance.status.upper() not in _STOPPED:
@@ -193,10 +225,22 @@ def start_preferred(
                 skipped.append((profile.label, str(error)))
                 last_error = str(error)
                 instance = compute.get_instance()
+                if instance.status.upper() in _COMING_UP:  # someone else started it meanwhile
+                    return StartOutcome(started=False, status=instance.status, skipped=skipped)
                 continue
             logger.info("VM switched to %s (%s).", profile.machine_type, profile.label)
         operation = compute.start_instance()
-        result = compute.wait_operation(operation)
+        try:
+            result = compute.wait_operation(operation)
+        except Exception:
+            logger.warning("Lost the wait for start operation %s.", operation, exc_info=True)
+            result = OperationResult(name=operation, done=False)
+        if not result.done and not result.failed:
+            # Accepted, so it may still be running: no next profile. The
+            # operation goes back either way, for the page to see how it ends.
+            status = _status_or_blank(compute)
+            return StartOutcome(started=status.upper() in _COMING_UP, operation=operation, profile=profile,
+                                status=status, skipped=skipped)
         if not result.failed:
             return StartOutcome(started=True, operation=operation, profile=profile, status=instance.status, skipped=skipped)
         if not _unavailable(result):

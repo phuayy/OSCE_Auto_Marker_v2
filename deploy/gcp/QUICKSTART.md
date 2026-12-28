@@ -131,6 +131,11 @@ gcloud secrets versions access latest --secret osce-admin-password
   **Start the marker** and wait a few minutes.
 - The marker **switches itself off** after 30 minutes with nobody using it
   and no video being processed. Nothing is lost when it stops.
+- Google makes a **backup of the marker's disk every day** and keeps each one
+  for 14 days, plus 3 days in Google's recycle bin. A video you delete in the
+  marker can therefore still be recovered for about 17 more days.
+  [README.md](README.md) (*Daily backups*) says how to go back to a backup, and
+  how to remove one at once.
 
 ## What it costs (approximate, check Google's pricing for your region)
 
@@ -139,6 +144,7 @@ gcloud secrets versions access latest --secret osce-admin-password
 | Marker running (L4 GPU) | about US$1 per hour |
 | Marker running (T4 backup GPU) | about US$0.75 per hour |
 | Marker switched off: disk (200 GB) plus fixed address | about US$25-30 per month |
+| Daily backups of the disk, kept 14 days | a few US dollars per month, up to about US$10 |
 | Start page | usually free (within Cloud Run's free tier) |
 
 Set a budget alert at <https://console.cloud.google.com/billing/budgets> so
@@ -170,11 +176,18 @@ bash deploy/gcp/teardown.sh
 ```
 
 You type the project ID to confirm. **This deletes every video, score and
-account on the marker.** You have two other options:
+account on the marker, and its daily backups.** Google keeps the deleted backups
+in its recycle bin for 3 more days. [README.md](README.md) (*Daily backups*) says
+how to empty it sooner. At the end it lists every disk and daily backup that
+still exists, such as a disk you kept earlier. Those hold the marker's data and
+keep costing money until you remove them. It does not delete snapshots you took
+by hand.
+
+You have two other options:
 
 - `bash deploy/gcp/teardown.sh --keep-disk` removes everything except the
-  marker's disk, so the data is kept. You pay about US$20 a month for the
-  disk alone.
+  marker's disk and its daily backups, so the data is kept. You pay about
+  US$20 a month for the disk, plus the backups.
 - `bash deploy/gcp/teardown.sh --delete-project` shuts down the whole Google
   Cloud project. You can undo this within 30 days.
 

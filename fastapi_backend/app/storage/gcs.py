@@ -28,6 +28,9 @@ import asyncio
 import hashlib
 import logging
 import shutil
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -56,6 +59,16 @@ logger = logging.getLogger(__name__)
 
 _HASH_CHUNK_BYTES = 8 * 1024 * 1024
 
+# Answers to a cancel, beside any 2xx, after which the session takes no more
+# bytes: cancelled (499), unknown, or no longer available.
+_SESSION_CLOSED_STATUSES = frozenset({404, 410, 499})
+_CANCEL_ATTEMPTS = 3
+_CANCEL_TIMEOUT_SECONDS = 4
+_CANCEL_RETRY_SECONDS = 0.5
+# Limit on one ``cancel_transfers`` call, whatever the number of sessions: a
+# person waits for an abort, and startup waits for the expiry sweep.
+_CANCEL_BUDGET_SECONDS = 5
+
 
 class GcsObjectStorageService:
     provider = "gcs"
@@ -73,6 +86,9 @@ class GcsObjectStorageService:
         self.settings = settings
         self._bucket: Any | None = None
         self._bucket_lock = asyncio.Lock()
+        # Of its own, so cancels that hang never use up the threads every other
+        # ``to_thread`` call in the process shares.
+        self._cancel_pool = ThreadPoolExecutor(max_workers=16, thread_name_prefix="gcs-cancel")
 
     # ------------------------------------------------------------------
     # Client plumbing
@@ -161,6 +177,7 @@ class GcsObjectStorageService:
         mime_type: str,
         size_bytes: int,
         checksum_sha256: str | None,
+        position: int | None = None,
     ) -> PreparedUploadFile:
         safe_name = sanitize_file_name(original_name)
         key = build_object_key(
@@ -168,6 +185,7 @@ class GcsObjectStorageService:
             session_id=session_id,
             kind=kind,
             safe_name=safe_name,
+            position=position,
         )
         blob = await self._blob(key)
         content_type = mime_type or "application/octet-stream"
@@ -270,12 +288,13 @@ class GcsObjectStorageService:
     ) -> None:
         """Stream the source into the object at the file's own key.
 
-        The browser's resumable session for this key is simply never used.
-        The object is finalised only when exactly the declared bytes arrived:
-        a source that ends early or runs long leaves the writer unclosed, so no
-        object is created and ``verify_received`` refuses the upload as it
-        would an unfinished browser transfer. Always starts from byte 0 (an
-        unfinalised object cannot be read back to resume from).
+        The browser's resumable session for this key is never used; it is
+        closed when the upload is assembled. The object is finalised only when
+        exactly the declared bytes arrived: anything else abandons the writer
+        (see ``_abandon_writer``), so no object is created and
+        ``verify_received`` refuses the upload as it would an unfinished
+        browser transfer. Always starts from byte 0 (an unfinalised object
+        cannot be read back to resume from).
         """
         key = self._safe_key(str(file_record.get("key") or ""))
         expected = int(file_record.get("sizeBytes") or 0)
@@ -288,28 +307,51 @@ class GcsObjectStorageService:
         )
         written = 0
         reported = 0
-        async for chunk in open_source(0):
-            written += len(chunk)
-            if written > expected:
+        try:
+            async for chunk in open_source(0):
+                written += len(chunk)
+                if written > expected:
+                    raise AppError(
+                        f"The source of the {file_record.get('kind')} is larger than its declared {expected} bytes.",
+                        status_code=409,
+                    )
+                await asyncio.to_thread(writer.write, chunk)
+                if written - reported >= self.settings.upload_part_size_bytes:
+                    reported = written
+                    file_record["uploadedBytes"] = written
+                    file_record["status"] = UploadStatus.UPLOADING
+                    await on_progress(file_record)
+            if written != expected:
                 raise AppError(
-                    f"The source of the {file_record.get('kind')} is larger than its declared {expected} bytes.",
-                    status_code=409,
+                    f"The source of the {file_record.get('kind')} ended early: the file was not fully received.",
+                    status_code=502,
                 )
-            await asyncio.to_thread(writer.write, chunk)
-            if written - reported >= self.settings.upload_part_size_bytes:
-                reported = written
-                file_record["uploadedBytes"] = written
-                file_record["status"] = UploadStatus.UPLOADING
-                await on_progress(file_record)
-        if written != expected:
-            raise AppError(
-                f"The source of the {file_record.get('kind')} ended early: the file was not fully received.",
-                status_code=502,
-            )
-        await asyncio.to_thread(writer.close)
+            await asyncio.to_thread(writer.close)
+        except BaseException:  # a cancelled import (shutdown) included
+            await self._abandon_writer(writer)
+            raise
         file_record["uploadedBytes"] = written
         file_record["status"] = UploadStatus.UPLOADING
         await on_progress(file_record)
+
+    async def _abandon_writer(self, writer: Any) -> None:
+        """End a ``BlobWriter`` without creating an object, and cancel its session.
+
+        Dropping it is not enough: garbage collection closes it, and ``close``
+        uploads what is left and finalises the object, truncated. Its own
+        ``terminate`` does not cancel the session (it sends the DELETE to the
+        URL that started it) and leaves the buffer open when that fails. A
+        closed buffer is what makes ``close`` do nothing, so that comes first,
+        before anything that can fail or be interrupted.
+        """
+        writer._buffer.close()
+        if writer._upload_and_transport is None:  # nothing was sent yet
+            return
+        uri = writer._upload_and_transport[0].resumable_url
+        problem = await self._cancel_session(uri, self._cancel_deadline())
+        if problem:
+            # Only this process knew the URI, so nothing can finish that upload.
+            logger.info("Could not cancel the resumable session of a stopped import (%s).", problem)
 
     async def verify_received(self, upload: dict[str, Any], file_record: dict[str, Any]) -> None:
         """Confirm the bucket actually holds what the browser says it sent.
@@ -345,6 +387,9 @@ class GcsObjectStorageService:
         actually stored. A declared checksum that does not match is a hard
         failure — the same guarantee the local backend gives at assembly time.
         """
+        if not file_record.get("import"):
+            # The browser sent it, so its session is finished and the URI spent.
+            file_record.pop("uploadUrl", None)
         if file_record.get("status") == UploadStatus.COMMITTED and file_record.get("storageRef"):
             return dict(file_record["storageRef"])
 
@@ -388,9 +433,9 @@ class GcsObjectStorageService:
     async def abort_upload(self, upload: dict[str, Any]) -> None:
         """Delete every object this upload may have created.
 
-        A resumable session that was never finalized leaves nothing behind, so
-        missing blobs are expected and ignored; only committed-then-abandoned
-        files actually need removing.
+        ``cancel_transfers`` goes first. A session that was never finalized
+        leaves nothing behind, so missing blobs are expected and ignored; only
+        committed-then-abandoned files need removing.
         """
         bucket = await self._get_bucket()
         for file_record in upload.get("files") or []:
@@ -407,6 +452,70 @@ class GcsObjectStorageService:
                 # Includes NotFound for a session that never completed.
                 logger.debug("Nothing to delete for aborted upload object %s.", key)
             await asyncio.to_thread(self._cache_path(key).unlink, True)
+
+    async def cancel_transfers(self, files: list[dict[str, Any]]) -> None:
+        """Close the resumable sessions of these files, dropping ``uploadUrl``
+        from each record whose session is closed.
+
+        Best effort, all at once and within ``_CANCEL_BUDGET_SECONDS``: a
+        session that cannot be cancelled never stops the cleanup, and its
+        record keeps the URI. After an abort or a commit the expiry sweep tries
+        that once more; the sweep itself then deletes the record either way.
+        The URI is a bearer capability, so it is never logged.
+        """
+        deadline = self._cancel_deadline()
+
+        async def cancel(file_record: dict[str, Any]) -> None:
+            problem = await self._cancel_session(str(file_record["uploadUrl"]), deadline)
+            if not problem:
+                del file_record["uploadUrl"]
+                return
+            logger.warning(
+                "Could not cancel the resumable upload of %s (%s); a browser still sending may still finish it, "
+                "which would leave an object that needs manual cleanup.",
+                file_record.get("key"),
+                problem,
+            )
+
+        await asyncio.gather(*(cancel(file_record) for file_record in files if file_record.get("uploadUrl")))
+
+    @staticmethod
+    def _cancel_deadline() -> float:
+        return asyncio.get_running_loop().time() + _CANCEL_BUDGET_SECONDS
+
+    async def _cancel_session(self, uri: str, deadline: float) -> str:
+        """Cancel one resumable session; "" once it is closed, else what went wrong."""
+        problem = "no answer in time"
+        try:
+            async with asyncio.timeout_at(deadline):
+                for attempt in range(1, _CANCEL_ATTEMPTS + 1):
+                    try:
+                        status = await asyncio.get_running_loop().run_in_executor(
+                            self._cancel_pool, self._delete_session_uri, uri
+                        )
+                        if 200 <= status < 300 or status in _SESSION_CLOSED_STATUSES:
+                            return ""
+                        problem = f"status {status}"
+                    except Exception as error:
+                        problem = type(error).__name__
+                    if attempt < _CANCEL_ATTEMPTS:
+                        await asyncio.sleep(_CANCEL_RETRY_SECONDS * attempt)
+        except TimeoutError:
+            pass
+        return problem
+
+    @staticmethod
+    def _delete_session_uri(uri: str) -> int:
+        """``DELETE`` the session URI and return the status. The URI is the
+        credential, so none is added. urllib rather than httpx, which logs the
+        URL of every request at INFO."""
+        request = urllib.request.Request(uri, method="DELETE", headers={"Content-Length": "0"})
+        try:
+            with urllib.request.urlopen(request, timeout=_CANCEL_TIMEOUT_SECONDS) as response:
+                return int(response.status)
+        except urllib.error.HTTPError as error:
+            with error:
+                return int(error.code)
 
     async def release_staging(self, upload: dict[str, Any]) -> None:
         """Nothing to release on this backend.

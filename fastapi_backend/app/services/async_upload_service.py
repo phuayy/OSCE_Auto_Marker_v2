@@ -12,7 +12,7 @@ from app.core.config import Settings
 from app.core.exceptions import AppError, is_retryable_failure
 from app.core.locks import KeyedLocks
 from app.core.tasks import BackgroundTaskRegistry
-from app.core.utils import parse_iso, sanitize_file_name, utc_now_iso
+from app.core.utils import parse_iso, utc_now_iso
 from app.domain.actors import PROVENANCE_KEY, Actor
 from app.domain.case_study import case_study_file_meta, committed_file_meta
 from app.domain.communication_rubric_choice import SESSION_KEY
@@ -90,6 +90,8 @@ class AsyncUploadService:
         # The import task running for each (upload, file), so a second request
         # for the same file joins it rather than racing it.
         self._imports: dict[tuple[str, str], asyncio.Task[Any]] = {}
+        # Held while an import is being started, before its task exists to join.
+        self._import_start_locks = KeyedLocks()
 
     async def initiate(self, payload: InitiateUploadRequest, *, actor: Actor | None = None) -> dict[str, Any]:
         if actor is not None:
@@ -120,9 +122,10 @@ class AsyncUploadService:
         upload_id = str(uuid4())
         expires_at = self._expires_at()
 
+        joined = sum(item.kind == UploadFileKind.VIDEO for item in payload.files) > 1
         prepared_files = []
         upload_files = []
-        for item in payload.files:
+        for position, item in enumerate(payload.files, start=1):
             file_id = str(uuid4())
             prepared = await self.storage.prepare_upload_file(
                 upload_id=upload_id,
@@ -133,6 +136,7 @@ class AsyncUploadService:
                 mime_type=item.mimeType,
                 size_bytes=item.sizeBytes,
                 checksum_sha256=item.sha256,
+                position=position if joined and item.kind == UploadFileKind.VIDEO else None,
             )
             prepared_files.append(prepared)
             upload_files.append(
@@ -147,6 +151,9 @@ class AsyncUploadService:
                     "key": prepared.key,
                     "strategy": prepared.strategy,
                     "partSizeBytes": prepared.part_size_bytes,
+                    # A direct upload's session URI, kept so cleanup can cancel
+                    # it. Anyone holding it can write the object: never exposed.
+                    "uploadUrl": prepared.upload_url,
                     "uploadedBytes": 0,
                     "parts": [],
                     "status": UploadStatus.INITIATED,
@@ -155,7 +162,7 @@ class AsyncUploadService:
             )
 
         task_type = task_type_for_workflow(payload.workflow)
-        if len(self._video_records(upload_files)) > 1:
+        if joined:
             # Several recordings are joined into one before anything else runs.
             task_type = TaskType.STITCH_RECORDING
         job = await self.jobs.create_waiting_job(
@@ -333,7 +340,12 @@ class AsyncUploadService:
 
     async def start_import(self, upload_id: str, file_id: str, request: DriveImportRequest) -> dict[str, Any]:
         """Check the Drive file against what the upload declared, record the
-        import and start it in the background. Idempotent while it runs."""
+        import and start it in the background. Idempotent while it starts and
+        runs: an overlapping request waits, then is answered with that import."""
+        async with self._import_start_locks.hold(f"{upload_id}:{file_id}"):
+            return await self._start_import_locked(upload_id, file_id, request)
+
+    async def _start_import_locked(self, upload_id: str, file_id: str, request: DriveImportRequest) -> dict[str, Any]:
         drive = self._require_drive()
         key = (upload_id, file_id)
         upload = await self.repository.read(upload_id)
@@ -486,6 +498,13 @@ class AsyncUploadService:
         entry = record.get("import")
         return isinstance(entry, dict) and entry.get("status") == DriveImportStatus.RUNNING
 
+    def _import_in_progress(self, upload_id: str, record: dict[str, Any]) -> bool:
+        """Whether another task here is still importing this file. The record
+        alone does not say so: the write of an import's end can be lost, and an
+        import must not block its own completion."""
+        task = self._imports.get((upload_id, str(record["fileId"])))
+        return self._import_running(record) and task is not None and task is not asyncio.current_task()
+
     async def status(self, upload_id: str) -> dict[str, Any]:
         upload = await self.repository.read(upload_id)
         if self._is_expired(upload) and upload.get("status") in self._RECOVERABLE_UPLOAD_STATES:
@@ -531,6 +550,13 @@ class AsyncUploadService:
         self._assert_not_expired(upload)
         if upload.get("status") not in {UploadStatus.INITIATED, UploadStatus.UPLOADING, UploadStatus.FAILED}:
             raise AppError("Upload cannot be completed in its current state.", status_code=409)
+
+        if any(self._import_in_progress(upload_id, record) for record in upload.get("files") or []):
+            # It would replace the object this commits, under the session's feet.
+            raise AppError(
+                "A file of this upload is still being imported from Google Drive. Try again when it has finished.",
+                status_code=409,
+            )
 
         # Lightweight completeness check: verify the object is actually present
         # before committing. What "present" means differs by backend — every
@@ -604,6 +630,12 @@ class AsyncUploadService:
             upload = await self.repository.read(upload_id)
             session_id = str(upload["sessionId"])
 
+            # The browser never used its own session for a file the server
+            # imported; closed before the object is read, so nothing replaces it.
+            await self.storage.cancel_transfers(
+                [record for record in upload.get("files") or [] if record.get("import")]
+            )
+
             committed_refs: dict[str, dict[str, Any]] = {}
             for file_record in upload.get("files") or []:
                 storage_ref = await self.storage.complete_file(upload, file_record)
@@ -626,6 +658,7 @@ class AsyncUploadService:
             await self._validate_committed_case_study(case_study_ref)
 
             public_url = self.storage.public_url_for_key(str(case_study_ref.get("key") or ""))
+            uploaded_case_study_ref = case_study_ref
             (
                 case_study_ref,
                 case_study_asset,
@@ -657,24 +690,36 @@ class AsyncUploadService:
             await self.events.publish(session_id, "status", {"code": "upload_committed", "message": "Upload committed."})
             for job in jobs:
                 await self.jobs.start_job(job)
+            if case_study_deduplicated:
+                # The session points at the shared object now, so this upload's
+                # own copy is redundant, unless the shared one *is* this copy
+                # (a retry that finds its own registration), which is kept.
+                await self._discard_committed_objects(upload_id, [uploaded_case_study_ref])
 
         except Exception as error:
             # The session was deleted while this ran, and its upload row with
             # it: nothing can retry or abort this upload any more, so what this
             # run committed would stay in storage with nothing naming it.
-            if await self._upload_record_gone(upload_id):
+            if await self._session_gone(session_id):
                 await self._discard_orphaned_assembly(upload_id, upload, list(owned_refs.values()))
                 return
             try:
                 await self._assembly_failed(upload_id, session_id, error, owned_refs=list(owned_refs.values()))
             except FileNotFoundError:
-                if not await self._upload_record_gone(upload_id):
-                    raise
-                await self._discard_orphaned_assembly(upload_id, upload, list(owned_refs.values()))
+                if await self._session_gone(session_id):
+                    await self._discard_orphaned_assembly(upload_id, upload, list(owned_refs.values()))
+                    return
+                # Committed, and its record already swept: the objects are the
+                # session's now, whatever failed after the commit.
+                logger.warning("Post-assembly operation failed for %s", upload_id, exc_info=error)
 
-    async def _upload_record_gone(self, upload_id: str) -> bool:
+    async def _session_gone(self, session_id: str | None) -> bool:
+        """Judged by the session itself. A missing upload row does not say so:
+        the expiry sweep removes that of a committed upload."""
+        if session_id is None:  # the upload row was already gone, or unreadable, at the start
+            return False
         try:
-            await self.repository.read(upload_id)
+            await self.sessions.read(session_id)
         except FileNotFoundError:
             return True
         except Exception:
@@ -725,14 +770,15 @@ class AsyncUploadService:
         shared = await self.rubric_assets.registered_storage_keys(
             str(record.get("key") or "") for record in files
         )
-        if not shared:
-            return upload
         kept = [record for record in files if str(record.get("key") or "") not in shared]
         return {**upload, "files": kept}
 
     async def _abort_upload_objects(self, upload: dict[str, Any]) -> None:
-        """``storage.abort_upload`` for every file that is still this upload's."""
-        await self.storage.abort_upload(await self._without_shared_objects(upload))
+        """Stop the transfers of an ended upload, then delete every file that is
+        still its own. Never under a database lock: it waits on the provider."""
+        own = await self._without_shared_objects(upload)
+        await self.storage.cancel_transfers(own["files"])
+        await self.storage.abort_upload(own)
 
     async def _commit_assembled(
         self, upload: dict[str, Any], should_process: bool,
@@ -839,7 +885,8 @@ class AsyncUploadService:
             return to_start
 
     async def _discard_committed_objects(self, upload_id: str, refs: list[dict[str, Any]]) -> None:
-        """Remove objects a failed assembly committed.
+        """Remove objects an assembly committed that no session will use: a
+        failed run's, or its own copy of an already registered case study.
 
         ``abort_upload`` only reaches staging (and, on GCS, deliberately nothing
         once committed), so without this a video that failed validation stays
@@ -852,7 +899,7 @@ class AsyncUploadService:
         except Exception:
             # Unknown is treated as shared: a leaked object is recoverable, a
             # deleted rubric asset is not.
-            logger.warning("Could not tell which objects of failed upload %s are shared; keeping them.",
+            logger.warning("Could not tell which objects of upload %s are shared; keeping them.",
                            upload_id, exc_info=True)
             return
         for ref in refs:
@@ -862,7 +909,7 @@ class AsyncUploadService:
                 await self.storage.delete_committed_object(ref)
             except Exception:
                 logger.warning(
-                    "Could not remove committed object %s of failed upload %s; it needs manual cleanup.",
+                    "Could not remove committed object %s of upload %s; it needs manual cleanup.",
                     ref.get("key"),
                     upload_id,
                     exc_info=True,
@@ -920,13 +967,36 @@ class AsyncUploadService:
 
     async def abort(self, upload_id: str) -> dict[str, Any]:
         async with self._upload_locks.hold(upload_id), self.repository.locked(upload_id):
-            return await self._abort_locked(upload_id)
+            upload, answer = await self._abort_locked(upload_id)
+        # Outside the lock, which on SQLite is the whole database's. The upload
+        # is ``aborted`` by now, so nothing commits it or adds to it, and one
+        # interrupted here is finished by the expiry sweep.
+        await self._abort_upload_objects(upload)
+        await self._forget_closed_transfers(upload)
+        return answer
 
-    async def _abort_locked(self, upload_id: str) -> dict[str, Any]:
+    async def _forget_closed_transfers(self, upload: dict[str, Any]) -> None:
+        """Drop the stored session URIs ``cancel_transfers`` closed. Best effort."""
+        still_open = {record["fileId"] for record in upload.get("files") or [] if record.get("uploadUrl")}
+        upload_id = str(upload["id"])
+        try:
+            async with self._upload_locks.hold(upload_id), self.repository.locked(upload_id):
+                current = await self.repository.read(upload_id)
+                spent = [record for record in current.get("files") or []
+                         if record.get("uploadUrl") and record["fileId"] not in still_open]
+                for record in spent:
+                    del record["uploadUrl"]
+                if spent:
+                    await self.repository.write(current)
+        except FileNotFoundError:
+            pass  # the session, and the record with it, was deleted meanwhile
+        except Exception:
+            logger.warning("Could not drop the closed upload sessions of %s", upload_id, exc_info=True)
+
+    async def _abort_locked(self, upload_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
         upload = await self.repository.read(upload_id)
         if upload.get("status") in {UploadStatus.COMMITTED, UploadStatus.ASSEMBLING}:
             raise AppError("Committed source uploads cannot be aborted.", status_code=409)
-        await self._abort_upload_objects(upload)
         upload["status"] = UploadStatus.ABORTED
         upload["abortedAt"] = utc_now_iso()
         await self.repository.write(upload)
@@ -939,7 +1009,7 @@ class AsyncUploadService:
         session = await self.sessions.update(str(upload["sessionId"]), cancel)
         if upload.get("jobId"):
             await self.jobs.cancel(str(upload["jobId"]), "Upload aborted.")
-        return {"upload": self.public_upload(upload), "session": self.sessions.public_session(session)}
+        return upload, {"upload": self.public_upload(upload), "session": self.sessions.public_session(session)}
 
     async def recover_stale_assembling_uploads(self) -> None:
         """Resume — or, when nothing is left to resume, fail — work stuck in ``"assembling"``.
@@ -1093,6 +1163,8 @@ class AsyncUploadService:
     # the expiry sweep. A session past these (uploaded/queued/processing/…) has
     # already left the upload phase and must never be clobbered by cleanup.
     _RECOVERABLE_UPLOAD_STATES = frozenset({UploadStatus.INITIATED, UploadStatus.UPLOADING, UploadStatus.FAILED})
+    # Terminal: only storage and the record are left to reclaim.
+    _ENDED_UPLOAD_STATES = frozenset({UploadStatus.COMMITTED, UploadStatus.ABORTED, UploadStatus.EXPIRED})
     _RECOVERABLE_SESSION_STATES = frozenset({"waiting_for_upload", UploadStatus.UPLOADING, UploadStatus.ASSEMBLING})
 
     async def recover_expired_uploads(self) -> None:
@@ -1108,11 +1180,14 @@ class AsyncUploadService:
 
         TTL (``expiresAt``, default 24h) is the safety signal: an upload still
         inside its window may be a live transfer, so only *expired* records are
-        reclaimed. For each: mark it ``expired``, delete its part tree via
-        ``abort_upload``, fail the still-pre-commit session, and cancel the pending
-        job. A ``committed`` upload's session/job are already past the upload phase
-        and are left untouched. All steps are idempotent, so repeated startups and
-        a later explicit abort cannot double-act or corrupt state.
+        reclaimed. Each is first marked ``expired`` with its still-pre-commit
+        session failed and its pending job cancelled; then the direct transfers of
+        all of them are stopped together, within one time limit, so an unreachable
+        provider cannot hold startup up once per upload; then their data and
+        records are deleted. A ``committed`` upload's session/job are already past
+        the upload phase and are left untouched. All steps are idempotent, so
+        repeated startups and a later explicit abort cannot double-act or corrupt
+        state, and a pass cut short is finished by the next one.
         """
         try:
             all_uploads = await self.repository.read_all(expired=True)
@@ -1120,8 +1195,20 @@ class AsyncUploadService:
             logger.error("Expired-upload sweep: could not read upload records — %s", exc)
             return
 
+        ended: list[dict[str, Any]] = []
+        for candidate in all_uploads:
+            try:
+                upload = await self._expire_upload(str(candidate["id"]))
+                if upload is not None:
+                    ended.append(await self._without_shared_objects(upload))
+            except FileNotFoundError:
+                continue
+            except Exception:
+                logger.warning("Expired upload cleanup will be retried: %s", candidate["id"], exc_info=True)
+        await self.storage.cancel_transfers([record for upload in ended for record in upload["files"]])
+
         reclaimed = 0
-        for upload in all_uploads:
+        for upload in ended:
             try:
                 reclaimed += await self._reclaim_expired_upload(str(upload["id"]))
             except FileNotFoundError:
@@ -1131,78 +1218,60 @@ class AsyncUploadService:
         if reclaimed:
             logger.warning("Expired-upload sweep complete: %d abandoned upload(s) reclaimed.", reclaimed)
 
-    async def _reclaim_expired_upload(self, upload_id: str) -> int:
+    async def _expire_upload(self, upload_id: str) -> dict[str, Any] | None:
+        """End an upload whose TTL has passed. Returns it when its data can be
+        reclaimed: from here on nothing can commit it. ``None`` when it is still
+        inside its window or being assembled."""
         async with self.repository.locked(upload_id):
             upload = await self.repository.read(upload_id)
             expires = parse_iso(upload.get("expiresAt"))
             if expires is None or expires >= datetime.now(timezone.utc):
-                return 0
-            if upload.get("status") == UploadStatus.COMMITTED:
-                # A committed upload's objects are the session's source files
-                # now; only its staging is left to reclaim. ``abort_upload``
-                # here deleted them on GCS (same keys) once the TTL passed.
-                await self.storage.release_staging(upload)
-                await self.repository.delete_expired(upload_id)
-                return 1
-            if upload.get("status") in {UploadStatus.ABORTED, UploadStatus.EXPIRED}:
-                await self._abort_upload_objects(upload)
-                await self.repository.delete_expired(upload_id)
-                return 1
+                return None
+            if upload.get("status") in self._ENDED_UPLOAD_STATES:
+                return upload
             if str(upload.get("status")) not in self._RECOVERABLE_UPLOAD_STATES:
-                return 0
+                return None
+            upload["status"] = UploadStatus.EXPIRED
+            upload["expiredAt"] = utc_now_iso()
+            await self.repository.write(upload)
+
+            # Fail the session, but only while it is still in the upload phase.
+            def expire(current: dict[str, Any]) -> Any:
+                if str(current.get("status")) not in self._RECOVERABLE_SESSION_STATES:
+                    return False
+                current["status"] = SessionStatus.FAILED
+                current["error"] = "Upload expired before completion. Please start a new assessment to re-upload."
+                return None
+
             session_id = str(upload.get("sessionId", ""))
-
-            # 1. Delete raw part files first — reclaiming bytes is the primary goal
-            #    and must not be blocked by a later record/session write failing.
             try:
-                await self._abort_upload_objects(upload)
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Expired-upload sweep: could not delete parts for %s — %s", upload_id, exc)
-                raise
-
-            # 2. Mark the upload record terminal so the sweep never revisits it.
-            try:
-                upload["status"] = UploadStatus.EXPIRED
-                upload["expiredAt"] = utc_now_iso()
-                await self.repository.write(upload)
-            except Exception as exc:  # noqa: BLE001
-                logger.error("Expired-upload sweep: could not mark upload %s expired — %s", upload_id, exc)
-                raise
-
-            # 3. Fail the session, but only while it is still in the upload phase.
-            if session_id:
-                def expire(current: dict[str, Any]) -> Any:
-                    if str(current.get("status")) not in self._RECOVERABLE_SESSION_STATES:
-                        return False
-                    current["status"] = SessionStatus.FAILED
-                    current["error"] = "Upload expired before completion. Please start a new assessment to re-upload."
-                    return None
-
-                try:
-                    await self.sessions.update(session_id, expire)
-                except FileNotFoundError:
-                    pass
-                except Exception as exc:  # noqa: BLE001
-                    logger.error("Expired-upload sweep: could not fail session %s — %s", session_id, exc)
-                    raise
-
-            # 4. Cancel the pending job (no-ops if already terminal).
-            job_id = str(upload.get("jobId") or "")
-            if job_id:
-                try:
-                    await self.jobs.cancel(job_id, "Upload expired before completion.")
-                except Exception as exc:  # noqa: BLE001
-                    logger.error("Expired-upload sweep: could not cancel job %s — %s", job_id, exc)
-                    raise
-
-            await self.repository.delete_expired(upload_id)
-            self._last_session_mirror.pop(upload_id, None)
+                await self.sessions.update(session_id, expire)
+            except FileNotFoundError:
+                pass
+            # Cancel the pending job (no-ops if already terminal).
+            if upload.get("jobId"):
+                await self.jobs.cancel(str(upload["jobId"]), "Upload expired before completion.")
             logger.warning(
-                "Expired-upload sweep: reclaimed upload %s (session %s) — parts deleted, session failed.",
-                upload_id,
-                session_id,
+                "Expired-upload sweep: upload %s (session %s) expired; session failed.", upload_id, session_id
             )
-            return 1
+            return upload
+
+    async def _reclaim_expired_upload(self, upload_id: str) -> int:
+        """Delete the data and the record of an ended, expired upload. The caller
+        has already stopped its transfers."""
+        upload = await self.repository.read(upload_id)
+        if upload.get("status") not in self._ENDED_UPLOAD_STATES:
+            return 0
+        if upload.get("status") == UploadStatus.COMMITTED:
+            # A committed upload's objects are the session's source files
+            # now; only its staging is left to reclaim. ``abort_upload``
+            # here deleted them on GCS (same keys) once the TTL passed.
+            await self.storage.release_staging(upload)
+        else:
+            await self.storage.abort_upload(await self._without_shared_objects(upload))
+        await self.repository.delete_expired(upload_id)
+        self._last_session_mirror.pop(upload_id, None)
+        return 1
 
     def public_upload(self, upload: dict[str, Any]) -> dict[str, Any]:
         files = []
@@ -1297,7 +1366,6 @@ class AsyncUploadService:
         return {}
 
     def _validate_declared_files(self, payload: InitiateUploadRequest) -> None:
-        self._refuse_colliding_video_names(payload)
         for item in payload.files:
             extension = Path(item.originalName).suffix.lower()
             if item.kind == "video":
@@ -1317,23 +1385,6 @@ class AsyncUploadService:
                 ensure_case_study_declaration(
                     self.settings, file_name=item.originalName, size_bytes=item.sizeBytes, mime_type=item.mimeType,
                 )
-
-    @staticmethod
-    def _refuse_colliding_video_names(payload: InitiateUploadRequest) -> None:
-        """Parts of one session are stored under their own file names, so two
-        that sanitise to the same name would be one object. Refused up front,
-        naming the file, rather than silently overwriting a recording."""
-        seen: set[str] = set()
-        for item in payload.files:
-            if item.kind != UploadFileKind.VIDEO:
-                continue
-            stored_name = sanitize_file_name(item.originalName).casefold()
-            if stored_name in seen:
-                raise AppError(
-                    f"Two recordings have the same file name ({item.originalName}). Rename one so they can be told apart.",
-                    status_code=400,
-                )
-            seen.add(stored_name)
 
     async def _validate_committed_video(self, storage_ref: dict[str, Any]) -> None:
         # ffprobe needs a path. `materialize` is a no-op existence check on the

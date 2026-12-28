@@ -54,14 +54,15 @@ export const DEFAULT_EXPORT_LAYOUT = EXPORT_LAYOUTS[0].value;
 /** The `format` that answers with the Excel mark sheet instead of a CSV. */
 export const MARK_SHEET_FORMAT = 'xlsx';
 
-/** `YYYY-MM-DD` of an ISO timestamp, '' when there is none. */
-function dayOf(value) {
-  return value ? String(value).slice(0, 10) : '';
+/** `YYYY-MM-DD` of an instant on the browser's own calendar, as the page shows it. */
+function localDay(date) {
+  const pad = (number) => String(number).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 }
 
-/** The UTC calendar day of an instant — the server counts days in UTC. */
-function utcDay(date) {
-  return date.toISOString().slice(0, 10);
+/** The local day of an ISO timestamp, '' when there is none. */
+function dayOf(value) {
+  return value ? localDay(new Date(value)) : '';
 }
 
 function resultTypeLabel(resultType) {
@@ -103,15 +104,15 @@ export function resultRowsToCsv(rows) {
 }
 
 export function resultsFileName(now = new Date()) {
-  return `${toSafeDownloadName(`osce-results-${utcDay(now)}`, 'osce-results')}.csv`;
+  return `${toSafeDownloadName(`osce-results-${localDay(now)}`, 'osce-results')}.csv`;
 }
 
 export function criteriaFileName(now = new Date()) {
-  return `${toSafeDownloadName(`osce-criteria-${utcDay(now)}`, 'osce-criteria')}.csv`;
+  return `${toSafeDownloadName(`osce-criteria-${localDay(now)}`, 'osce-criteria')}.csv`;
 }
 
 export function markSheetFileName(now = new Date()) {
-  return `${toSafeDownloadName(`osce-mark-sheet-${utcDay(now)}`, 'osce-mark-sheet')}.xlsx`;
+  return `${toSafeDownloadName(`osce-mark-sheet-${localDay(now)}`, 'osce-mark-sheet')}.xlsx`;
 }
 
 /** What the data table's download is called when a person has nothing to download. */
@@ -137,11 +138,15 @@ function instantText(date, { endOfMillisecond = false } = {}) {
  * `rootSessionIds`, `studentIds`, `from`, `to`. The window is `filterWindow` —
  * the one `applyFilter` uses — sent as exact UTC instants, so a preset like
  * "Last 7 days" or a custom range in any time zone yields a file holding
- * exactly the rows the page shows.
+ * exactly the rows the page shows. `timeZone` makes the file's dates the
+ * reader's days too; a browser that cannot name its zone counts in UTC, which
+ * is what the server does when none is sent.
  */
 export function criteriaExportParams(filter, { layout = DEFAULT_EXPORT_LAYOUT, now = new Date() } = {}) {
   const params = new URLSearchParams();
   params.set('format', layout);
+  const { timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  if (timeZone && timeZone !== 'Etc/Unknown') params.set('timeZone', timeZone);
   (filter.sessionIds || []).forEach((id) => params.append('rootSessionIds', id));
   if (filter.studentId) params.append('studentIds', filter.studentId);
 

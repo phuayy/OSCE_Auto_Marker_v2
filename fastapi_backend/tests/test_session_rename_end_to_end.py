@@ -114,6 +114,6 @@ def test_refused_rename_changes_nothing_anywhere(tmp_path) -> None:
 
     refused = client.patch(f"/api/sessions/{ids[1]}/name", json={"name": "taken2"}, headers=h)
     assert refused.status_code == 409
-    assert refused.json()["detail"] == 'A session named "taken2 - Alice" already exists.'
+    assert refused.json()["error"] == 'A session named "taken2 - Alice" already exists.'
     assert client.get(f"/api/sessions/{ids[1]}", headers=h).json()["session"]["name"] == "Mine"
     assert client.get("/api/sessions/kid", headers=h).json()["session"]["name"] == "Mine - Alice"

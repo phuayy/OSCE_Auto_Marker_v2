@@ -543,7 +543,7 @@ class _Writer:
         return len(data)
 
     def close(self) -> None:
-        self.bucket.receive_direct_upload(self.name, bytes(self.buffer), self.content_type)
+        self.bucket.store(self.name, bytes(self.buffer), self.content_type)
 
 
 def _gcs_with_writable_blobs(tmp_path: Path, monkeypatch):

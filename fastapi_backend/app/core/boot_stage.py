@@ -61,16 +61,22 @@ class BootStageReporter:
         self._timeout = timeout_seconds
         self._clock = clock
         self._transport = transport
+        self._ready_at: float | None = None
         self._warned = False
 
     async def report(self, stage: BootStage) -> None:
         if not self.enabled:
             return
+        at = self._clock()
+        if stage is BootStage.READY:
+            # Put back after a failed shutdown, it keeps the time the app came
+            # up: the gate learns how long a start takes from it.
+            at = self._ready_at = self._ready_at or at
         try:
             async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as client:
                 response = await client.put(
                     self._url,
-                    content=encode_boot_value(stage, self._clock()),
+                    content=encode_boot_value(stage, at),
                     headers={"Metadata-Flavor": "Google"},
                 )
                 response.raise_for_status()

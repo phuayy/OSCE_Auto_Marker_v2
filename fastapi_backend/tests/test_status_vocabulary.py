@@ -5,16 +5,18 @@ is imported, never re-spelled as a bare string literal at a call site.
 
 This scans every module under ``app/`` (excluding ``app/domain/`` itself,
 which *is* the vocabulary) for a string literal that collides with one of the
-six status enums, used in a way that reads or writes a ``"status"`` field:
+status enums, used in a way that reads or writes a status. A status is
+``something["status"]``, ``something.get("status")``, ``something.status`` or a
+plain variable called ``status``; the literal is flagged when it is
 
-  (a) assigned to a subscript whose slice is the constant ``"status"``
-      (``x["status"] = "processing"``);
-  (b) the value of a ``"status"`` key in a dict literal;
-  (c) either operand of a comparison whose other operand is
-      ``something["status"]`` or ``something.get("status")``;
-  (d) an element of a set/list/tuple literal used as the right operand of
-      ``in``/``not in`` whose left operand is a ``["status"]`` subscript or
-      ``.get("status")`` call.
+  (a) assigned to one (``x["status"] = "processing"``);
+  (b) the value of a ``"status"`` key in a dict literal, or of a ``status=``
+      keyword argument;
+  (c) the other operand of a comparison with one;
+  (d) an element of a set/list/tuple literal it is tested against, with
+      ``in``/``not in`` or SQLAlchemy's ``.in_()``/``.not_in()``.
+
+A conditional expression (``"succeeded" if ok else "failed"``) is looked into.
 
 The forbidden set is derived from the enums themselves so it can never drift
 out of sync with them. The same word ("completed", "failed", "queued", ...)
@@ -27,8 +29,10 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 from app.domain.communication_rubric import RubricVersionStatus
-from app.domain.enums import ClipExportStatus, StepStatus, UploadStatus
+from app.domain.enums import ClipExportStatus, StepStatus, UploadStatus, WebhookDeliveryStatus
 from app.domain.jobs import JobStatus
 from app.domain.sessions import SessionStatus
 from app.domain.users import UserStatus
@@ -41,7 +45,14 @@ DOMAIN_ROOT = APP_ROOT / "domain"
 FORBIDDEN_LITERALS: frozenset[str] = frozenset(
     str(member.value)
     for enum_cls in (
-        SessionStatus, JobStatus, StepStatus, UploadStatus, ClipExportStatus, UserStatus, RubricVersionStatus
+        SessionStatus,
+        JobStatus,
+        StepStatus,
+        UploadStatus,
+        ClipExportStatus,
+        UserStatus,
+        RubricVersionStatus,
+        WebhookDeliveryStatus,
     )
     for member in enum_cls
 )
@@ -80,7 +91,12 @@ def _is_status_get_call(node: ast.AST) -> bool:
 
 
 def _is_status_access(node: ast.AST) -> bool:
-    return _is_status_subscript(node) or _is_status_get_call(node)
+    return (
+        _is_status_subscript(node)
+        or _is_status_get_call(node)
+        or (isinstance(node, ast.Attribute) and node.attr == "status")
+        or (isinstance(node, ast.Name) and node.id == "status")
+    )
 
 
 class _StatusLiteralVisitor(ast.NodeVisitor):
@@ -88,15 +104,28 @@ class _StatusLiteralVisitor(ast.NodeVisitor):
         self.hits: list[tuple[int, str]] = []
 
     def _flag(self, node: ast.AST) -> None:
+        if isinstance(node, ast.IfExp):
+            self._flag(node.body)
+            self._flag(node.orelse)
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in FORBIDDEN_LITERALS:
             self.hits.append((node.lineno, node.value))
 
     def visit_Assign(self, node: ast.Assign) -> None:
         # (a) x["status"] = "literal"
-        if isinstance(node.value, ast.Constant):
-            for target in node.targets:
-                if _is_status_subscript(target):
-                    self._flag(node.value)
+        if any(_is_status_access(target) for target in node.targets):
+            self._flag(node.value)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        # (b) f(status="literal")
+        for keyword in node.keywords:
+            if keyword.arg == "status":
+                self._flag(keyword.value)
+        # (d) Record.status.in_(["a", "b"])
+        if isinstance(node.func, ast.Attribute) and node.func.attr in ("in_", "not_in") and _is_status_access(node.func.value):
+            for argument in node.args:
+                for elt in getattr(argument, "elts", ()):
+                    self._flag(elt)
         self.generic_visit(node)
 
     def visit_Dict(self, node: ast.Dict) -> None:
@@ -125,6 +154,30 @@ class _StatusLiteralVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _hits(source: str) -> list[str]:
+    visitor = _StatusLiteralVisitor()
+    visitor.visit(ast.parse(source))
+    return [literal for _line, literal in visitor.hits]
+
+
+@pytest.mark.parametrize(
+    "offender",
+    [
+        'x["status"] = "failed"',
+        'row.status = "failed"',
+        '{"status": "failed"}',
+        'record(status="failed")',
+        'record(status=done if ok else "failed")',
+        'x.get("status") == "failed"',
+        '0 if status == "failed" else 1',
+        'x["status"] in {"failed"}',
+        'Record.status.in_(["failed"])',
+    ],
+)
+def test_the_guard_sees_every_way_a_status_is_spelled(offender) -> None:
+    assert _hits(offender) == ["failed"]
+
+
 def _iter_scanned_files() -> list[Path]:
     files = []
     for path in sorted(APP_ROOT.rglob("*.py")):
@@ -150,6 +203,6 @@ def test_status_vocabulary_is_never_respelled() -> None:
     assert not failures, (
         "Bare status-string literal(s) found where an enum from app/domain "
         "(SessionStatus, JobStatus, StepStatus, UploadStatus, ClipExportStatus, UserStatus, "
-        "RubricVersionStatus) "
+        "RubricVersionStatus, WebhookDeliveryStatus) "
         "must be imported and used instead:\n" + "\n".join(failures)
     )

@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from app.core.utils import utc_iso
 from app.database.models import PromptVersionRecord
 from app.database.orm import OrmDatabase
 
@@ -43,7 +44,7 @@ def _record_to_dict(record: PromptVersionRecord, *, include_text: bool) -> dict[
         "version": record.version,
         "contentHash": record.content_sha256,
         "sourceScript": record.source_script,
-        "recordedAt": record.recorded_at.isoformat() if record.recorded_at else None,
+        "recordedAt": utc_iso(record.recorded_at) if record.recorded_at else None,
     }
     if include_text:
         data["templateText"] = record.template_text

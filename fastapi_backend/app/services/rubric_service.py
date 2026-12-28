@@ -25,12 +25,14 @@ from app.domain.communication_rubric import (
     validate_edited_rubric,
 )
 from app.domain.communication_rubric_choice import communication_rubric_choice
+from app.llm.credentials import with_default_key
 from app.repositories.communication_rubric_version_repository import CommunicationRubricVersionRepository
 from app.services.artifact_service import ArtifactService
 from app.services.rubric_asset_service import RubricAssetService
 
 
 if TYPE_CHECKING:
+    from app.services.auth_service import AuthService
     from app.services.llm_settings_service import LLMSettingsService
 
 
@@ -90,6 +92,7 @@ class RubricService:
         rubric_assets: RubricAssetService,
         versions: CommunicationRubricVersionRepository,
         llm_settings: LLMSettingsService | None = None,
+        auth: AuthService | None = None,
     ) -> None:
         self.settings = settings
         self.runner = runner
@@ -101,8 +104,10 @@ class RubricService:
         self.versions = versions
         # The parser's LLM fallback needs the deployment's routing. The container
         # builds this service before LLMSettingsService, so it may be attached
-        # after construction; None means the parser runs with no LLM.
+        # after construction; without it the parser uses the environment's
+        # NVIDIA defaults, whose key ``auth`` holds.
         self.llm_settings = llm_settings
+        self.auth = auth
         # One deployment, rare operations: every mutation of the active rubric
         # and every draft creation/activation takes this, so two admins cannot
         # interleave a swap of the PDF and JSON.
@@ -137,14 +142,16 @@ class RubricService:
         """Base env (carries ``RUBRIC_LLM_FALLBACK``) plus the deployment's LLM
         routing. The communication rubric is deployment-wide, so the routing is
         the default one, not any account's. A failure to resolve it is logged
-        and skipped: the parser then simply has no LLM to fall back to."""
-        env = self.settings.subprocess_env()
+        and skipped: the parser's LLM fallback then uses the environment's
+        NVIDIA defaults, like every scorer."""
+        env: dict[str, str] = {}
         if self.llm_settings is not None:
             try:
-                env.update(await self.llm_settings.subprocess_env(None))
+                env = await self.llm_settings.subprocess_env(None)
             except Exception:
-                logger.exception("Failed to resolve LLM routing; the rubric parser will have no LLM fallback.")
-        return env
+                logger.exception("Failed to resolve LLM routing; the rubric parser will use its environment defaults.")
+        nvidia_api_key = self.auth.runtime.nvidia_api_key if self.auth is not None else ""
+        return self.settings.subprocess_env() | with_default_key(env, nvidia_api_key)
 
     async def run_parser(
         self, pdf_path: Path, output_path: Path | None = None, *, force_llm: bool = False

@@ -21,6 +21,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping
 
 from app.core.network_guard import AddressPolicy, RefusedDestinationError
+from app.core.secret_box import credential_spellings, redact_secrets
 
 if TYPE_CHECKING:
     import httpx
@@ -541,6 +542,35 @@ class LLMProvider:
                 return LLMConfigError(str(seen), provider_id=self.descriptor.id, model=model)
             seen = seen.__cause__ or seen.__context__
         return None
+
+    def request_extras(self) -> Mapping[str, Any]:
+        """What a request carries beside the key that may be a second credential."""
+        return {"headers": self.credentials.extra_headers or {}}
+
+    def redact(self, text: str) -> str:
+        """``text`` without any credential a request to this provider carries.
+
+        Vendors quote the key they were sent in their errors. An adapter that
+        shortens such a text calls this first: a cut can fall inside the key,
+        and what is left of it is no longer recognised. Everything else is
+        covered by :meth:`redact_error`, which the router calls.
+        """
+        return redact_secrets(text, credential_spellings(self.credentials.api_key, self.request_extras()))
+
+    def redact_error(self, error: BaseException) -> None:
+        """Take those credentials out of ``error`` and of everything it was
+        raised from, so no caller can write one to a file or a log.
+
+        In place, because the type and the status are what the router acts on.
+        """
+        seen: BaseException | None = error
+        for _ in range(8):
+            if seen is None:
+                return
+            seen.args = tuple(self.redact(item) if isinstance(item, str) else item for item in seen.args)
+            if isinstance(vars(seen).get("message"), str):
+                seen.message = self.redact(seen.message)  # type: ignore[attr-defined]
+            seen = seen.__cause__ or seen.__context__
 
     def ensure_ready(self) -> None:
         """Raise a terminal error rather than making a doomed HTTP call."""

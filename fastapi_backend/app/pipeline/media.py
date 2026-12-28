@@ -84,6 +84,79 @@ SAMPLE_TIMED_AUDIO_FILTER = "asetpts=STARTPTS+N/SR/TB"
 # Writes silence wherever the timestamps skip ahead, from zero on.
 GAPLESS_AUDIO_FILTER = "aresample=async=1:first_pts=0"
 
+# A stretch without sound shorter than this is left alone.
+MIN_HOLE_SECONDS = 0.1
+# shortcut: a longer one is taken for a broken clock and not filled (ffmpeg holds
+# the silence in memory, about 1.7 GB an hour at 48 kHz stereo); write it in
+# pieces if recordings lose sound for that long.
+MAX_HOLE_SECONDS = 3600.0
+# Timestamps are believed once they keep up with this much sound.
+STEADY_SECONDS = 1.0
+# Bounds the ffmpeg command line; of more holes than this the shortest are merged.
+MAX_HOLES = 800
+
+
+def audio_holes(frames: list[tuple[float, float]], shortest: float = MIN_HOLE_SECONDS) -> list[tuple[float, float]]:
+    """Where a recording has no sound: (seconds of sound before it, its length).
+
+    ``frames`` is each decoded frame's (timestamp, length). A hole is where the
+    timestamps move ahead of the sound and stay there to its end. Timestamps
+    that return, or that stop while the sound catches up (packets stamped
+    wrongly), are not one, and nor is sound that outlasts its timestamps.
+    """
+    heard: list[float] = []
+    ahead: list[float] = []
+    total = 0.0
+    for stamp, length in frames:
+        heard.append(total)
+        ahead.append(stamp - total)
+        total += length
+    lasting: list[float | None] = [None] * len(frames)
+    lowest = float("inf")
+    later = len(frames) - 1
+    for index in range(len(frames) - 1, -1, -1):
+        second_on = heard[index] + STEADY_SECONDS
+        while later > 0 and heard[later - 1] >= second_on:
+            later -= 1
+        if heard[later] >= second_on and ahead[later] >= ahead[index] - MIN_HOLE_SECONDS:
+            lowest = lasting[index] = min(lowest, ahead[index])
+    # A jump the sound had begun to catch up with by its end was a wrong clock:
+    # ffmpeg holds the stamps after one still, rather than let them go back.
+    at_end = ahead[-1] + MIN_HOLE_SECONDS if ahead else 0.0
+    holes: list[tuple[float, float]] = []
+    accounted = 0.0
+    for at, lead in zip(heard, lasting):
+        if lead is None or lead > at_end or lead - accounted <= shortest:
+            continue
+        if lead - accounted <= MAX_HOLE_SECONDS:
+            holes.append((at, lead - accounted))
+        accounted = lead
+    return holes if len(holes) <= MAX_HOLES else audio_holes(frames, shortest * 2)
+
+
+def _remove_leftovers(*paths: Path) -> None:
+    """Delete temporary files and the part-written ones ffmpeg was filling.
+    One another program holds open is left for the next sweep."""
+    for path in paths:
+        for leftover in (path, *path.parent.glob(f".{glob.escape(path.name)}.*.partial*")):
+            with contextlib.suppress(OSError):
+                leftover.unlink(missing_ok=True)
+
+
+def _read_frame_list(path: Path) -> list[tuple[float, float]]:
+    """ffmpeg's ``framecrc`` listing as (timestamp, length) in seconds."""
+    frames: list[tuple[float, float]] = []
+    tick = 0.0
+    with path.open(encoding="utf-8", errors="replace") as lines:
+        for line in lines:
+            if line.startswith("#tb 0:"):
+                numerator, denominator = line.split(":", 1)[1].split("/")
+                tick = int(numerator) / int(denominator)
+            elif tick and not line.startswith("#"):
+                _stream, _dts, pts, duration, *_ = line.split(",")
+                frames.append((int(pts) * tick, int(duration) * tick))
+    return frames
+
 
 # What a re-encoded join writes for sound, whatever its parts had.
 JOIN_AUDIO_RATE = 48000
@@ -409,30 +482,79 @@ class MediaPipeline:
     async def extract_audio_to_mp3(self, session: dict[str, Any]) -> dict[str, Any]:
         audio_file_name = f"{session['id']}.mp3"
         audio_path = self.settings.paths.output_audio_dir / audio_file_name
-
-        def build_args(output: Path) -> list[str]:
-            return [
-                "-y",
-                "-i",
-                str(session["files"]["video"]["absolutePath"]),
-                "-vn",
-                "-codec:a",
-                "libmp3lame",
-                "-q:a",
-                self.settings.audio_mp3_vbr_quality,
-                "-ar",
-                self.settings.audio_mp3_sample_rate,
-                str(output),
-            ]
-
-        if not has_usable_audio(await self.audio_length(Path(str(session["files"]["video"]["absolutePath"])))):
+        video_path = Path(str(session["files"]["video"]["absolutePath"]))
+        if not has_usable_audio(await self.audio_length(video_path)):
             # ffmpeg exits 0 on a video whose audio stream holds no samples:
             # LAME writes a bare header, and the WAV step after it failed with
             # "Could not seek to 1026" on every retry. Silence does not get
             # better on a re-run, so this is a plain, permanent refusal.
             raise AppError(NO_AUDIO_MESSAGE, status_code=422)
-        await self._run_ffmpeg_atomic(audio_path, build_args, "Audio extraction (ffmpeg)")
+        encode = [
+            "-codec:a",
+            "libmp3lame",
+            "-q:a",
+            self.settings.audio_mp3_vbr_quality,
+            "-ar",
+            self.settings.audio_mp3_sample_rate,
+        ]
+        await self._extract_sound(video_path, audio_path, encode, "Audio extraction (ffmpeg)")
         return artifact_metadata(audio_path, "/media/audio")
+
+    async def _extract_sound(self, source: Path, output_path: Path, encode: list[str], label: str) -> None:
+        """A recording's sound as a file of its own, each moment at its own time.
+
+        ffmpeg writes decoded sound end to end, so a hole in the track would
+        bring everything after it forward. Only a recording that has one takes
+        the longer way: decoded first (W64: a WAV past 4 GB), which gives one
+        format and an unbroken clock, then encoded with silence written into the
+        holes. Should that fail, the sound is written end to end after all.
+
+        The two temporary files are named after the output, so what a kill or a
+        virus scanner leaves behind goes with the next extraction or the session.
+        """
+        listing, decoded = (output_path.with_name(output_path.name + suffix) for suffix in (".frames.txt", ".decoded.w64"))
+        _remove_leftovers(listing, decoded)
+
+        def args(input_path: Path, options: list[str]) -> Callable[[Path], list[str]]:
+            return lambda output: ["-y", "-i", str(input_path), "-vn", *options, str(output)]
+
+        holes = await self._find_audio_holes(source, listing)
+        if holes:
+            # A millisecond early, so rounding cannot put a hole one frame late.
+            steps = [f"gte(T,{at - 0.001:.3f})*{length:.3f}" for at, length in holes]
+            # In groups: ffmpeg refuses an expression nested 100 deep, which a plain sum is.
+            shift = "+".join(f"({'+'.join(steps[first : first + 50])})" for first in range(0, len(steps), 50))
+            filters = f"asetnsamples=256:p=0,asetpts='PTS+({shift})/TB',{GAPLESS_AUDIO_FILTER}"
+            try:
+                await self._run_ffmpeg_atomic(decoded, args(source, ["-c:a", "pcm_s16le"]), "Audio decoding (ffmpeg)")
+                await self._run_ffmpeg_atomic(output_path, args(decoded, ["-af", filters, *encode]), label)
+                return
+            except (RuntimeError, OSError):
+                logger.warning("Could not keep %d stretches without sound in %s.", len(holes), source, exc_info=True)
+            finally:
+                _remove_leftovers(decoded)
+        await self._run_ffmpeg_atomic(output_path, args(source, encode), label)
+
+    async def _find_audio_holes(self, source: Path, listing: Path) -> list[tuple[float, float]]:
+        """``audio_holes`` of a source, from a decode of its sound: an MP4 counts
+        a hole as part of the packet before it, so packets do not show it. None
+        for a source whose copy and clips time sound by sample count: they leave
+        a hole out, and must agree with what is extracted here."""
+        plan = await self.playback_plan(source)
+        if plan is not None and plan.sample_timed_audio:
+            return []
+        try:
+            await self._run_ffmpeg_atomic(
+                listing,
+                lambda output: ["-y", "-i", str(source), "-vn", "-f", "framecrc", str(output)],
+                "Audio timeline (ffmpeg)",
+            )
+            return await asyncio.to_thread(lambda: audio_holes(_read_frame_list(listing)))
+        except (RuntimeError, OSError, ValueError):
+            logger.warning("Could not check %s for stretches without sound; extracting it as it is.", source, exc_info=True)
+            return []
+        finally:
+            _remove_leftovers(listing)
 
     async def _run_ffmpeg_atomic(
         self,
@@ -476,23 +598,8 @@ class MediaPipeline:
 
     async def create_bell_detection_wav(self, source_path: Path, sample_rate: int) -> Path:
         wav_path = source_path.with_name(f"{source_path.stem}.bell.wav")
-
-        def build_args(output: Path) -> list[str]:
-            return [
-                "-y",
-                "-i",
-                str(source_path),
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                str(sample_rate),
-                "-sample_fmt",
-                "s16",
-                str(output),
-            ]
-
-        await self._run_ffmpeg_atomic(wav_path, build_args, "Bell detector WAV conversion (ffmpeg)")
+        encode = ["-ac", "1", "-ar", str(sample_rate), "-sample_fmt", "s16"]
+        await self._extract_sound(source_path, wav_path, encode, "Bell detector WAV conversion (ffmpeg)")
         return wav_path
 
     async def get_video_duration_seconds(self, video_path: Path) -> float:
@@ -1009,7 +1116,7 @@ class MediaPipeline:
             )
         except RuntimeError:
             return None
-        total = sum(_seconds(line) or 0.0 for line in str(getattr(result, "stdout", "") or "").split())
+        total = sum(_seconds(line) or 0.0 for line in str(getattr(result, "stdout", "") or "").replace(",", " ").split())
         return total or None
 
     async def copy_audio_problem(self, source_path: Path, copy_path: Path) -> str | None:
@@ -1525,20 +1632,11 @@ class MediaPipeline:
         duration = float(video_duration_seconds or 0)
         if duration <= 0:
             return []
-        boundary_set: set[float] = set()
-        for value in boundaries or []:
-            try:
-                numeric = float(value)
-            except (TypeError, ValueError):
-                continue
-            if 0 < numeric < duration:
-                boundary_set.add(numeric)
-        normalized_boundaries = sorted(boundary_set)
-        points = [0.0, *normalized_boundaries, duration]
+        # Every separator is kept, one at or past an end or repeated included: it
+        # only makes an empty segment, which the length filter drops below.
+        points = [0.0, *sorted(clamp_number(value, 0, duration) for value in boundaries or []), duration]
         ranges: list[dict[str, Any]] = []
-        for index in range(len(points) - 1):
-            start = clamp_number(points[index], 0, duration)
-            end = clamp_number(points[index + 1], 0, duration)
+        for index, (start, end) in enumerate(zip(points, points[1:])):
             if end - start >= self.settings.auto_crop_min_clip_seconds:
                 # segmentIndex is the PRE-filter position: labels/kinds sent by
                 # the client are positional per segment, so a dropped sub-minimum

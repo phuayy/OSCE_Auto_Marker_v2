@@ -30,7 +30,13 @@ weights are gated) and WhisperX's ``--hf_token``.
 
 from __future__ import annotations
 
+import json
 import os
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from app.core.secret_box import credential_spellings
 
 # Exact names inherited verbatim, matched case-insensitively — Windows'
 # os.environ preserves whatever casing the OS stored a name in ("Path",
@@ -79,6 +85,35 @@ INHERITED_NAMES: frozenset[str] = frozenset(
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
+        # How the scorers call a model: sampling, timeouts and retries, in both
+        # spellings. All of a script's settings travel or none do: a script that
+        # sees one LLM_* name reads its whole retry policy from the environment.
+        "LLM_MAX_ATTEMPTS_PER_MODE",
+        "LLM_INITIAL_BACKOFF_SECONDS",
+        "LLM_MAX_BACKOFF_SECONDS",
+        "LLM_BACKOFF_JITTER_RATIO",
+        "LLM_CIRCUIT_FAILURE_THRESHOLD",
+        "LLM_CIRCUIT_COOLDOWN_SECONDS",
+        "LLM_TOTAL_TIMEOUT_SECONDS",
+        "LLM_REQUEST_TIMEOUT_SECONDS",
+        "NVIDIA_REQUEST_TIMEOUT_SECONDS",
+        "LLM_TEMPERATURE",
+        "NVIDIA_TEMPERATURE",
+        "LLM_TOP_P",
+        "NVIDIA_TOP_P",
+        "LLM_MAX_TOKENS",
+        "NVIDIA_MAX_TOKENS",
+        "LLM_ENABLE_THINKING",
+        "NVIDIA_ENABLE_THINKING",
+        "LLM_REASONING_BUDGET",
+        "NVIDIA_REASONING_BUDGET",
+        "NVIDIA_COMMUNICATION_ENABLE_THINKING",
+        "NVIDIA_PREPROCESS_TEMPERATURE",
+        "NVIDIA_PREPROCESS_MAX_TOKENS",
+        "NVIDIA_PREPROCESS_MAX_INPUT_CHARS",
+        # The model a script calls when no routing could be resolved for it.
+        "NVIDIA_MODEL_NAME",
+        "NVIDIA_FALLBACK_MODELS",
     )
 )
 
@@ -116,12 +151,30 @@ CREDENTIAL_WORDS: frozenset[str] = frozenset(
         "PASSWD",
         "CREDENTIAL",
         "CREDENTIALS",
+        "AUTH",
+        "AUTHORIZATION",
     }
 )
 
-# Settings that carry a credential word but no credential: each switches a
-# library's use of a stored token off.
-NOT_CREDENTIALS: frozenset[str] = frozenset({"HF_HUB_DISABLE_IMPLICIT_TOKEN"})
+# Settings that carry a credential word but no credential: a switch that turns a
+# library's use of a stored token off, and the output budgets, counted in tokens.
+NOT_CREDENTIALS: frozenset[str] = frozenset(
+    {
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+        "LLM_MAX_TOKENS",
+        "NVIDIA_MAX_TOKENS",
+        "NVIDIA_PREPROCESS_MAX_TOKENS",
+    }
+)
+
+# A custom provider's extra headers, query and body, as JSON
+# (app.llm.custom.extras_env_name).
+_EXTRAS_PREFIX = "OSCE_LLM_EXTRAS_"
+
+
+def _names_a_credential(name: str) -> bool:
+    upper = name.upper()
+    return upper not in NOT_CREDENTIALS and not CREDENTIAL_WORDS.isdisjoint(re.split(r"[^A-Z0-9]+", upper))
 
 
 def inherited_env() -> dict[str, str]:
@@ -134,8 +187,30 @@ def inherited_env() -> dict[str, str]:
     inherited: dict[str, str] = {}
     for name, value in os.environ.items():
         upper = name.upper()
-        if upper not in NOT_CREDENTIALS and not CREDENTIAL_WORDS.isdisjoint(upper.split("_")):
+        if _names_a_credential(name):
             continue
         if upper in INHERITED_NAMES or upper.startswith(INHERITED_PREFIXES):
             inherited[name] = value
     return inherited
+
+
+def credentials_given(env: Mapping[str, str], args: Sequence[str] = ()) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What a child started with ``env`` and ``args`` must not print back.
+
+    Two sets for ``redact_secrets``. The first holds what is certainly a
+    credential: variables named like one, and an argument named like one
+    (WhisperX's ``--hf_token``). The second adds a custom provider's extra
+    header, query and body values: any of them may be a gateway's token, but one
+    may as well be a word the output uses, so it is not for output that is read
+    as data.
+    """
+    named = [value for name, value in env.items() if _names_a_credential(name)]
+    named.extend(value for flag, value in zip(args, args[1:]) if flag.startswith("--") and _names_a_credential(flag))
+    extras: list[Any] = []
+    for name, value in env.items():
+        if name.upper().startswith(_EXTRAS_PREFIX):
+            try:
+                extras.append(json.loads(value))
+            except ValueError:
+                extras.append(value)
+    return credential_spellings(named), credential_spellings(named, extras)

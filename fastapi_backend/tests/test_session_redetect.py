@@ -144,7 +144,7 @@ def test_only_a_recording_split_into_clips_can_be_redetected(tmp_path: Path, ses
     response = client.post(f"/api/sessions/{session['id']}/redetect", headers=headers, json={"segmentation": "person"})
 
     assert response.status_code == 409
-    assert "re-detected" in response.json()["detail"]
+    assert "re-detected" in response.json()["error"]
     stored = asyncio.run(container.sessions.read(session["id"]))
     assert stored["segmentation"] == "bells" and stored["status"] == session["status"]
     assert _jobs(container, session["id"]) == []

@@ -105,7 +105,7 @@ def test_upload_with_an_unknown_version_is_refused(tmp_path) -> None:
     response = _initiate(client, communicationRubricVersionId="missing")
 
     assert response.status_code == 400
-    assert "Communication rubric version not found" in response.json()["detail"]
+    assert "Communication rubric version not found" in response.json()["error"]
 
 
 # --- change after upload ----------------------------------------------------
@@ -145,7 +145,7 @@ def test_refusals_by_session_state(tmp_path, overrides, message) -> None:
     response = _put(client, "s1", version["id"])
 
     assert response.status_code == 409
-    assert message in response.json()["detail"]
+    assert message in response.json()["error"]
     stored = asyncio.run(client.app.state.container.sessions.read("s1"))
     assert "communicationRubric" not in stored
 

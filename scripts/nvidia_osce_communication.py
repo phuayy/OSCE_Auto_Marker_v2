@@ -35,6 +35,7 @@ from llm_bootstrap import (
     read_bool_env,
     read_generic_text,
     read_int_env,
+    request_timeout_from_env,
     safe_extract_payload,
     transcript_end_seconds,
     unusable_sheet_reasons,
@@ -51,6 +52,7 @@ from llm_bootstrap import (
 )
 from scorer_env_allowlist import NVIDIA_OSCE_COMMUNICATION_ENV_ALLOWLIST
 from scorer_inputs import optional_file, required_file, run_main, session_id_from
+from transcript_guard import TRANSCRIPT_GUARD, transcript_block
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 read_json_transcript_text = partial(read_transcript_text, include_ms=False)
@@ -99,7 +101,7 @@ def rubric_scoring_scale(rubric: dict[str, Any]) -> dict[str, int]:
 # Bump on any change to build_system_prompt / build_user_prompt / build_repair_prompt
 # wording. Stamped on every sheet, same contract as content_marking.PROMPT_VERSION:
 # sheets from different prompt versions are not comparable.
-COMMUNICATION_PROMPT_VERSION = "communication-scoring-v1"
+COMMUNICATION_PROMPT_VERSION = "communication-scoring-v2"
 
 
 # Temperature, top_p and max_tokens come from the shared environment defaults
@@ -110,10 +112,15 @@ COMMUNICATION_PROMPT_VERSION = "communication-scoring-v1"
 # communication marking rewards judgement about tone and empathy, where the
 # extra deliberation measurably improves the evidence quotes.
 COMMUNICATION_ENABLE_THINKING = read_bool_env("NVIDIA_COMMUNICATION_ENABLE_THINKING", True)
-COMMUNICATION_REASONING_BUDGET = read_int_env("NVIDIA_REASONING_BUDGET", 16384)
-# Far longer than the clinical scorer's: reasoning plus an OpenSMILE feature
-# dump regularly pushes a single call past ten minutes.
-REQUEST_TIMEOUT_SECONDS = read_int_env("NVIDIA_REQUEST_TIMEOUT_SECONDS", 5000)
+COMMUNICATION_REASONING_BUDGET = read_int_env(
+    "LLM_REASONING_BUDGET", read_int_env("NVIDIA_REASONING_BUDGET", 16384)
+)
+# Longer than the clinical scorer's 360 when nothing is set: reasoning plus an
+# OpenSMILE feature dump regularly pushes a single call past ten minutes, and
+# some valid replies past fifteen. 1800 s is the whole default token budget
+# (24,576) at 14 tokens a second; longer only delays the fallback when a
+# connection hangs.
+REQUEST_TIMEOUT_SECONDS = request_timeout_from_env(1800.0)
 
 
 def parse_args() -> argparse.Namespace:
@@ -375,6 +382,8 @@ the criterion's performance indicators:
 - "Some" -> at least one observable indicator is demonstrated, but fewer than half
 - "None" -> no observable indicator is demonstrated anywhere in the encounter
 
+{TRANSCRIPT_GUARD}
+
 MANDATORY transcript review (complete this BEFORE scoring any criterion):
 - Read the ENTIRE transcript from first line to last line at least once before you assign
   the first score. Do not score from memory, assumptions, or only the opening/closing turns.
@@ -525,9 +534,7 @@ OpenSMILE eGeMAPSv02 features (full functional set, one row per session):
 ---
 
 Transcript content (timestamps included):
----
-{transcript_text}
----
+{transcript_block(transcript_text)}
 """.strip()
 
 
@@ -742,7 +749,7 @@ def main() -> int:
     print(
         f"[nvidia_osce_communication] routing={routing_summary} reasoning="
         f"{'on' if COMMUNICATION_ENABLE_THINKING else 'off'}"
-        f" timeout_s={REQUEST_TIMEOUT_SECONDS}",
+        f" timeout_s={REQUEST_TIMEOUT_SECONDS:g}",
         file=sys.stderr,
     )
 

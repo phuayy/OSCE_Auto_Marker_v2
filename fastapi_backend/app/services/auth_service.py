@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, AsyncGenerator, AsyncIterator
 
 from app.core.config import Settings
 from app.core.json_utils import read_json_file
@@ -37,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 # Physical table name, as the change trigger reports it.
 REVOKED_TOKENS_TABLE = "revoked_tokens"
+
+# How long an open event stream waits before asking again when the database
+# could not say whether its session still stands.
+STREAM_RECHECK_SECONDS = 5.0
 
 
 @dataclass
@@ -240,20 +245,28 @@ class AuthService:
         if not self._runtime.auth_secret:
             return None
         payload = verify_signed_token(token, self._runtime.auth_secret)
-        if not payload:
+        if not payload or await self._sign_in_is_over(payload):
             return None
+        return payload
+
+    async def _sign_in_is_over(self, payload: dict[str, Any]) -> bool:
+        """Whether the bearer token behind ``payload`` has expired or was revoked.
+
+        Expiry comes first, and for a ticket it is its bearer's: a revocation is
+        dropped from the active list once the bearer would have expired anyway.
+        A ticket minted before it carried that expiry is judged on revocation alone.
+        """
+        expires_at = payload.get("parentExpiresAt" if payload.get("scope") == STREAM_TICKET_SCOPE else "expiresAt")
+        if expires_at is not None and float(expires_at) < time.time() * 1000:
+            return True
         revoked_ids = await self._revocation_cache.get(self._load_revoked_ids)
-        if str(payload.get("tokenId") or "") in revoked_ids:
-            return None
         # A stream ticket also dies with the bearer token it was minted from:
         # ``parentTokenId`` is checked against the same revoked-id set, no
         # extra query, so revoking the bearer on logout revokes every ticket
         # issued from it in the same instant. A ticket with no parent (or a
         # bare bearer token, which never has one) is unaffected. See
         # ``build_stream_ticket_payload``.
-        if str(payload.get("parentTokenId") or "") in revoked_ids:
-            return None
-        return payload
+        return any(str(payload.get(claim) or "") in revoked_ids for claim in ("tokenId", "parentTokenId"))
 
     async def _load_revoked_ids(self) -> frozenset[str]:
         return frozenset(await self._revocation_repository.list_active_ids(utc_now()))
@@ -284,19 +297,71 @@ class AuthService:
 
     # --- stream tickets and logout -------------------------------------------
 
-    async def issue_stream_ticket(self, user_id: str, *, parent_token_id: str | None = None) -> dict[str, Any] | None:
+    async def guard_stream(self, payload: dict[str, Any], frames: AsyncGenerator[str, None]) -> AsyncIterator[str]:
+        """``frames`` for as long as the session that opened the stream stands.
+
+        A request is verified once, but a stream stays open for hours, so the
+        same two questions are asked again before every frame, keepalives
+        included: is the token (or the bearer its ticket came from) expired or
+        revoked, and is the account still active on that token version. Both are
+        answered from the caches every request uses. The ticket's own expiry is
+        not a reason to end: it only limits how long the URL can open a stream.
+
+        During a database outage the caches go on answering with what they last
+        read, so frames are still sent. Only when a cache has to be rebuilt and
+        cannot be is the frame held back, with the stream kept open; what is
+        announced meanwhile waits in the subscriber's bounded queue, which drops
+        its oldest events once full.
+        """
+        try:
+            async for frame in frames:
+                while (stands := await self._session_stands(payload)) is None:
+                    yield ": keepalive\n\n"
+                    await asyncio.sleep(STREAM_RECHECK_SECONDS)
+                if not stands:
+                    return
+                yield frame
+        finally:
+            await frames.aclose()
+
+    async def _session_stands(self, payload: dict[str, Any]) -> bool | None:
+        """None when the database could not be asked."""
+        try:
+            return not await self._sign_in_is_over(payload) and await self._bind_to_account(payload) is not None
+        except Exception as error:  # noqa: BLE001 - whatever failed, the answer is "unknown"
+            logger.warning("Could not re-check an open event stream's session; holding its events: %s", error)
+            return None
+
+    async def issue_stream_ticket(
+        self,
+        user_id: str,
+        *,
+        token_version: int | None = None,
+        parent_token_id: str | None = None,
+        parent_expires_at: int | None = None,
+    ) -> dict[str, Any] | None:
         """Mint a short-lived ticket for SSE/media URLs (no Authorization header).
 
-        ``parent_token_id`` — the caller's own bearer ``tokenId``, when the
-        route has one to hand over — is stamped onto the ticket so it dies
-        the moment that bearer is revoked (logout). See
+        ``parent_token_id`` and ``parent_expires_at`` — the caller's own bearer
+        ``tokenId`` and expiry, when the route has them to hand over — are
+        stamped onto the ticket so it, and any stream it opened, dies the moment
+        that bearer is revoked (logout) or runs out. See
         ``build_stream_ticket_payload`` and ``_verify_signature``.
+
+        ``token_version`` is the version that bearer was verified on. The account
+        is read again here, and one that has moved on since gets no ticket: it
+        would carry the new version and outlive the change that ended the bearer.
         """
         snapshot = await self.directory.get(user_id)
         if snapshot is None or not snapshot.active:
             return None
+        if token_version is not None and token_version != snapshot.token_version:
+            return None
         payload, expires_at = build_stream_ticket_payload(
-            self._subject(snapshot), self.settings.stream_ticket_ttl_seconds, parent_token_id=parent_token_id
+            self._subject(snapshot),
+            self.settings.stream_ticket_ttl_seconds,
+            parent_token_id=parent_token_id,
+            parent_expires_at=parent_expires_at,
         )
         return {"ticket": sign_payload(payload, self._runtime.auth_secret), "expiresAt": expires_at}
 

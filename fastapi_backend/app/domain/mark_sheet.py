@@ -195,8 +195,9 @@ def student_numbers(clips: Sequence[Any], scored_clip_ids: Sequence[str | None])
     """Each scored clip's student number, and how many students the session has.
 
     ``clips`` is the recording's clip list in timeline order. A scored clip the
-    list no longer holds (the recording was split again since) is numbered after
-    the ones it does, in the order given.
+    list does not hold (the recording lost its list, or the child names no clip)
+    is numbered after the ones it does, in the order given. A clip an earlier
+    split left behind is not among the scored ones.
     """
     student_clips = [
         str(clip.get("id")) for clip in clips if isinstance(clip, dict) and clip.get("kind") != ClipKind.INTERMISSION

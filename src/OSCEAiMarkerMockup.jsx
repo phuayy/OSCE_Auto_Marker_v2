@@ -1,7 +1,7 @@
 import { ClipExportScope, ClipExportStatus, SegmentationMethod, SessionStatus, Workflow } from '@/lib/enums';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { ensureStreamTicket } from '@/auth';
+import { ensureStreamTicket, signInSignal } from '@/auth';
 import { useChangeStream } from '@/changeStream';
 import { apiJson } from '@/lib/apiFetch';
 import { WORKSPACE_LAYOUT, loadSessionWorkspace, workspaceLayoutFor } from '@/lib/sessionWorkspace';
@@ -80,7 +80,7 @@ import { NotificationBell, NotificationFeed } from '@/notifications.jsx';
 import { describeClipExportOutcome } from '@/lib/clipExportOutcome';
 import { hasPendingMedia } from '@/lib/mediaWatch';
 import { MEDIA_POLL_INTERVAL_MS, describeVideoMedia, effectiveVideoDuration, mergeSessionFiles } from '@/lib/videoMedia';
-import { canMutateSession } from '@/lib/authz';
+import { canMutateSession, isAdminRole } from '@/lib/authz';
 import {
   beginEdit,
   cancelEdit,
@@ -215,6 +215,7 @@ export default function OSCEAiMarkerMockup({
   // confirmation overlay shown before processing starts.
   const [sessionNameInput, setSessionNameInput] = useState('');
   const [showConfirmStart, setShowConfirmStart] = useState(false);
+  const isAdmin = isAdminRole(authUser?.role);
   // Transcription corpora (DB-backed term lists that bias WhisperX). The
   // selection ('' = None) is snapshotted into the session at upload and
   // automatically applies to every clip assessed within that session.
@@ -1381,6 +1382,7 @@ export default function OSCEAiMarkerMockup({
 
   async function runAsyncUploadAssessment() {
     const { sessionId } = await submitUpload({
+      signal: signInSignal(),
       request: { ...buildUploadRequest(), sessionName: sessionNameInput.trim() || null },
       files: { videos: uploadVideos, caseStudy: caseStudyFile },
       tracker: uploadTracker,
@@ -2849,7 +2851,7 @@ export default function OSCEAiMarkerMockup({
                         onClick={() => setShowCorpusManager(true)}
                         className="text-[11px] font-semibold text-cyan-700 underline-offset-2 hover:underline"
                       >
-                        Manage corpora
+                        {isAdmin ? 'Manage corpora' : 'View corpora'}
                       </button>
                     </div>
                     <select
@@ -2935,6 +2937,7 @@ export default function OSCEAiMarkerMockup({
             backdropClassName="z-[60]"
           >
             <CorporaManager
+              readOnly={!isAdmin}
               titleId="corpora-manager-title"
               onClose={() => setShowCorpusManager(false)}
               onChanged={handleCorporaChanged}

@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from app.core.subprocess_env import inherited_env
+from app.core.secret_box import redact_secrets
+from app.core.subprocess_env import credentials_given, inherited_env
 
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,11 @@ _DEFAULT_TIMEOUT_SECONDS = 4 * 60 * 60
 # Sentinel distinguishing "caller passed nothing" (use the default) from an
 # explicit ``timeout_seconds=None`` (this command has no watchdog).
 _UNSET_TIMEOUT: Any = object()
+
+
+# Tells a script it was started here, with every credential it may hold already
+# in its environment (scripts/env_loader.py then takes none from .env).
+_SPAWNED_ENV = {"OSCE_SUBPROCESS": "1"}
 
 
 @dataclass(frozen=True)
@@ -86,7 +92,15 @@ class CommandRunner:
         # Curated, not inherited in full — see core/subprocess_env.py. A
         # secret this process holds (DATABASE_URL, AUTH_SECRET, a provider API
         # key) reaches a subprocess only if the caller put it in `env`.
-        process_env = {**inherited_env(), **(env or {})}
+        process_env = {**inherited_env(), **_SPAWNED_ENV, **(env or {})}
+        # What a child prints ends up in the job's error, the session, the log
+        # and the event stream, so a credential it was given is masked as the
+        # line is read: a traceback, a library's own message, WhisperX's
+        # --hf_token in a usage error (the errors app.llm raises are clean
+        # already). The stdout handed back may be a script's JSON, so only
+        # values that are certainly credentials are masked in that.
+        named, every = credentials_given(process_env, args)
+        secrets = {"stdout": named, "stderr": every}
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         loop = asyncio.get_running_loop()
         started_at = time.monotonic()
@@ -139,11 +153,13 @@ class CommandRunner:
                 if not chunk:
                     break
                 text = chunk.decode(errors="replace")
+                if every:
+                    text = redact_secrets(text, secrets[stream_name])
                 chunks.append(text)
                 captured += len(text)
                 while captured > self.max_capture_chars and len(chunks) > 1:
                     captured -= len(chunks.pop(0))
-                submit_output(stream_name, text)
+                submit_output(stream_name, redact_secrets(text, every))
 
         def run_blocking() -> int:
             popen_kwargs: dict[str, Any] = dict(
@@ -236,7 +252,7 @@ class CommandRunner:
             return CommandResult(stdout=stdout, stderr=stderr)
 
         logger.error("✗ %s — failed after %.1fs (exit code %d)", label, elapsed, exit_code)
-        detail = stderr or stdout or "No command output."
+        detail = redact_secrets(stderr or stdout, every) or "No command output."
         raise RuntimeError(f"{label} failed with exit code {exit_code}.\n{detail}")
 
     @staticmethod

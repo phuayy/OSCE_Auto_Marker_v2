@@ -92,8 +92,8 @@ def test_the_plan_env_is_layered_over_the_python_env(tmp_path: Path) -> None:
     assert call["args"][0].endswith("nvidia_osce_assessor.py")
     assert call["env"]["OSCE_LLM_ROUTING"] == "{\"primary\":{}}"
     assert call["env"]["GEMINI_API_KEY"] == "g"
-    # The in-memory NVIDIA key still travels, as it always has.
-    assert call["env"]["NVIDIA_API_KEY"] == "nvidia-from-secrets"
+    # The routing does not name NVIDIA, so the in-memory NVIDIA key stays here.
+    assert "NVIDIA_API_KEY" not in call["env"]
     assert result["url"] == "/media/scores/s1.json"
     assert Path(result["absolutePath"]) == tmp_path / "storage" / "output" / "scores" / "s1.json"
 

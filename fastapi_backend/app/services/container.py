@@ -247,6 +247,14 @@ class AppContainer:
                 await self.sessions.backfill_missing_names()
             except Exception:
                 logger.warning("Could not backfill missing session names.", exc_info=True)
+            try:
+                # After the legacy sessions are in the table: a student whose
+                # session is not there counts as left behind.
+                removed = await self.assessments.repository.delete_orphaned_students()
+                if removed:
+                    logger.info("Removed %d student row(s) left behind by deleted sessions.", removed)
+            except Exception:
+                logger.warning("Could not remove students left behind by deleted sessions.", exc_info=True)
             await self.async_uploads.repository.migrate_legacy()
             await self.corpora.seed_defaults()
             await self.rubrics.ensure_parsed()
@@ -394,7 +402,12 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
     rubric_assets = RubricAssetService(RubricAssetRepository(orm_database))
     assessments = AssessmentService(AssessmentRepository(orm_database))
     rubrics = RubricService(
-        active_settings, runner, artifacts, rubric_assets, CommunicationRubricVersionRepository(orm_database)
+        active_settings,
+        runner,
+        artifacts,
+        rubric_assets,
+        CommunicationRubricVersionRepository(orm_database),
+        auth=auth,
     )
     # One lease per process: transcription (any engine) and person detection
     # both load a model into the same card and must take turns on it.

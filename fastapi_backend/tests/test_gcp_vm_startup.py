@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from app.core.config import load_env_file
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "deploy" / "gcp" / "setup" / "vm-startup.sh"
 BASH = shutil.which("bash")
@@ -526,6 +528,69 @@ def test_install_order_pins_the_safety_properties() -> None:
     # backup precedes the swap inside the helper
     helper = script[script.index("replace_app_code() {"):script.index("finish_install() {")]
     assert helper.index("backup_before_update") < helper.index("swap_in_new_app")
+
+
+# --- the generated .env ----------------------------------------------------------
+
+
+def _generated_env(sandbox: Sandbox, monkeypatch, *, driver: bool, extra: str | None = None) -> tuple[dict[str, str], str]:
+    """Run the script's own driver and configuration stages, then read the .env as the app does."""
+    script = SCRIPT.read_text(encoding="utf-8")
+    gpu = script[script.index('stage "gpu-driver"'):script.index('stage "secrets"')]
+    configuration = script[script.index('stage "configuration"'):script.index('stage "python-dependencies"')]
+    sandbox.app.mkdir(parents=True)
+    if extra is not None:
+        (sandbox.data / "extra.env").write_text(extra, newline="\n")
+    result = sandbox.run(
+        f"nvidia-smi() {{ return {0 if driver else 1}; }}\nsleep() {{ :; }}\nchown() {{ :; }}\n"
+        "DOMAIN=marker.example.org DATABASE_LINE=APP_DATABASE_URL= IDLE_MINUTES=60 ADMIN_PASSWORD=p ADMIN_EMAIL=\n"
+        "AUTH_SECRET=a CREDENTIAL_ENCRYPTION_KEY=k HF_TOKEN=t\n" + gpu + configuration + 'echo "found $GPU_DEVICE"\n'
+    )
+    assert result.returncode == 0, result.stderr
+    names = {line.split("=", 1)[0] for line in (sandbox.app / ".env").read_text().splitlines() if "=" in line}
+    for name in names:
+        # Set, then removed: monkeypatch also takes away what the loader puts in.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    assert load_env_file(sandbox.app)
+    return {name: os.environ.get(name, "") for name in names}, result.stdout
+
+
+@pytest.mark.parametrize("driver", [True, False])
+def test_a_driver_that_is_late_once_does_not_put_every_later_run_on_the_cpu(sandbox: Sandbox, monkeypatch, driver: bool) -> None:
+    env, output = _generated_env(sandbox, monkeypatch, driver=driver)
+    assert env["WHISPERX_DEVICE"] == "cuda"
+    # The install report still says what this boot found.
+    assert f"found {'cuda' if driver else 'cpu'}" in output
+
+
+def test_the_operators_own_settings_win_over_the_generated_ones(sandbox: Sandbox, monkeypatch) -> None:
+    env, _ = _generated_env(sandbox, monkeypatch, driver=True, extra="WHISPERX_DEVICE=cpu\nIDLE_SHUTDOWN_MINUTES=5")
+    assert (env["WHISPERX_DEVICE"], env["IDLE_SHUTDOWN_MINUTES"]) == ("cpu", "5")
+    assert env["ENVIRONMENT"] == "production"
+
+
+@pytest.mark.parametrize(
+    ("line", "minutes"),
+    [
+        ("IDLE_SHUTDOWN_MINUTES=5", "5"),
+        ("export IDLE_SHUTDOWN_MINUTES = '5' ", "5"),
+        ("IDLE_SHUTDOWN_MINUTES=0", "0"),
+        ("IDLE_SHUTDOWN_MINUTES=5\r", "5"),
+        # The app reads each of these as "never switch off".
+        ("IDLE_SHUTDOWN_MINUTES=5  # exam week", "60"),
+        ("IDLE_SHUTDOWN_MINUTES=5 min", "60"),
+        ("IDLE_SHUTDOWN_MINUTES=-1", "60"),
+        ("IDLE_SHUTDOWN_MINUTES='5", "60"),
+        ("IDLE_SHUTDOWN_COMMAND=sudo -n /usr/sbin/shutdown -h now # off", "60"),
+    ],
+)
+def test_a_line_that_would_leave_the_gpu_on_for_ever_is_dropped_and_said(sandbox: Sandbox, monkeypatch, line: str, minutes: str) -> None:
+    env, output = _generated_env(sandbox, monkeypatch, driver=True, extra=f"{line}\nWHISPERX_DEVICE=cpu\n")
+    assert env["IDLE_SHUTDOWN_MINUTES"] == minutes
+    assert env["IDLE_SHUTDOWN_COMMAND"] == "sudo -n /usr/sbin/shutdown -h now"
+    assert env["WHISPERX_DEVICE"] == "cpu"
+    assert ("IGNORED" in output) == (minutes == "60")
 
 
 # --- optional speech models (setup.sh --cohere) --------------------------------

@@ -28,7 +28,7 @@ class ScriptedRunner:
         self.outputs: list[Path] = []
 
     async def run(self, binary: str, args: list[str], label: str, **_: Any) -> Any:
-        if "ffprobe" in label:
+        if "ffprobe" in label or label == "Audio timeline (ffmpeg)":
             return SimpleNamespace(stdout="")  # nothing known about the fake video's audio
         out = Path(args[-1])
         self.outputs.append(out)

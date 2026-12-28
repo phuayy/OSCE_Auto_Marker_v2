@@ -64,7 +64,7 @@ log, the JSONL deploy log, or disk.
 
 Both tasks carry an `ExecutionTimeLimit` sized for what they actually do: 30
 minutes for the boot task (bringing up Docker, the API and the worker), 6
-hours for the optional nightly backup task (`pg_dump` plus a `robocopy /MIR`
+hours for the optional nightly backup task (`pg_dump` plus a `robocopy` mirror
 of `storageRoot`, which can be large). Task Scheduler kills a task that
 overruns its limit, so both are set generously rather than left at the
 default 72 hours (which would mask a genuinely hung task) or 1 hour (too
@@ -183,7 +183,7 @@ D:\osce\current-dist        <- directory JUNCTION -> D:\osce\releases\<tag>\dist
 D:\osce\state\              <- deploy-state.json + deployments.jsonl (append-only deploy log)
 D:\osce\data\storage        <- STORAGE_ROOT: uploaded videos, transcripts, scores, the SQLite/objects tree
 D:\osce\data\cache\hf       <- HF_HOME: HuggingFace model cache (WhisperX / Cohere weights)
-E:\osce-backups             <- backupsDir: DB dumps + storage mirror, ideally a different drive letter
+E:\osce-backups             <- backupsDir: DB dumps, storage mirror and storage-removed, ideally a different drive letter
 ```
 
 `repoDir` is a real `git` checkout with its own `.venv` (created by `uv
@@ -228,7 +228,65 @@ copy, no service restart needed for that half of it.
 | `healthTimeoutSeconds` | How long to wait for each health check before treating the deploy as failed and rolling back. |
 | `drainTimeoutMinutes` | How long `Deploy-Release.ps1` waits for in-flight sessions/jobs to finish (`deploy_check.py --require-drained`) before giving up (or proceeding anyway with `-Force`). |
 | `storageRoot` | Mirrors `STORAGE_ROOT` in `.env` — used by `Backup-Osce.ps1`'s robocopy mirror and by `Preflight.ps1`'s free-space and same-drive checks. Keep these two in sync by hand; nothing auto-derives one from the other. |
-| `backupRetentionDays` | Local DB backups older than this are pruned by `Backup-Osce.ps1` / `backup_database.py --prune-days`. The storage mirror (robocopy `/MIR`) has no separate retention — it always reflects the current `storageRoot`. |
+| `backupRetentionDays` | Local DB backups older than this are pruned by `Backup-Osce.ps1` / `backup_database.py --prune-days`; at least 1. Also how long a file that is gone from `storageRoot` is kept in `storage-removed` (see below). |
+
+## Files deleted from storage
+
+A file that is gone from `storageRoot` is moved, not deleted, on the next
+nightly backup: out of `backupsDir\storage` into
+`backupsDir\storage-removed\<yyyy-MM-dd_HHmmss>\<same path>`. Each of those
+folders is deleted once it is older than `backupRetentionDays`, on any night the
+backup gets as far as the mirror, also when some file could not be copied. A
+night that stops before it (the database backup failed, or `storageRoot` is
+missing or empty) moves and deletes nothing. The `run` folder at the top of
+`storageRoot` is not backed up: it holds only the running API's lock.
+
+- **Privacy: a deleted student video stays on the backup disk for up to
+  `backupRetentionDays` more (30 by default) after the backup that noticed it.**
+  This holds for a session deleted in the app and for the video-retention sweep
+  alike. To erase someone's data at once, also delete their session's files
+  (search for the session id) under `storage`, every `storage-removed` folder and
+  any off-site copy. The database dumps still name the session until they are
+  pruned.
+- **Disk:** allow for `backupRetentionDays` of deleted videos on top of the
+  mirror. A move inside the backup disk copies nothing.
+- **A file overwritten in place keeps only its latest copy.** Uploaded recordings
+  and case studies never are: every one gets a path of its own. Transcripts and
+  score sheets are, when a session is re-run or re-scored; the marks of the
+  earlier run are in the database dumps.
+- A `storageRoot` that is missing or has no files fails the backup and leaves the
+  mirror alone. A folder in it that the backup account may not read fails the
+  backup too, and its mirrored files stay where they are.
+
+## Restoring a backup
+
+Files first, database last, with the app stopped throughout:
+
+```powershell
+Stop-Service cloudflared, OsceMarkerWorker, OsceMarker
+robocopy E:\osce-backups\storage D:\osce\data\storage /E /XD E:\osce-backups\storage\database E:\osce-backups\storage\run
+robocopy E:\osce-backups\storage-removed\2026-12-23_023000 D:\osce\data\storage /E /XC /XN /XO /XD E:\osce-backups\storage-removed\2026-12-23_023000\database
+cd D:\osce\app
+.\.venv\Scripts\python.exe scripts\backup_database.py --restore E:\osce-backups\db\osce-db-20261222T183000Z-0019.sqlite3 --confirm
+npm run db:check
+Start-Service OsceMarker, OsceMarkerWorker, cloudflared
+```
+
+- Repeat the second `robocopy` for each `storage-removed` folder newer than the
+  dump you are restoring, newest last. It adds only what is missing. `robocopy`
+  exit codes below 8 are fine.
+- **Never copy the mirrored database back.** SQLite is inside `storageRoot` by
+  default (`database\`), so the mirror holds a copy of it from last night, taken
+  while the app was writing, with `-wal` and `-shm` files that belong only to that
+  copy. Copied back after the restore it silently undoes it. If `APP_DATABASE_URL`
+  names another folder inside `storageRoot`, exclude that one instead.
+- **Stop the app first.** A running API keeps its database open and can write
+  between the steps, and the dump and the files must be from the same time.
+- A live SQLite file that is damaged makes the restore refuse, because it cannot
+  keep a safety copy: move the file away first, with its `-wal` and `-shm`.
+- Copying the mirror back also puts last night's copy over any newer file of the
+  same name. If the files are intact and only the database is wrong, leave out the
+  first `robocopy`.
 
 ## What is NOT backed up by these scripts
 

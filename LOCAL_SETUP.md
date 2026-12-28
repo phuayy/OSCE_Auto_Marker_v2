@@ -204,16 +204,18 @@ Set the app database URL in `.env`:
 APP_DATABASE_URL=postgresql://osce_app:osce_app_dev_password@localhost:5432/osce_marker
 ```
 
-Verify that the backend can connect and create its tables:
-
-```powershell
-npm run db:check
-```
-
-Then start the app normally:
+Start the app normally; it creates its tables on startup:
 
 ```powershell
 npm run dev
+```
+
+Verify that the backend can connect and that the schema is current. This never
+migrates or creates a database: a schema behind the code is reported with exit code 4, an
+unreachable database or a missing SQLite file with 2:
+
+```powershell
+npm run db:check
 ```
 
 The app creates missing job and ORM tables on startup. The current schema

@@ -19,6 +19,7 @@ import {
   buildScoringSummary,
   communicationScale,
 } from '../src/lib/resultsModel.js';
+import { rowsToCsv } from '../src/lib/download.js';
 
 test('content criteria normalise the model\'s Yes/No and critical flags', () => {
   const criteria = buildContentCriteria({
@@ -262,4 +263,24 @@ test('the CSV summary row reports the sheet\'s own max and pass mark', () => {
     ],
   });
   assert.deepEqual(rows[at('Result') + 1], ['Pass', 9, 12, 7, '1 / 1 / 1 / 0']);
+});
+
+test('indicator cells are bulleted text the formula guard leaves alone', () => {
+  const { rows } = csvFor({
+    criteria: [
+      {
+        id: 1,
+        label: 'Opens',
+        score_label: 'Most',
+        evidence: '-5 minutes in',
+        indicators_observed: ['Greets the patient', '=1+1'],
+        indicators_missing: ['Washes hands'],
+        indicators_not_observable: [],
+      },
+    ],
+  });
+  assert.equal(
+    rowsToCsv(rows.slice(-1)),
+    '1,Opens,\'-5 minutes in,"• Greets the patient\n• =1+1",• Washes hands,',
+  );
 });

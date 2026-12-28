@@ -113,8 +113,13 @@ class ObjectStorage(Protocol):
         mime_type: str,
         size_bytes: int,
         checksum_sha256: str | None,
+        position: int | None = None,
     ) -> PreparedUploadFile:
-        """Mint the server-side key and the transport plan for one file."""
+        """Mint the server-side key and the transport plan for one file.
+
+        ``position`` is the file's place among a joined upload's recordings, and
+        goes into its key; None for an upload with one video.
+        """
 
     async def put_part(
         self, upload: dict[str, Any], file_id: str, part_number: int, body: bytes
@@ -166,6 +171,16 @@ class ObjectStorage(Protocol):
     async def abort_upload(self, upload: dict[str, Any]) -> None:
         """Discard partial data for an abandoned (never committed) upload."""
 
+    async def cancel_transfers(self, files: list[dict[str, Any]]) -> None:
+        """Stop direct transfers of these upload files from finishing any more.
+
+        Called before ``abort_upload``, so that nothing arrives after the
+        delete, and never under a database lock: it waits on the provider.
+        Bounded and best effort. ``uploadUrl`` is dropped from the records whose
+        transfer is known to be closed. Nothing to do on a backend that relays
+        parts, which refuses them itself.
+        """
+
     async def release_staging(self, upload: dict[str, Any]) -> None:
         """Clean up transport-only staging after a SUCCESSFUL commit.
 
@@ -216,9 +231,14 @@ class ObjectStorage(Protocol):
         """Point the session's source files at local paths a worker can open."""
 
 
-def build_object_key(*, object_prefix: str, session_id: str, kind: SourceFileKind, safe_name: str) -> str:
+def build_object_key(
+    *, object_prefix: str, session_id: str, kind: SourceFileKind, safe_name: str, position: int | None = None
+) -> str:
+    """``position`` keeps the recordings of one joined upload apart: different
+    names can sanitise to one, and one name can be used twice."""
     prefix = f"{object_prefix}/" if object_prefix else ""
-    return f"{prefix}sessions/{session_id}/source/{kind}/{safe_name}"
+    name = safe_name if position is None else f"{position:02d}-{safe_name}"
+    return f"{prefix}sessions/{session_id}/source/{kind}/{name}"
 
 
 def build_replacement_object_key(

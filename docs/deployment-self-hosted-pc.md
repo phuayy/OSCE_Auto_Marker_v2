@@ -49,7 +49,7 @@ mapping in §2 says what we use instead and why, with a pointer to the code.
 | Per-user quotas / abuse (§54) | `RATE_LIMIT_RERUN_PER_HOUR=10`, `MAX_CONCURRENT_UPLOADS_PER_USER=3`, login rate limit | `core/config.py:372–373` |
 | Idempotency (§55) | Parts idempotent; clip assess find-or-create under `KeyedLocks` | CLAUDE.md "One clip has one child session" |
 | Graceful shutdown + interrupted jobs (§56) | uvicorn graceful 10 s; interrupted jobs requeued at boot; orphaned sessions failed with a reason + Re-run | `scripts/run_api.py` `timeout_graceful_shutdown=10`; CLAUDE.md "A session in flight must always have a job row" |
-| Retention / disk (§38) | Video retention sweep (365 d default), upload TTL 24 h | `SESSION_VIDEO_RETENTION_DAYS`, `UPLOAD_SESSION_TTL_HOURS` (`core/config.py:442`) |
+| Retention / disk (§38) | Video retention sweep (365 d default), upload TTL 24 h | `SESSION_VIDEO_RETENTION_DAYS`, `UPLOAD_SESSION_TTL_HOURS` (`core/config.py:442`); the Windows backup keeps a purged video up to `backupRetentionDays` longer |
 | Security headers, CORS (§53, §58) | CSP, nosniff, frame deny, opt-in HSTS; CORS explicit origin, no credentials | `app/core/security_headers.py`, CLAUDE.md "HTTP middleware stack" |
 | Secrets out of Git (§14) | `.env` / `.env.*` gitignored except `.env.example`; provider keys AES-GCM in DB | `.gitignore`; `app/core/secret_box.py` |
 | Single instance (§48 caveat) | OS-level lock refuses a second API against one storage root | `app/core/single_instance.py` |
@@ -160,7 +160,7 @@ D:\osce\current-dist         junction -> releases\<tag>\dist   (FRONTEND_DIST_DI
 D:\osce\data\storage\        STORAGE_ROOT (videos, transcripts, scores, SQLite if used)
 D:\osce\data\cache\hf\       HF_HOME (WhisperX / pyannote / Cohere weights)
 D:\osce\state\               deploy-state.json, deployments.jsonl
-E:\osce-backups\             db\ + storage\ mirror (a different physical disk)
+E:\osce-backups\             db\ + storage\ mirror + storage-removed\ (a different physical disk)
 ```
 
 Never exposed: Postgres (5432), Hatchet (7077/8888), RDP, SSH, the API port
@@ -278,13 +278,22 @@ printed. Manual: `Rollback-Release.ps1`.
 
 **Backup** (`Backup-Osce.ps1`, nightly task): consistent DB backup
 (`backup_database.py`: SQLite online backup API + `integrity_check`, or
-`pg_dump -Fc`) and `robocopy /MIR` of `STORAGE_ROOT` to a different disk;
-prune by `backupRetentionDays`. Copy off-site weekly. **Test a restore
+`pg_dump -Fc`) and a `robocopy` mirror of `STORAGE_ROOT` to a different disk;
+prune by `backupRetentionDays` (never after backing up a database with no schema
+revision: that is an empty or wrong one, and the run is logged as failed). A file deleted from `STORAGE_ROOT`, a student's
+video included, stays in `storage-removed\` for that long too
+(`deploy/windows/README.md`, "Files deleted from storage"; the order to restore
+in is under "Restoring a backup" there: files first, database last). Copy off-site weekly. **Test a restore
 monthly** onto a scratch database (`backup_database.py --restore … --confirm`
 against a scratch `DATABASE_URL`). A SQLite restore first refuses a backup that is
 empty, corrupt or lacks an `alembic_version` row (exit 2, nothing changed), then keeps
 a safety copy of the current database as `<db>.pre-restore-<UTC time>.sqlite3` (path
-reported as `safetyCopy`; the newest 3 are kept). `AUTH_SECRET` + `CREDENTIAL_ENCRYPTION_KEY`
+reported as `safetyCopy`; the newest 3 are kept). A PostgreSQL restore reads the
+whole dump first, then replaces every table in the app's schema with the dump's in
+one transaction: it either completes or changes nothing (exit 2), and a dump without
+an `alembic_version` row is refused the same way. It needs `psql` beside
+`pg_restore`, from the server's own major version. What else it drops, and the way
+round a refusal, is in `docs/deployment-vm.md`. `AUTH_SECRET` + `CREDENTIAL_ENCRYPTION_KEY`
 live in the password manager — without them a restored DB's saved provider
 keys are unreadable (`docs/deployment-vm.md`).
 

@@ -99,13 +99,12 @@ class UserRepository:
         bcrypt) out of it.
         """
         async with self.database.unit_of_work() as db:
-            admins = await db.scalars(
-                select(UserRecord.id)
-                .where(UserRecord.role == UserRole.ADMIN.value, UserRecord.status == UserStatus.ACTIVE.value)
-                .order_by(UserRecord.id)
-                .with_for_update(key_share=True)
-            )
-            yield len(admins.all())
+            active = (UserRecord.role == UserRole.ADMIN.value, UserRecord.status == UserStatus.ACTIVE.value)
+            await db.execute(select(UserRecord.id).where(*active).order_by(UserRecord.id).with_for_update(key_share=True))
+            # Counted after the lock, not from it: a SELECT that waited returns
+            # the rows it saw before waiting, so an administrator activated by
+            # the transaction it waited for would be missing.
+            yield int(await db.scalar(select(func.count()).select_from(UserRecord).where(*active)) or 0)
 
     async def create(
         self,

@@ -50,6 +50,7 @@ OSCE-AI-FYP/
 │   │   ├── CommunicationRubricDialog.jsx # Header "Change" dialog: pick a communication rubric version, PUT /communication-rubric
 │   │   ├── CommunicationScoresTab.jsx  # Communication rubric tab
 │   │   ├── StudentClipSplitterCard.jsx # Auto-split clip list + per-clip trim
+│   │   ├── SheetWarningsNote.jsx       # Amber "Check these marks" box: a sheet's warnings in plain words (content, communication, panel)
 │   │   ├── JoinedRecordingsNote.jsx    # "Joined from N recordings": each part's start time, and whether it was copied or re-encoded
 │   │   └── primitives.jsx              # StatusRow / Metric / FeedbackBlock / ContentSheetEmptyState / IndicatorList
 │   ├── components/
@@ -74,6 +75,7 @@ OSCE-AI-FYP/
 │   │   ├── uploadPreview.js    # What the upload form says about a chosen file: verdict (plays / will-convert / unknown / rejected), warnings, limits fetch (pure)
 │   │   ├── isoBmff.js          # Read-only MP4/MOV `moov` reader (duration, tracks, rotation, codecs); never throws (pure)
 │   │   ├── llmProviders.js     # Routing + marking-mode form logic (pure)
+│   │   ├── sheetWarnings.js    # A score sheet's `warnings` as sentences that name the criterion (pure)
 │   │   ├── panelReport.js      # Reads a sheet's `panel` block for the results view (pure)
 │   │   ├── resultsModel.js     # Score sheets -> what the tabs and the CSV both read (pure)
 │   │   ├── scoreSheet.js       # What to show when a sheet is absent or partial (pure)
@@ -264,7 +266,7 @@ OSCE-AI-FYP/
 │       │       ├── users.py             # /api/admin/users/** — router-level require_admin
 │       │       ├── health.py            # /api/health (liveness) + /api/health/ready (readiness, minimal) + /api/admin/health/diagnostics (binaries/caches/leases/media encoder, admin-only)
 │       │       ├── jobs.py              # /api/jobs/**
-│       │       ├── rubrics.py           # /api/rubrics/**
+│       │       ├── rubrics.py           # /api/communication-rubric/** (read, every marker) + /api/admin/communication-rubric/** (write)
 │       │       ├── media.py             # /media/** static file serving (auth-gated)
 │       │       ├── notifications.py     # /api/notifications (list, mark one read, mark all read)
 │       │       ├── corpora.py           # /api/corpora (read, every marker) + /api/admin/corpora (write)
@@ -279,18 +281,20 @@ OSCE-AI-FYP/
 │   ├── windows/                           # Self-hosted Windows PC: WinSW services, boot order, deploy/rollback/backup (docs/deployment-self-hosted-pc.md)
 │   └── cloudflared/                       # Cloudflare Tunnel config example + the dashboard settings this app needs
 │   └── portable/                          # Install.cmd / Start.cmd / README.txt for the no-admin Windows bundle (scripts/build_portable.py)
-│   └── gcp/                               # On-demand GPU VM: README + gate/ (Cloud Run start page: Google sign-in, start with L4 -> T4 fallback, live boot stages; osce_gate.cli does the same start from a terminal); setup.sh / teardown.sh build or remove the whole deployment from Cloud Shell (setup/vm-startup.sh installs the app on the VM at every boot when the bundle changed; an update keeps the old code and takes a pre-update database backup until the new app is ready, rolls both back if it never is, and a boot watchdog plus a delayed power-off stop a failed start billing the GPU; `setup.sh --cohere` saves `ENGINES=cohere-transcribe` and the VM syncs that engine's environment at every boot, after the app is serving, so a failure there never touches the app), QUICKSTART.md is the non-technical walkthrough
+│   └── gcp/                               # On-demand GPU VM: README + gate/ (Cloud Run start page: Google sign-in, start with L4 -> T4 fallback, live boot stages; osce_gate.cli does the same start from a terminal); setup.sh / teardown.sh build or remove the whole deployment from Cloud Shell, including a daily snapshot schedule on the VM's disk (kept `OSCE_SNAPSHOT_DAYS`, then 3 more days in Google's recycle bin, so a purged video lives on for about 17 days; teardown deletes only backups of a disk that went with the VM and that Google, asked by name, says is gone (a list is not proof: gcloud can leave out a zone that does not answer and exit 0), matched by disk id, in this run or an earlier one that stopped half way, never deletes any other disk or backup, and ends by listing every disk still in the project) (setup/vm-startup.sh installs the app on the VM at every boot when the bundle changed; an update keeps the old code and takes a pre-update database backup until the new app is ready, rolls both back if it never is, and a boot watchdog plus a delayed power-off stop a failed start billing the GPU; `setup.sh --cohere` saves `ENGINES=cohere-transcribe` and the VM syncs that engine's environment at every boot, after the app is serving, so a failure there never touches the app), QUICKSTART.md is the non-technical walkthrough
 ├── engines/                         # One uv project per speech model that needs its own environment (README.md: install, add a model)
 ├── scripts/
 │   ├── run_api.py                   # Entry point: uvicorn launcher (API_HOST/API_PORT from config)
 │   ├── build_portable.py            # Portable no-admin Windows bundle: uv + Python + wheels + ffmpeg + built frontend, one folder
 │   ├── deploy_check.py              # Read-only deploy report: DB revision vs heads, in-flight sessions/jobs (drain gate); exit 0/2/3/4
-│   ├── backup_database.py           # Consistent DB backup (SQLite online backup / pg_dump) + --restore --confirm
+│   ├── backup_database.py           # Consistent DB backup (SQLite online backup / pg_dump) + --restore --confirm (PostgreSQL: pg_restore to a script, then psql in one transaction, all or nothing; a dump that leaves no `alembic_version` row is rolled back). `--prune-days` deletes nothing after backing up a database with no revision
+│   ├── check_database.py            # npm run db:check: reachable, at head, change tracking intact; never migrates or creates a file; exit 0/2/4
 │   ├── dev-hosts.mjs                # Pure: Vite bind + proxy target from the same .env the API reads
 │   ├── llm_bootstrap.py             # Puts fastapi_backend on sys.path; re-exports the LLM router
 │   ├── nvidia_osce_assessor.py      # Content scoring subprocess: model call + checkpoint + repair loop
 │   ├── content_marking.py           # Content prompt, rubric extraction, sheet validator, adjudication prompts (shared)
 │   ├── osce_panel_adjudicator.py    # Panel: reconcile marker sheets, adjudicate disputes, merge feedback
+│   ├── transcript_guard.py          # TRANSCRIPT_GUARD + transcript_block: the transcript is data, in every prompt that carries it
 │   ├── scorer_checkpoint.py         # Crash-checkpoint helpers shared by the scoring scripts
 │   ├── nvidia_osce_communication.py           # Communication scoring subprocess
 │   ├── audio_professionalism_extractor.py     # Audio professionalism subprocess
@@ -367,7 +371,7 @@ The prefetch is the one startup step that is spawned rather than awaited: it dow
 
 Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. See [alembic/README.md](fastapi_backend/alembic/README.md).
 
-Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
+Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py`. Account and queue races, webhook deliveries and clip names have PostgreSQL cases too; the list CI runs is the `postgres` job in `.github/workflows/ci.yml`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
 
 ---
 
@@ -476,17 +480,17 @@ against. The same term list also biases WhisperX's own decoding
 (`--hotwords`) before `transcript_correction.py`'s orthographic/phonetic
 passes run over the result.
 
-**A word that already names a medicine or a clinical term was said, not misheard.** The corrector assumes anything close to a corpus term is a misrecognition of it, which is false when the speaker named a different real medicine: "quinine" is not a misheard "quinidine", and rewriting it hands the scorers a drug the student never said. So no window that spells a name in [medicine_names.py](fastapi_backend/app/pipeline/medicine_names.py) (generic names, one token each) is rewritten unless the term names that medicine too, which keeps "insulin glar jean" -> "insulin glargine". Ordinary English words are not protected: they are what a transcriber breaks a term into ("nasal blog", "para set a mole"). The same module's `CLINICAL_TERMS` covers the non-medicine words a corpus cannot list the look-alikes of (both sides of each confusable pair, UK and US spelling: hypo-/hyperglycaemia, dysphasia/dysphagia), so a student's correct "hypoglycaemia" cannot become a corpus "hyperglycaemia" at 0.889 similarity. The seeded corpora's own look-alikes are in it too ("palpitations" is not the seeded "palpation", "antipyretics" not its "antibiotics", "earache" not its "headache"), so a term added to `SEED_CORPORA` brings the clinical words it could swallow with it; `PROTECTED_WORDS` is the one set the corrector reads, and raising the threshold is not the fix because it would drop legitimate corrections. Real terms only, never misspellings. Extending either list is a data change.
+**A word that already names a medicine or a clinical term was said, not misheard.** The corrector assumes anything close to a corpus term is a misrecognition of it, which is false when the speaker named a different real medicine: "quinine" is not a misheard "quinidine", and rewriting it hands the scorers a drug the student never said. So no window that spells a name in [medicine_names.py](fastapi_backend/app/pipeline/medicine_names.py) (generic names, one token each) is rewritten unless the term names that medicine too, which keeps "insulin glar jean" -> "insulin glargine". Ordinary English words are not in this list: they are what a transcriber breaks a term into ("nasal blog", "para set a mole"), and the next paragraph says when they are kept. The same module's `CLINICAL_TERMS` covers the non-medicine words a corpus cannot list the look-alikes of (both sides of each confusable pair, UK and US spelling: hypo-/hyperglycaemia, dysphasia/dysphagia), so a student's correct "hypoglycaemia" cannot become a corpus "hyperglycaemia" at 0.889 similarity. The seeded corpora's own look-alikes are in it too ("palpitations" is not the seeded "palpation", "antipyretics" not its "antibiotics", "earache" not its "headache"), so a term added to `SEED_CORPORA` brings the clinical words it could swallow with it; `PROTECTED_WORDS` is the one set protected in every window, and raising the threshold is not the fix because it would drop legitimate corrections. Real terms only, never misspellings. Extending either list is a data change.
 
 **A protected word is protected in every form, and the closest term wins.** The guard reads words through `protected_stem` (same module): casefolded, a possessive dropped, hyphens removed, one inflectional ending folded, so "hypoglycaemic", "hypoglycaemia's", "hypo-glycaemia" and "quinine's" say the protected word (and "hypo glycaemia", across two words, too); a term names one only when its own stems include it. Exact tokens only used to be compared, and the adjective "hypoglycaemic" became a corpus's "hyperglycaemia". Candidates from every term are ranked together (`_rank_candidates`) and words locked best-first, with a tie going to the longer term: tried term by term, longest first, a corpus listing both "hyperthyroid" and "hypothyroid" gave "hypothyroyd" to the longer one.
 
-**An ordinary word is not a misheard term.** Three shape rules (`_another_word`, `_repeats_neighbour`) refuse a rewrite however well it scores: a window that carries the whole term and more ("influenzae" is not "influenza"); a short word the term merely extends at its edges ("ever" is not "fever", "follow" not "follow-up"; a long fragment like "paracetamo" is still a clipped term); one word that is a part of a multi-part term, inflected ("follows"); and a rewrite that would repeat the word beside it ("follow-up up"). What no shape rule can tell from a misrecognition is listed in `COMMON_WORDS`: ordinary words a seeded term would swallow whole ("constant" / "decongestant", "perfusion" / "percussion"). `tests/test_transcript_correction_common_words.py` runs every seeded corpus over `tests/data/common_english_words.txt` (the words this repository's own prose uses), so a term added to `SEED_CORPORA` that swallows ordinary English fails there.
+**An ordinary word is not a misheard term.** Three shape rules (`_another_word`, `_repeats_neighbour`) refuse a rewrite however well it scores: a window that carries the whole term and more ("influenzae" is not "influenza"); a short word the term merely extends at its edges ("ever" is not "fever", "follow" not "follow-up"; a long fragment like "paracetamo" is still a clipped term); one word that is a part of a multi-part term, inflected ("follows"); and a rewrite that would repeat the word beside it ("follow-up up"). What no shape rule can tell from a misrecognition is listed in `COMMON_WORDS`: ordinary words a seeded term would swallow whole ("constant" / "decongestant", "perfusion" / "percussion"). An administrator's corpus can hold any term, so [ordinary_words.py](fastapi_backend/app/pipeline/ordinary_words.py) lists plain English: a listed word (or a regular form of one) that matches a term by itself is kept, alone or beside others ("an injection" is not "infection"), and so is a window made of nothing but listed words ("my gran had" is not "migraine"). A window that says a word of a phrase term is rewritten only when the other words read close to the rest of it ("side affects" is "side effects", "her attack" is not "heart attack"). The cost is deliberate, a missed correction over a finding nobody mentioned: a term transcribed as real words only stays wrong ("real" for "renal", "met for men" for "metformin", "hard attack" for "heart attack"), while a word missing from the list can still be rewritten, alone or with ordinary speech beside it: that is the known limit, no list is complete, and names of people and rare words are not in it. A word found rewritten is added there. `tests/test_transcript_correction_common_words.py` runs every seeded corpus over `tests/data/common_english_words.txt` (the words this repository's own prose uses), one at a time and between function words, so a term added to `SEED_CORPORA` that swallows ordinary English fails there.
 
-Four further rules close what review found. A window saying "hypo" is never a term saying "hyper", or the reverse ("hypothyroid", "hypotensive"), whatever the lists hold. Quotes and dashes around a word, and a `/` or dash joining two, do not hide a protected word. A window of several words may not take in a neighbour (`_takes_a_neighbour`): "side effect is" is "side effect" followed by "is", and "referral to your" is not "referral letter". And a long one-word term with a doubled last letter or a silent "e" ("salbutamoll", "paracetamole") is still that term, not a longer word.
+Four further rules close what review found. A term saying "hypo" or "hyper" replaces only a window that says the same one itself, and not the other: "hyper thyroidism" and a bare "thyroidism" never become a corpus's "hypothyroidism", and "hi per tension" becomes "hypertension" or, when only "hypotension" is listed, stays. `stated_prefixes` in `medicine_names.py` is the one reader of the two prefixes, split and respelled forms included, for the corrector and for `judge_correction`; a prefix it cannot read ("hypa tension") is left as transcribed by the corrector. Quotes and dashes around a word, and a `/` or dash joining two, do not hide a protected word. A window of several words may not take in a neighbour (`_takes_a_neighbour`): "side effect is" is "side effect" followed by "is", and "referral to your" is not "referral letter". And a long one-word term with a doubled last letter or a silent "e" ("salbutamoll", "paracetamole") is still that term, not a longer word.
 
 **The subtitle file is patched as cue text, whole words only.** `apply_replacements_to_file` replays the correction log (and the LLM preprocessor's) onto the SRT/VTT the player shows, skipping cue numbers, timing lines and the header, and matching an original only between non-word characters. A raw `str.replace` turned "investigations" into "investigationss", "never" into "nfever" and an SRT timing "00:00:01,000" into "00:00:01000".
 
-**The optional LLM preprocess may fix how a segment was transcribed, never what was said.** With `llmTranscriptPreprocess` on, `scripts/nemotron_transcript_preprocessor.py` asks a model to correct obvious ASR errors, and its reply replaces the transcript every scorer reads. The prompt is not a guarantee, so the API-side merge holds the rule: `judge_correction` in [llm_preprocess.py](fastapi_backend/app/pipeline/llm_preprocess.py) compares the two texts as casefolded words with punctuation dropped (case and punctuation changes always pass, except a decimal point, which is part of its number; "1,000" reads as "1000" and "10mg" as "10 mg") and refuses a segment whose text falls under `MIN_SEGMENT_SIMILARITY`, that adds or drops more than a couple of words which are not a respelling of the words beside them (a clause appended to a long segment stays above any similarity floor), that adds or removes a negation ("nope", "nah" and "without" included; polarity decides a yes/no criterion, so keeping the original is the safe side; a negative contraction reads as its two words, so "don't" -> "do not" passes), or that changes which numbers it says (a dose, a duration, a count: "fifteen" -> "fifty" is one respelled word and clears every other floor; "twenty five" -> "25" is refused too). A refused segment keeps its original text and is recorded in `transcript.llmPreprocess.rejected` (`{segmentId, original, proposed, reason}`, `reason` a `PreprocessRejection`) beside `changes`; the step's metadata counts `rejectedSegments`.
+**The optional LLM preprocess may fix how a segment was transcribed, never what was said.** With `llmTranscriptPreprocess` on, `scripts/nemotron_transcript_preprocessor.py` asks a model to correct obvious ASR errors, and its reply replaces the transcript every scorer reads. The prompt is not a guarantee, so the API-side merge holds the rule: `judge_correction` in [llm_preprocess.py](fastapi_backend/app/pipeline/llm_preprocess.py) compares the two texts as casefolded words with punctuation dropped (case and punctuation changes always pass, except a decimal point, which is part of its number; "1,000" reads as "1000" and "10mg" as "10 mg") and refuses a segment whose text falls under `MIN_SEGMENT_SIMILARITY`, that adds or drops more than a couple of words which are not a respelling of the words beside them (a clause appended to a long segment stays above any similarity floor), that adds or removes a negation ("nope", "nah" and "without" included; polarity decides a yes/no criterion, so keeping the original is the safe side; a negative contraction reads as its two words, so "don't" -> "do not" passes), that changes which numbers it says (a dose, a duration, a count: "fifteen" -> "fifty" is one respelled word and clears every other floor; "twenty five" -> "25" is refused too), whose "hypo"s and "hyper"s come back in another order (read in order of occurrence, so two that trade places are caught; "hy per tension" and "high po glycaemia" count, "hip operation" and "high potassium" do not), or that says the same words in another order, articles aside ("I don't drink, I smoke" -> "I drink, I don't smoke"). The last also refuses a harmless fix of word order ("how you are" -> "how are you"), and an opposite swapped in place ("left" -> "right") is not caught. A refused segment keeps its original text and is recorded in `transcript.llmPreprocess.rejected` (`{segmentId, original, proposed, reason}`, `reason` a `PreprocessRejection`) beside `changes`; the step's metadata counts `rejectedSegments`. The step is recorded `running` in the write that records the transcript, so a retry that reuses the transcript finds a clean-up a crash or cancel cut short and finishes it before scoring (`_finish_interrupted_preprocess`); a transcript that already carries its `llmPreprocess` report is not sent to the model again, and a subtitle file whose digest no longer matches `llmPreprocess.subtitleDigests` is not patched again.
 
 ---
 
@@ -549,7 +553,10 @@ backend accepts region focus under any preset, but a predefined preset can
 name a people count the enabled zone(s) can never satisfy — "pair" needs 2
 people while one side alone only ever shows one on a wide two-person shot —
 and that failure is silent: zero clips found trips `_enforce_clip_count_bounds`
-and degrades straight to bell detection with no error surfaced, so the
+and degrades straight to bell detection with only a note in the timeline editor
+(`bellFallback` on each clip `public_session` sends, read from the stored
+`clip.source.fallbackFrom`, so it lives as long as that clip list and not as the
+steps of the last run), so the
 operator sees a plausible-looking clip list from the wrong method. The panel
 (`isRegionFocusLocked` in [regionFocus.js](src/lib/regionFocus.js), including
 its live frame preview and the per-preset scenario diagrams in the picker
@@ -589,6 +596,9 @@ when the job succeeds.
    Persists the plan — a fresh `clipExport.planId`, and on each clip a stable
    `exportIndex` plus that `planId` — with a `session.clipExport` progress
    record, enqueues an **`export_clips` job**, and returns **202** immediately.
+   Labels and kinds are positional per segment, so every separator counts: one
+   at or past an end of the recording, or repeated, makes an empty segment that
+   is dropped with its own name and never moves the next name along.
 3. The `export_clips` job runs `ClipService.export_clips_by_id`, cutting one MP4
    per clip (`ffmpeg stream-copy` -> re-encode fallback) into
    `clips/<session>/<planId>/clip-N.mp4` and **checkpointing the session after
@@ -797,7 +807,11 @@ Because ffmpeg, WhisperX and the scorers are path-based, every job execution
 calls `storage.prepare_session_sources(session)` before the handler runs. That
 is a no-op path fixup on `local` and a checksum-verified, cached download on
 `gcs`, so a job retried on a worker that has never seen the session fetches what
-it needs, and a retry on the same worker reuses the cache.
+it needs, and a retry on the same worker reuses the cache. Only the resolved
+paths are written back (`adopt_source_paths`: `absolutePath` and the ref's
+`localPath`, for a source that still names the same object and is not purged),
+because a download can take minutes: writing the whole `files` subtree back
+undid a finished `prepare_media` and a case-study swap already answered 200.
 
 Assembly runs as background asyncio task tracked by `BackgroundTaskRegistry` so HTTP handler returns in < 1s.
 
@@ -810,9 +824,19 @@ must simply be resumed (`complete_file` re-verifies the bucket object).
 `release_staging` is what a *successful* commit — or the expiry sweep of a
 committed record — cleans up; `abort_upload` is only for uploads that never
 committed, because on GCS it deletes the objects by key, which after a commit
-are the session's source files. `delete_committed_object(storageRef)` removes
+are the session's source files. `cancel_transfers(files)` goes before it: on GCS it
+cancels each file's resumable session (`DELETE` on the URI kept as `files[].uploadUrl`
+on the upload record), or a browser still sending would finish the video after its
+session was deleted. It waits on Google, so it never runs under a database lock (abort
+and expiry record the end first, then cancel, then delete) and is bounded to
+`_CANCEL_BUDGET_SECONDS` per call, one call for a whole expiry sweep. A URI is dropped
+from the record once its session is closed; one that could not be closed at an abort or a
+commit stays for the expiry sweep to try once more, and the sweep deletes the record
+whether or not that works. The URI is a bearer capability: only `initiate`'s own answer
+may carry it, never `public_upload`, a log or an error text.
+`delete_committed_object(storageRef)` removes
 one committed source (GCS: generation-scoped; `NotFound` counts as done), and
-is what retention and session deletion call. A *retryable* assembly failure keeps a direct upload's committed objects (on GCS the object is the only copy, and `POST /complete` again is the documented retry); they are discarded only when the failure is final, or the failed upload is aborted or expires. A relayed upload's objects are rebuilt from the kept parts, so they are discarded on any failure. None of those cleanups deletes a case study that is already a rubric asset: assembly registers the PDF before it commits, and from then on later uploads of the same PDF are deduplicated onto that object, so an upload that fails after the registration (and is then retried, aborted or expired) must leave it. Every upload cleanup goes through `AsyncUploadService._abort_upload_objects` / `_discard_committed_objects`, which skip any key a `rubric_assets` row stores its file under (`RubricAssetRepository.registered_storage_keys`; a lookup that fails keeps the object). Deleting a session while it is `assembling` takes its upload row with it, so nothing could retry or abort that upload any more: the assembly sees the row gone, discards what it committed and the rest of the upload's objects (staging; the direct-upload objects on GCS), keeps a registered case study, and ends without an error. When the commit wins instead, the delete still finds the video: `SessionRepository.delete` locks the row and answers the document it removed, and `_delete_one` cleans up from that copy, not from the one it read before the commit landed. Cleanup is judged by each file's own `key` (the one `abort_upload` deletes): a deduplicated case study's own redundant copy is still the upload's to discard. A delete of a session whose upload has not committed discards that upload's objects itself (`AsyncUploadService.uncommitted_uploads`, read before the row and the record with it go; `discard_deleted_upload` after): on GCS a direct upload's finished objects, and those a retryable failure kept, are named by nothing else. A Drive import whose session is deleted under it discards what it wrote after the delete the same way. Session state: `waiting_for_upload -> assembling -> uploaded -> queued -> processing -> completed`.
+is what retention and session deletion call. A *retryable* assembly failure keeps a direct upload's committed objects (on GCS the object is the only copy, and `POST /complete` again is the documented retry); they are discarded only when the failure is final, or the failed upload is aborted or expires. A relayed upload's objects are rebuilt from the kept parts, so they are discarded on any failure. None of those cleanups deletes a case study that is already a rubric asset: assembly registers the PDF before it commits, and from then on later uploads of the same PDF are deduplicated onto that object, so an upload that fails after the registration (and is then retried, aborted or expired) must leave it. Every upload cleanup goes through `AsyncUploadService._abort_upload_objects` / `_discard_committed_objects`, which skip any key a `rubric_assets` row stores its file under (`RubricAssetRepository.registered_storage_keys`; a lookup that fails keeps the object). Deleting a session while it is `assembling` takes its upload row with it, so nothing could retry or abort that upload any more: the assembly sees the row gone, discards what it committed and the rest of the upload's objects (staging; the direct-upload objects on GCS), keeps a registered case study, and ends without an error. When the commit wins instead, the delete still finds the video: `SessionRepository.delete` locks the row and answers the document it removed, and `_delete_one` cleans up from that copy, not from the one it read before the commit landed. Cleanup is judged by each file's own `key` (the one `abort_upload` deletes): a deduplicated case study's own redundant copy is still the upload's to discard, and assembly deletes it once the commit points the session at the shared one (best effort: a process that stops between the commit and that delete leaves the copy behind). A delete of a session whose upload has not committed discards that upload's objects itself (`AsyncUploadService.uncommitted_uploads`, read before the row and the record with it go; `discard_deleted_upload` after): on GCS a direct upload's finished objects, and those a retryable failure kept, are named by nothing else. A Drive import whose session is deleted under it discards what it wrote after the delete the same way. Session state: `waiting_for_upload -> assembling -> uploaded -> queued -> processing -> completed`.
 
 **Importing from Google Drive.** With `GOOGLE_DRIVE_IMPORT_ENABLED`, the
 form and the batch list offer "Or import from Google Drive" (paste a file or
@@ -825,7 +849,11 @@ size and SHA-256, the browser sends only the PDF, and `POST
 parts already stored), the object key on `gcs` — and complete the upload
 itself. Everything after that is an ordinary upload. `files[].import` on the
 upload record says `running` / `succeeded` / `failed` (`DriveImportStatus`);
-startup marks a `running` one failed (`recover_interrupted_imports`). The
+startup marks a `running` one failed (`recover_interrupted_imports`). `complete`
+answers 409 while one is running (it would replace the video being committed), and
+assembly first closes the browser's own, unused GCS session for an imported file. A
+stopped import on GCS must end through `_abandon_writer`: google's `BlobWriter`
+finalises a truncated object when it is garbage collected. The
 server never fetches the pasted link: `domain/drive_reference.py` reads the id
 out of it (twin: `lib/googleDrive.js`, both pinned to
 `test/fixtures/drive_references.json`) and `services/google_drive.py` calls only
@@ -848,8 +876,9 @@ which shows one card per file (`JoinedRecordingsPanel`, ordered with move
 left / right; [lib/joinedRecordings.js](src/lib/joinedRecordings.js)) and sends
 them in that order as `files` of one `initiate` — one case study plus 1 to
 `MAX_STITCH_PARTS` videos (published as `maxStitchParts` on
-`/api/uploads/limits`), the order of the list being the join order. Two parts
-with the same (sanitised) file name are refused with 400. The session's
+`/api/uploads/limits`), the order of the list being the join order. Parts may
+share a file name: a part's object key starts with its position (`01-GX01.mp4`,
+`build_object_key(position=...)`), and users see the original names. The session's
 `files.video` stays `null` and `files.videoParts` holds the parts; assembly
 commits them and queues one **`stitch_recording`** job instead of
 `prepare_media` + the workflow's job, so nothing reads a video that does not
@@ -872,8 +901,8 @@ and checked with `copy_audio_problem`. Cameras write this format into files
 named `.mp4`, with the sound stamped on a second clock 46 s late, and the concat
 demuxer on the files as they are freezes the picture for 46 s at every join. The
 sound is encoded once, over the whole join, with silence written where a part
-has none (`GAPLESS_AUDIO_FILTER`): the MP3 and the bell WAV drop a hole in the
-track and keep an encoder's padding, so either would move the sound of every
+has none (`GAPLESS_AUDIO_FILTER`): a copied join keeps each part's encoder
+padding, which the MP3 and the bell WAV add up, moving the sound of every
 later part. Such parts with B-frames are re-encoded, because they need not
 time every frame and a copy stutters. Where a part's streams start more than
 `CLOCK_SKEW_SECONDS` apart (ffmpeg's own limit for moving the sound back) its
@@ -976,6 +1005,22 @@ the list, so removing a row never repeats one. Cancel stops
 takes no allowance (the server refuses a batch of one). Each rubric asset is
 deduplicated by content hash server-side, so one PDF per session costs one asset.
 
+**An upload ends with the sign-in that started it.** The fetch shim attaches
+whatever token is stored when a request leaves, so an upload that outlived a
+sign-out went on as the next account. Every `submitUpload` takes
+`signInSignal()` (`auth.js`), aborted on a sign-out and on an expired session,
+and sends nothing after it fires. A sign-out clears the tab at once and then
+tries to discard the unfinished upload (`DELETE /api/uploads/{id}`) with the old
+token, held in memory only: an `initiate` still unanswered is let finish, since
+only its answer names the upload, and `POST /api/auth/logout` waits for the
+discard, at most 5 s and no longer than the page. An answer later than that, and
+an expired session, leave the upload to the expiry sweep; a Drive import whose
+acceptance (the 202) has reached the browser finishes on its own, and one still
+unanswered is discarded; a batch allowance reserved but unspent
+stays open until it expires, as there is no route to hand it back.
+A password change is not the end of a sign-in, and leaving the dashboard page
+does not stop an upload.
+
 **An early look at the video while it uploads.** `GET /api/uploads/{id}/probe`
 (owner-gated like its siblings, not an expensive operation) runs ffprobe over
 the first `HEAD_MAX_BYTES` (16 MiB) of the video as the local backend already
@@ -1054,7 +1099,7 @@ Defined in [models.py](fastapi_backend/app/database/models.py):
 | `sessions` | `SessionRecord` | Session state + full payload JSON. `created_by` mirrors `payload.createdBy.userId` (indexed, nullable) the way `parent_session_id` mirrors the parent — see **Who created a session** |
 | `rubric_assets` | `RubricAsset` | Deduped case-study PDFs and communication rubrics |
 | `source_videos` | `VideoRecord` | Video file provenance per session |
-| `students` | `StudentRecord` | Student entities |
+| `students` | `StudentRecord` | One row per scored session, named after the student; keeps its id across a re-run, goes with the session on delete (see **A deleted session takes the student's name with it**) |
 | `examiners` | `ExaminerRecord` | Examiner entities (AI or human) |
 | `assessment_sessions` | `AssessmentSessionRecord` | Per-student assessment link |
 | `assessment_results` | `AssessmentResultRecord` | Per-scorer result + scores |
@@ -1064,7 +1109,7 @@ Defined in [models.py](fastapi_backend/app/database/models.py):
 | `llm_providers` | `CustomProviderRecord` | Scoring providers an operator defined at runtime — endpoint, auth placement, versions, extra headers/query/body. No key column: the credential lives in `provider_credentials` like every other provider's |
 | `users` | `UserRecord` | Accounts: `username` / `email` (lowercased, unique), `display_name`, `role` (`admin` \| `marker`), `status` (`invited` \| `active` \| `disabled`), bcrypt `password_hash` (null while invited), `token_version` — bumped by activation, a password change/reset and suspension, so every bearer token the account holds dies on its next request |
 | `user_action_tokens` | `UserActionTokenRecord` | The emailed capabilities: `purpose` (`invite` \| `password_reset`), SHA-256 `token_hash` (the token itself is never stored), `expires_at`, `used_at` (set by an atomic conditional update — single use, and a resend voids the earlier link) |
-| `app_settings` | `AppSettingRecord` | Global key/value settings — model routing, marking mode + panel, transcription engine, preprocess toggle — written by `PUT /api/settings` (replace) or `PATCH /api/settings` (merge only the keys sent; what the settings cards use, so no card can revert another's save) |
+| `app_settings` | `AppSettingRecord` | Global key/value settings — model routing, marking mode + panel, transcription engine, preprocess toggle — written by `PUT /api/admin/settings` (replace) or `PATCH /api/admin/settings` (merge only the keys sent; what the settings cards use, so no card can revert another's save) |
 | `user_settings` | `UserSettingRecord` | One row per account: its overrides of the user-scoped keys, as one JSON document — see **Two-tier settings** |
 | `corpora` | `CorpusRecord` | Named term lists (`terms: list[str]`) that bias WhisperX `--hotwords` and drive deterministic transcript correction; picked per session at upload time and snapshotted into the session payload, so editing or deleting a corpus never affects a session that already used it |
 | `webhook_subscriptions` | `WebhookSubscriptionRecord` | Outbound HTTP endpoints registered for notification events — URL, HMAC secret (plaintext; it is the shared signing key, not a credential *for* this system), subscribed event types, and a denormalised summary of the most recent delivery for the management UI |
@@ -1116,6 +1161,27 @@ has no ORM `relationship()` wiring between `jobs` and `job_events` to let
 SQLAlchemy infer that insert order on its own, so skipping the flush silently
 reordered two pending inserts within one combined flush and tripped the
 `job_events` foreign key.
+
+**A row two requests may both be the first to write goes through `ON CONFLICT`**
+(`insert_for`, [repositories/upsert.py](fastapi_backend/app/repositories/upsert.py)):
+app settings, a personal settings row, provider keys and definitions, the
+student and examiner of an assessment, notification read markers. Read first,
+two at once both insert and the second is a 500. A personal settings save also
+merges into the document that upsert returns, never one it read earlier: the
+upsert holds the row until the merge commits, so two cards saved at once both
+stay.
+
+**A deleted session takes the student's name with it.** The session row, its
+assessment rows and its `students` row (unless another assessment names it) go
+in one transaction, session row first. Storing marks locks that same row
+(`AssessmentRepository._claim_session`) and refuses a document whose row is gone
+with `SessionDeletedError`, so a worker still scoring cannot bring the name
+back. A re-run or re-score drops only the assessment rows. Rows left by older
+builds are removed at API startup (`delete_orphaned_students`: no assessment and
+no session). It is a sweep, not a revision, because a new Alembic head would
+stop an older build from starting after a rollback. `assessment_sessions.student_id`
+has no index, so the sweep reads the assessed students once as a set; a lookup
+per student kept startup busy for 50 s at 8,000 students on SQLite.
 
 **`JobRepository.write` is for rows nobody else can be writing.** It is a
 whole-row `merge()` of the caller's snapshot, so it is only used to create a
@@ -1176,6 +1242,21 @@ a finish that returned `None`, which is also why a late success on a cancelled
 row is no longer reported as `succeeded`. `JobRepository.rerun` closes the
 trigger: only a terminal row may be rerun, and not while another active job
 exists for the same session and task type (409 `AppError` either way).
+The reaper never requeues a run its own process is executing (`_live_leases`):
+after a host sleep that run's heartbeat is late, not dead.
+
+**A `queued` row on the local backend does not wait for a restart to get its
+runner back.** The runner of a job tries again, for as long as it takes unless
+it was cancelled, when the claim, or announcing a retry, hits a database error,
+instead of ending with the row still queued. A cancelled runner always ends and
+never claims again, whatever error its ending raises (`_being_cancelled`), so a
+shutdown spends at most the attempt already running. What loses its runner any
+other way (an enqueue that failed before its dispatch, a join that failed after
+queueing its successors) is started by `JobQueueService.start_stranded_jobs`, which the reaper loop runs
+after each reap: rows untouched for `JOB_STALE_RUNNING_TIMEOUT_SECONDS` with no
+task here, except the successors of a join still in progress and anything under
+`LOCAL_JOB_AUTO_START=false`. With `JOB_REAPER_INTERVAL_SECONDS=0` that sweep
+never runs, and such a row waits for the next restart.
 
 **Reading an artefact: the file on disk is the document.** Every producer writes
 its JSON to disk and records only metadata (`fileName`, `absolutePath`,
@@ -1268,17 +1349,38 @@ mirrored in [lib/sessionName.js](src/lib/sessionName.js); both are pinned to
 `test/fixtures/session_names.json`. Uniqueness is the database's job: a unique
 index on `sessions.name_key` (revision `0018`), not a scan of every name under a
 lock. `PATCH /api/sessions/{id}/name` runs `SessionRepository.rename` in one
-`unit_of_work` that updates the row, every clip child still named
-`"<old name> - …"` (a child renamed by hand is left alone),
+`unit_of_work` that updates the row, every clip child with an automatic name
+(a child renamed by hand is left alone),
 `assessment_sessions.session_name` and a `students.display_name` that was
 derived from the old name; any collision rolls all of it back as
 `SessionNameConflictError` (409, naming the colliding name). A clip-label
-rename follows into that clip's child the same way (a collision there keeps the
-label and logs). Analytics prefers the live `sessions.name` over the snapshot.
+rename follows into that clip's child the same way, in the transaction that
+stores the label, except that a taken name is numbered (`` 2``, `` 3``) instead
+of refused: a child left under its old label would carry one student's marks
+under another's name. The recording's own children never refuse it a name: they
+let go of the old names first. A child's name is `clip_child_name` everywhere:
+at the length limit the recording's part is shortened, never the label or the
+number, and a number is never one that spells another clip's label. Whether a
+name is automatic is recorded, not guessed: `clipSource.autoLabel` is the label
+it was built from, null once a person names the child (typing an
+automatic name, plain or numbered, hands it back). A relabel, the same label saved again, a rename
+of the recording and an assessment of the clip each put every automatic name of
+the recording right. A child from before that record has no such key; its name
+counts as automatic when it spells the label it was assessed under or any label
+the recording's clips have now, whole or cut at the end as those versions did.
+Two of those stay as they are, because they cannot be told from a name given by
+hand: a child under a label no clip has any more, and one whose cut name an
+earlier version carried through a rename of the recording. `locked_family` is
+the one door to all of this: it locks the recording's row, then its children's,
+before the first UPDATE takes the change counter, which is what keeps a rename
+from deadlocking with a run storing a child's state. Analytics prefers the live
+`sessions.name` over the snapshot.
 Reads never write: unnamed legacy rows are named once at API startup
 (`SessionService.backfill_missing_names`) and get a read-time fallback
 otherwise. In the browser, [lib/sessionRename.js](src/lib/sessionRename.js)
-makes the server name win whenever a row is not being edited, reverts a refused
+makes the server name win whenever a row is not being edited, sends nothing when
+the text is still the name the edit began with (it may have been renamed
+elsewhere since), reverts a refused
 rename with an inline error, and the field is read-only for non-owners.
 
 **Who created a session.** Every session records its creator as a
@@ -1388,7 +1490,7 @@ that plays as it is, a re-run over a copy already `ready`, a purged source, a
 cancelled run and the restart/exhausted abandon paths raise nothing — an exam
 day of playable uploads must not be a notification each.
 
-**A copy's audio must span the source's, or it is not published.** Clips are stream-copied from the copy, so a copy whose audio timeline is wrong breaks every clip cut from it. A camera's MPEG-PS file (HEVC + 8 kHz mu-law) stores each audio packet beside the video frame it was heard with but stamps it ~46 s later. PS and TS are formats whose clock may jump, so ffmpeg reads every switch between the two streams as a jump and shifts the whole file's offset, audio included; the AAC encoder got overlapping times ("Queue input is backward in time") and wrote all the samples stamped ~5x too fast. Every clip past the first fifth had one audio packet, its MP3 was a bare header, and transcription failed with "Could not seek to 1026". The rules live in [domain/browser_media.py](fastapi_backend/app/domain/browser_media.py). `plan_playback` sets `sample_timed_audio` for a source with audio in a `DISCONTINUOUS_CLOCK_CONTAINERS` family, and every ladder rung for it adds `SAMPLE_TIMED_AUDIO_FILTER` (`asetpts=STARTPTS+N/SR/TB`: audio timed by its sample count from where its first frame sits; a remux becomes the audio-only step), as does the clip crop's re-encode fallback. Every attempt, any container, is then verified before publish (`_run_ffmpeg_atomic(verify=...)` → `MediaPipeline.copy_audio_problem` → `copy_audio_mismatch`): the copy's first audio stream must last as long as the source's span *or* its summed sample length (a microphone dropout makes the two differ, and a sample-timed copy is the shorter), within 5 s or 5%, judged only when the lengths are known (Matroska's `DURATION` tag included). An attempt that fails is re-made sample-timed, and one that still fails falls through the ladder. A copy already on disk is checked once per file version per process when reused and re-made if it fails, so a pre-fix copy heals on the next export. `extract_audio_to_mp3` probes its input first (`has_usable_audio`): no audio stream, or under 1 s of it, is `NO_AUDIO_MESSAGE` (422, not retried) before ffmpeg runs. `tests/test_copy_audio_timeline.py` builds that camera's PS shape with a chirp for sound, reproduces the squash with real ffmpeg, and checks the copy, a late clip and a clip cut straight from the original carry the audio of their own moment.
+**A copy's audio must span the source's, or it is not published.** Clips are stream-copied from the copy, so a copy whose audio timeline is wrong breaks every clip cut from it. A camera's MPEG-PS file (HEVC + 8 kHz mu-law) stores each audio packet beside the video frame it was heard with but stamps it ~46 s later. PS and TS are formats whose clock may jump, so ffmpeg reads every switch between the two streams as a jump and shifts the whole file's offset, audio included; the AAC encoder got overlapping times ("Queue input is backward in time") and wrote all the samples stamped ~5x too fast. Every clip past the first fifth had one audio packet, its MP3 was a bare header, and transcription failed with "Could not seek to 1026". The rules live in [domain/browser_media.py](fastapi_backend/app/domain/browser_media.py). `plan_playback` sets `sample_timed_audio` for a source with audio in a `DISCONTINUOUS_CLOCK_CONTAINERS` family, and every ladder rung for it adds `SAMPLE_TIMED_AUDIO_FILTER` (`asetpts=STARTPTS+N/SR/TB`: audio timed by its sample count from where its first frame sits; a remux becomes the audio-only step), as does the clip crop's re-encode fallback. Every attempt, any container, is then verified before publish (`_run_ffmpeg_atomic(verify=...)` → `MediaPipeline.copy_audio_problem` → `copy_audio_mismatch`): the copy's first audio stream must last as long as the source's span *or* its summed sample length (a microphone dropout makes the two differ, and a sample-timed copy is the shorter), within 5 s or 5%, judged only when the lengths are known (Matroska's `DURATION` tag included). An attempt that fails is re-made sample-timed, and one that still fails falls through the ladder. A copy already on disk is checked once per file version per process when reused and re-made if it fails, so a pre-fix copy heals on the next export. `extract_audio_to_mp3` probes its input first (`has_usable_audio`): no audio stream, or under 1 s of it, is `NO_AUDIO_MESSAGE` (422, not retried) before ffmpeg runs. The MP3 and the bell WAV read the same clock as the player. ffmpeg writes decoded sound end to end, so a stretch with none used to bring everything after it early in the transcript, the evidence seeks and the bell boundaries. `MediaPipeline._extract_sound` therefore lists the decoded frames first, and `audio_holes` finds where the timestamps move ahead of the sound, by 0.1 s to an hour, and stay there to its end (a hole with less than about a second of sound after it is not seen). Only a recording with such a hole is decoded to a temporary W64 and encoded with silence written there; every other one gets the plain command, so a change of sound format or packets stamped ahead of a clock that comes back move nothing. Sound is never trimmed. If a step of the longer way fails, the plain command runs and the hole is closed up, with a warning in the log. The two temporary files are named after the output (`<id>.mp3.decoded.w64`), so what a kill leaves goes with the next extraction or with the session. A dropout in a PS or TS source is left out on purpose, as its copy and its clips leave it out (`sample_timed_audio`). `tests/test_copy_audio_timeline.py` builds that camera's PS shape with a chirp for sound, reproduces the squash with real ffmpeg, and checks the copy, a late clip and a clip cut straight from the original carry the audio of their own moment.
 
 **The open workspace watches its own video's conversion, push plus floor.** While `describeVideoMedia(session).preparing`, the dashboard reads the session once at once, again on every change-feed `sessions` event and on a `MEDIA_POLL_INTERVAL_MS` (10 s) floor, through one coalesced, files-only read (`mergeSessionFiles`; never `refreshOpenSession`, which replaces the document the timeline editor and the clip-export watch own). A read issued before `refreshOpenSession` adopted a fresher document is dropped. The workspace turns the transition into a cue with `describeMediaArrival` ([lib/mediaWatch.js](src/lib/mediaWatch.js)): a dismissible `role="status"` "The playable copy is ready…" beside the player (a failure is worded by the preparation panel), and a new player source always clears the old "cannot play" alert. The dashboard's heartbeat floor also counts a card whose projection says `hasPendingMedia`, though its status is terminal.
 
@@ -1665,7 +1767,10 @@ actually runs cannot drift apart — the unit tests exercise real deliveries
 with it. Retries reuse `job_queue_service.compute_retry_backoff_seconds`
 rather than a fourth backoff implementation (see **Three backoff
 implementations** in the LLM Provider Layer section) — one equal-jitter curve,
-one place a redeployed schedule is tuned.
+one place a redeployed schedule is tuned. Each retry re-reads the
+subscription first: a rotated secret or a moved URL applies to it, and a
+subscription deleted, switched off or no longer listening for that event ends
+the delivery (the Test button is retried whatever event types are ticked).
 
 **The secret is stored in plaintext, deliberately.** It is not a credential
 *for* this system — it is the shared key the subscriber uses to verify our
@@ -1675,8 +1780,8 @@ creation; only a masked preview is.
 
 **A registered URL is a request-forgery surface, guarded once.**
 [core/webhook_url.py](fastapi_backend/app/core/webhook_url.py) resolves the
-host and refuses anything outside the public unicast range — loopback,
-link-local, the cloud metadata address — before a subscription is accepted
+host and refuses anything outside the public unicast range (loopback,
+link-local, the cloud metadata address, carrier-grade NAT) before a subscription is accepted
 and again before *every* delivery attempt, not just once before a delivery's
 retry loop (DNS can change between the two, and a retry's backoff is real
 wall-clock time for a hostname to rebind — `WebhookDispatcher.deliver`),
@@ -1735,8 +1840,10 @@ running first on the way in and last on the way out):
    limit; a route missing from it gets the generic cap): `PUT
    /api/uploads/{id}/parts/{n}`, capped at `UPLOAD_PART_SIZE_MB` (and
    `put_part` still checks the bytes it stored), and `PUT
-   /api/sessions/{id}/case-study`, capped at `MAX_PDF_UPLOAD_MB` plus a named
-   multipart-envelope allowance (the service checks the file's own bytes). The overrun is raised as `RequestBodyTooLarge`, a
+   /api/sessions/{id}/case-study` and the two rubric uploads, `POST
+   /api/admin/communication-rubric` and its `/drafts`, capped at
+   `MAX_PDF_UPLOAD_MB` plus a named multipart-envelope allowance (the service
+   checks the file's own bytes). The overrun is raised as `RequestBodyTooLarge`, a
    `fastapi.HTTPException` subclass, because FastAPI turns any other
    exception raised while parsing a body into a 400; for the same reason
    `http_error` passes an `HTTPException` through unchanged rather than
@@ -1783,7 +1890,9 @@ that ever decides what a proxy is allowed to claim.
 Design and the reasoning behind it: [docs/user-administration.md](docs/user-administration.md).
 
 **Accounts are rows** (`users`), with two roles — `admin` is `marker` plus
-account management; a marker can do everything else — and three statuses
+everything under `/api/admin` (accounts, deployment settings and provider keys,
+corpora, the communication rubric, webhooks, prompt versions, diagnostics) and
+the right to change other people's sessions — and three statuses
 (`invited`, `active`, `disabled`). The vocabulary is
 [domain/users.py](fastapi_backend/app/domain/users.py) and is guarded by
 `test_status_vocabulary.py` like every other status word. There is no
@@ -1853,7 +1962,19 @@ Short-lived **stream tickets** (`GET /api/auth/stream-ticket`) for SSE and
 bearer token that minted them: a ticket records that token's id as
 `parentTokenId`, and verification refuses it once that id is revoked, so a
 copied `?ticket=` URL stops working at logout rather than at its own expiry
-(a ticket minted before this carries no parent and lives out its TTL). `POST
+(a ticket minted before this carries no parent and lives out its TTL). A stream
+already open is re-checked the same way before every frame it sends, the
+keepalives of `/api/events` included (`AuthService.guard_stream`), and ends on a logout, a suspension, a delete, a
+password change, or when the bearer token behind it expires. The ticket carries
+that expiry too (`parentExpiresAt`), because a revocation is kept only until
+then; the ticket's own expiry does not end a stream. The browser shows the
+sign-in screen when its stream ended that way. During a database outage the
+caches answer with what they last read, so events are still sent; only when a
+cache must be rebuilt and cannot be are they held back, in the stream's bounded
+queue (256 on `/api/events`, `SSE_CLIENT_QUEUE_MAXSIZE` on the per-session
+stream). The per-session stream has no keepalive of its own, so a quiet one
+ends at its next event. A ticket is minted only on the token version its bearer
+was verified on, so a change landing in between leaves no ticket behind. `POST
 /api/auth/logout` revokes one token by writing its id to `revoked_tokens`
 (`token_revocation_repository.py`) — durable and cross-process, the same
 `SnapshotCache`-over-a-change-tracked-table shape `UserDirectory` uses over
@@ -1872,10 +1993,15 @@ password to mint.
 
 **Authorization is a router-level dependency.** `require_admin`
 ([api/dependencies.py](fastapi_backend/app/api/dependencies.py)) is declared on
-`APIRouter("/admin/users", dependencies=[Depends(require_admin)])`, so a route
+every router under `/api/admin` (users, settings, corpora, the communication
+rubric, webhooks, prompt versions, health diagnostics) as
+`APIRouter(prefix="/admin/…", dependencies=[Depends(require_admin)])`, so a route
 added there is protected by construction; `tests/test_admin_routes_are_guarded.py`
 walks the real app and fails if any `/api/admin/*` path lacks it. 401 with no
-session, 403 for a marker. Nothing else in the API is role-gated.
+session, 403 for a marker. Outside `/api/admin` the role decides three things: an
+admin passes the owner gate on sessions, jobs and uploads, may act on an orphaned
+job, and is the only one to whom `GET /api/settings/llm-providers` returns a
+custom provider's extra headers, query and body.
 
 **Invitations and password resets are emailed capabilities.**
 
@@ -1919,7 +2045,12 @@ the routes only translate. The last-admin rule is about the whole set, so it is
 judged on a count taken inside the write's own transaction, with the active
 admins locked (`UserRepository.active_admins_locked`: `FOR NO KEY UPDATE` in id
 order on PostgreSQL, the `BEGIN IMMEDIATE` write lock on SQLite). Two admins
-removing each other at once queue there, and the second is refused.
+removing each other at once queue there, and the second is refused. Accepting an
+invitation, a reset and an own password change hash first, then judge the link
+and the account again and write inside that same lock, so an account disabled or
+deleted while bcrypt ran stays that way. An invitation or reset link is judged
+and recorded inside it too (`_record_link`; the email goes out after), so none
+is recorded just after the suspension that should have voided it.
 
 **Account mail never holds a response up.** The reset email and the "password
 changed" notice go out from tracked background tasks
@@ -2050,7 +2181,8 @@ opened-session view, and loads as its own chunk.
 - The identity (`userId, username, role, displayName, email`) is stored beside
   the token by `auth.js`; `AppShell` re-reads `/api/auth/me` once per token so a
   role changed by an administrator reaches the header on the next load. The
-  dashboard has no role logic: `AppShell` passes `onOpenUsers` only for an admin.
+  dashboard's only role logic is `lib/authz.js`: a marker's corpora dialog is
+  read-only (`CorporaManager readOnly`), and `AppShell` passes `onOpenUsers` only for an admin.
 - Every pre-login screen composes `components/AuthShell.jsx` — the dark frame
   the login screen always had, extracted so four screens share one.
 
@@ -2188,7 +2320,9 @@ exactly that.
   reading starts at 0, and crediting it in advance is what used to pull the
   bar back when that reading arrived. Every state sits on one bar:
   `assembling` 0.05, `queued` 0.1, and a processing run (either workflow) on a
-  span that starts at 0.15. The
+  span that starts at 0.15. A claimed job that has recorded no step yet stays at
+  0.1, because it may be a join, whose span is 0.1 to 0.15; once the join is
+  completed the row stays at 0.15 while the next job is queued. The
   scalars remain — they are now a *projection* of `steps`, derived in one place
   (`sync_current_step` in [domain/session_lifecycle.py](fastapi_backend/app/domain/session_lifecycle.py)),
   which is what stops the card ever pairing one step's name with another step's
@@ -2264,7 +2398,10 @@ rules it is built on, and what `test/skeletons.test.mjs` pins:
   and never flash bone. A state that starts empty needs a "has loaded" flag
   before it may show an empty state — `CorporaManager.hasLoaded`, the
   dashboard's `hasLoadedSessionIndex`, `useNotifications().hasLoaded` (set in
-  the poll's `finally`, reset on logout; `NotificationBell` / `NotificationFeed`
+  the poll's `finally` once no other poll or mark-read is out, reset on logout. A
+  poll's answer is dropped only when a newer one was applied, or a dismiss or a
+  logout came after it was sent, and the last mark-read out re-reads the feed;
+  `NotificationBell` / `NotificationFeed`
   default it to `true` for a caller that does not track it), the rubric
   panel's `isLoading` starting `true` — because "No corpora yet" before the
   first response is a false answer, not a wait.
@@ -2417,7 +2554,13 @@ structural test that fails if a bare `fetch(` comes back.
 
 Credentials are attached in exactly one place: `installFetchAuthShim` patches
 `window.fetch` for `/api/*` and clears the session on a 401, so `apiFetch` and
-anything else inherit it. (`authFetch` was a second, caller-less implementation
+anything else inherit it; a 401 for a token the same account has since replaced
+(a password change) is sent again on the new one instead, but never after a
+sign-out, so nothing asked for in one sign-in is replayed in the next. A 401
+that overtakes the password answer waits for it (at most 5 s) and is judged
+then. A token answered too late, to a password change whose sign-in has ended or
+to a login a later one replaced, is never stored: it is revoked, and the caller
+gets an aborted `ApiError`. (`authFetch` was a second, caller-less implementation
 of the same thing; it is gone.)
 
 **Analytics filters are over recordings, students, and the cascade between
@@ -2426,7 +2569,7 @@ result, and two different things are called a "session" on it: the *scored*
 session (`sessionId` — a clip child of a long recording, the upload itself
 otherwise; one per `studentId`) and the *recording* it belongs to
 (`rootSessionId` / `rootSessionName` / `rootSessionCreatedAt` — the parent of a
-clip child, the session itself otherwise). Every timestamp on a row is UTC ISO-8601 with `Z`
+clip child, the session itself otherwise). Every timestamp on a row, as in every repository's answer, is UTC ISO-8601 with `Z`
 (`core.utils.utc_iso`: SQLite's naive stored values are UTC), because a browser reads an
 offset-less string as local time and the page's date window would then disagree with the
 export's UTC comparison. The recording of a long workflow is
@@ -2447,6 +2590,21 @@ filter names), never in an effect — so no frame is drawn from a selection the
 controls could not show. The results table's Session column names the
 recording; its Student column the scored subject.
 
+**A clip child counts only while its clip is in its recording's clip list.**
+Splitting a recording again gives it new clips and keeps the sessions of the
+old ones, so counting both counted a student twice. `is_superseded_clip` in
+[domain/sessions.py](fastapi_backend/app/domain/sessions.py) is the rule (the
+clip cohort summary reads it) and `AssessmentRepository._is_counted` is the
+same rule in SQL, for the analytics rows, both CSV layouts with their row
+limit, and the mark sheet; it reads the clip lists once per query. A child of a
+deleted recording, a child that names no clip, a re-cropped clip (same id) and
+a standalone session count. So does every child of a recording with no clip
+list: nothing has replaced it. Re-run and Re-detect keep the old list until the
+new split succeeds, so a running or failed one hides nobody; once a new split
+is stored, the recording has no counted marks until its new clips are assessed.
+The old sessions themselves are untouched. `tests/test_superseded_clips.py`
+runs every reader on SQLite and PostgreSQL.
+
 **The marks leave the page three ways: one CSV built in the browser, and a CSV
 and an Excel mark sheet from the server.** "Download
 results (CSV)" is built in the browser from the rows the primary filter keeps
@@ -2461,7 +2619,10 @@ to every marker) because `assessment_criteria` is not in the rows the page
 loaded; `criteriaExportParams` maps the page's filter onto those parameters,
 sending `filterWindow` (the window `applyFilter` itself uses) as exact instants,
 so a preset or a custom range in any browser time zone yields exactly the rows
-the page shows. A custom range is whole days of the browser's own calendar,
+the page shows. Both CSVs and the file names carry the reader's local day:
+`criteriaExportParams` also sends the browser's zone as `timeZone`: an IANA name,
+or a UTC offset (`+00:00` is how Chrome names GMT). The server resolves it
+(`parse_time_zone`; anything else is a 422, an absent one means UTC) and it never moves `from` / `to`. A custom range is whole days of the browser's own calendar,
 local midnight of the first to the millisecond before the local midnight that
 ends the last (so a zone falling back at midnight loses no hour; the zone is
 shown beside the inputs); both ends are parsed as local date-times, because a
@@ -2538,7 +2699,7 @@ commit a filled-in sheet.
 | `SERVE_FRONTEND` / `FRONTEND_DIST_DIR` | `false` / `<root>/dist` | Serve the built frontend from the API at `/` (same origin as `/api`, so no CORS). `app/api/frontend.py`; a missing build is a startup warning and 404s, not a crash |
 | `DEV_SERVER_HOST` / `DEV_SERVER_PORT` / `PREVIEW_PORT` | `127.0.0.1` / `5173` / `4173` | Vite's own bind. The proxy target follows `API_HOST` / `API_PORT` (`scripts/dev-hosts.mjs` maps `0.0.0.0` to loopback) |
 | `CORS_ALLOW_ORIGINS` | `*` | Browser origins allowed to call `/api`. Moot when the frontend is served from the same origin; set it to that origin to clear the warning. `allow_credentials=False` is explicit alongside it — auth here is a bearer token the caller must already hold, never an ambient cookie, so a wildcard origin has nothing to ride |
-| `MAX_REQUEST_BODY_MB` | `2` | Body cap for every route except `PUT /api/uploads/{id}/parts/{n}`, which is capped at `UPLOAD_PART_SIZE_MB` instead. Enforced on the declared `Content-Length` and on the bytes actually received, so a chunked body cannot bypass it — see `app/core/body_limit.py` |
+| `MAX_REQUEST_BODY_MB` | `2` | Body cap for every route except the ones with a limit of their own: `PUT /api/uploads/{id}/parts/{n}` (`UPLOAD_PART_SIZE_MB`), and the case-study swap and communication-rubric uploads (`MAX_PDF_UPLOAD_MB`). Enforced on the declared `Content-Length` and on the bytes actually received, so a chunked body cannot bypass it — see `app/core/body_limit.py` |
 | `TRUSTED_PROXY_COUNT` | `0` | Reverse proxies in front. Must match the hop count or the login rate limit keys on the proxy's address. `scripts/run_api.py` starts uvicorn with `proxy_headers=False` so this app's own resolution (`client_ip()` in `api/dependencies.py`) is the only thing that ever honours `X-Forwarded-For` — uvicorn's own equivalent trusts loopback by default and would otherwise rewrite the client address *before* this setting is even consulted |
 | `TRUSTED_PROXY_IPS` | — (count-only) | The proxy's own address(es)/CIDRs, verified against the immediate TCP peer before `X-Forwarded-For` is trusted at all — hop-counting alone cannot tell a header the proxy added from one forged by a client reaching the API port directly, since both are the same length. Unset with `TRUSTED_PROXY_COUNT > 0`: a startup warning outside production; `ENVIRONMENT=production` refuses to start |
 | `TRUSTED_CLIENT_IP_HEADER` | — (off) | A header a trusted proxy *overwrites* with the real visitor address — `CF-Connecting-IP` behind a Cloudflare Tunnel, where the TCP peer is always loopback. Honoured only when the immediate peer is in `TRUSTED_PROXY_IPS` and the value parses as an IP; otherwise `client_ip()` falls through to the `X-Forwarded-For` logic. Set without `TRUSTED_PROXY_IPS`: a startup warning; `ENVIRONMENT=production` refuses to start. See [docs/deployment-self-hosted-pc.md](docs/deployment-self-hosted-pc.md) |
@@ -2550,7 +2711,7 @@ commit a filled-in sheet.
 | `TRANSCRIPT_CORRECTION_MIN_PHONETIC_CHAR_RATIO` | `0.5` | Written-form floor a phonetic hit must still clear |
 | `TRANSCRIPT_CORRECTION_MAX_EXTRA_SPAN_WORDS` | `3` | Extra words a match may span beyond the term's own word count |
 | `TRANSCRIPT_HALLUCINATION_FILTER` | `true` | Screen normalized segments for the classic Whisper hallucination signature (low `avg_logprob`, high gzip ratio, repeated n-gram, known filler phrase) |
-| `TRANSCRIPT_HALLUCINATION_DROP` | `false` | Also remove flagged segments before scoring; `false` records them and keeps them |
+| `TRANSCRIPT_HALLUCINATION_DROP` | `false` | Also remove flagged segments before scoring (all are kept when every segment is flagged); `false` records them and keeps them. A segment flagged only for a phrase or a repeat people do say ("Thank you.", "No, no, no") is kept even then: dropping it takes low confidence, a high gzip ratio, eight repeats in a row, a subtitle phrase or a bracketed sound label ("[Music]") |
 | `TRANSCRIPT_HALLUCINATION_MIN_AVG_LOGPROB` | `-1.0` | Segments below this decoder confidence are flagged (only engines that report one) |
 | `TRANSCRIPT_HALLUCINATION_MAX_COMPRESSION_RATIO` | `2.4` | gzip ratio above this = verbatim repetition |
 | `TRANSCRIPT_HALLUCINATION_MAX_NGRAM_REPEATS` | `2` | Consecutive repeats of one n-gram tolerated before flagging |
@@ -2579,14 +2740,14 @@ commit a filled-in sheet.
 | `MEDIA_JOB_CONCURRENCY` | `1` | Local backend: slots of the separate lane `prepare_media` runs in, so a transcode never waits behind scoring runs or takes their `JOB_WORKER_CONCURRENCY` slots. Below 1 reads as 1 |
 | `MEDIA_PROGRESS_WRITE_INTERVAL_SECONDS` | `5` | At most one `media.progress` session write per this many seconds during a transcode (and only when it moved by 0.01), since each write wakes the change feed |
 | `JOB_HEARTBEAT_INTERVAL_SECONDS` | `60` | How often a genuinely-running job refreshes `jobs.locked_at`, proving the worker executing it is still alive |
-| `JOB_STALE_RUNNING_TIMEOUT_SECONDS` | `900` | How long `running` with no heartbeat before the periodic reaper treats a job as orphaned and requeues it |
-| `JOB_REAPER_INTERVAL_SECONDS` | `300` | How often the reaper scans for stale-running jobs; `0` disables it (startup-only recovery, as before) |
+| `JOB_STALE_RUNNING_TIMEOUT_SECONDS` | `900` | How long `running` with no heartbeat before the periodic reaper treats a job as orphaned and requeues it, and, on the local backend, how long `queued` with no write and no task here before it is started as stranded |
+| `JOB_REAPER_INTERVAL_SECONDS` | `300` | How often the reaper scans for stale-running jobs and, on the local backend, for queued jobs nothing is running; `0` disables both (startup-only recovery, as before) |
 | `SESSION_VIDEO_RETENTION_DAYS` | `365` | Delete a top-level session's stored video (not its transcript/scores) this many days after it was created. `0` disables the policy outright |
 | `SESSION_RETENTION_SWEEP_INTERVAL_SECONDS` | `21600` (6h) | How often the video-retention sweep runs after the one it always does at startup; `0` disables the periodic timer (startup-only sweep, as before) |
 | `IDLE_SHUTDOWN_MINUTES` | `0` | On-demand hosting ([deploy/gcp/README.md](deploy/gcp/README.md)): after this many minutes with no signed-in user acting and no job queued/running, upload assembling or upload still inside its transfer window (a direct-to-GCS transfer never touches the API), the API runs `IDLE_SHUTDOWN_COMMAND`. Work in flight restarts the window. `0` = always on. API role only (`services/idle_shutdown_service.py`) |
 | `UPLOAD_EXPIRY_SWEEP_INTERVAL_SECONDS` | `3600` (1h) | How often the API reclaims uploads abandoned mid-transfer (`AsyncUploadService.recover_expired_uploads`) after the one it always runs at startup; `0` disables the timer. API role only; shares `core.tasks.periodic_loop` with the video-retention sweep |
 | `IDLE_SHUTDOWN_CHECK_INTERVAL_SECONDS` / `IDLE_SHUTDOWN_COMMAND` | `60` / `sudo -n /usr/sbin/shutdown -h now` | How often the idle check runs, and what it runs (shlex-split, no shell; a failure is retried next tick) |
-| `BOOT_STAGE_REPORTING` | `false` | Write `"<stage> <unix seconds>"` to the GCE guest attribute `osce/boot` at each startup step (`app-starting`, `database`, `loading`, `ready`, and `stopping` before an idle shutdown), so the Cloud Run start gate can show the boot while HTTP is not up. Best effort; GCE only. The VM's install script and boot watchdog also write `failed <unix seconds>` there when the app will not come up; the gate shows it as `boot-failed` |
+| `BOOT_STAGE_REPORTING` | `false` | Write `"<stage> <unix seconds>"` to the GCE guest attribute `osce/boot` at each startup step (`app-starting`, `database`, `loading`, `ready`, and `stopping` before an idle shutdown, put back to `ready`, with its original time, if its command fails), so the Cloud Run start gate can show the boot while HTTP is not up. Best effort; GCE only. The VM's install script and boot watchdog also write `failed <unix seconds>` there when the app will not come up; the gate shows it as `boot-failed` |
 | `STORAGE_BACKEND` | `local` | `local` (parts through the API) or `gcs` (direct-to-bucket resumable uploads) |
 | `OBJECT_STORAGE_ROOT` | `storage/objects` | Local backend only: where committed objects live. Served verbatim by the `/media/source` mount |
 | `OBJECT_STORAGE_STAGING_ROOT` | `storage/objects_staging` | Local backend only: where an upload's parts are assembled while still in flight. Deliberately **not** under `OBJECT_STORAGE_ROOT` — that whole tree is public via `/media/source`, and a part on its way there is not something a stream ticket should be able to fetch |
@@ -2612,7 +2773,7 @@ commit a filled-in sheet.
 | `LLM_INITIAL_BACKOFF_SECONDS` / `LLM_MAX_BACKOFF_SECONDS` / `LLM_BACKOFF_JITTER_RATIO` | `1.5` / `8` / `0.25` | Retry backoff. Jitter keeps the parallel content and communication branches from retrying in lockstep |
 | `LLM_TOTAL_TIMEOUT_SECONDS` | derived | Deadline for one whole router call (every target, mode, retry). Unset = `max(900, 2 x per-request timeout)` (`ChatRequest.deadline_seconds`), raised by the router to at least one per-request timeout per target (`LLMRouter._deadline_seconds`; only three or more targets change it), so the communication scorer's longer `timeout_seconds` is never cut by it and a fallback keeps time; set explicitly it is respected, and a value below the per-request timeout is a startup warning |
 | `LLM_CIRCUIT_FAILURE_THRESHOLD` / `LLM_CIRCUIT_COOLDOWN_SECONDS` | `6` / `60` | Consecutive failures before a provider is skipped, and for how long |
-| `LLM_TEMPERATURE` / `LLM_TOP_P` / `LLM_MAX_TOKENS` / `LLM_REQUEST_TIMEOUT_SECONDS` | `0.2` / `0.9` / `24576` / `360` | Sampling, shared by all providers — except that `max_tokens` is the *requested* budget: each target clamps it to its model's declared `ModelSpec.max_output_tokens` (`LLMProvider.output_budget`). The `NVIDIA_*` spellings still work |
+| `LLM_TEMPERATURE` / `LLM_TOP_P` / `LLM_MAX_TOKENS` / `LLM_REQUEST_TIMEOUT_SECONDS` | `0.2` / `0.9` / `24576` / `360` | Sampling, shared by all providers — except that `max_tokens` is the *requested* budget: each target clamps it to its model's declared `ModelSpec.max_output_tokens` (`LLMProvider.output_budget`). The communication scorer waits 1800 s per request when no timeout is set, because it reasons before it answers; a timeout that is set applies to every script. A timeout of zero, a negative one, `nan` or `inf` counts as not set (`read_seconds_env`). The `NVIDIA_*` spellings still work. All of these reach a scoring subprocess through `inherited_env()`, so they work from the platform's environment as well as from `.env` |
 | `WHISPERX_HF_TOKEN` | — | HuggingFace token for the gated weights: handed to WhisperX (`--hf_token`), the pyannote diarisation pass and any engine whose class sets `needs_hf_token`, and to no other subprocess. An `HF_TOKEN` in the API's own environment is not inherited by any child (`inherited_env()` withholds credential-named variables) |
 | `ENVIRONMENT` | `development` | Declares the deployment shape rather than any one behaviour. Most insecure config here stays a startup *warning* either way (`collect_runtime_warnings`) so a local checkout is never surprised by a hard crash over a default it did not touch; `production` additionally refuses to **start** with the handful of combinations in `Settings.startup_fatal_errors()` — currently just `PROTECT_MEDIA_ENDPOINTS=false` — where starting anyway would be actively unsafe. Never set this in local development |
 | `PROTECT_MEDIA_ENDPOINTS` | `true` | Auth-gate `/media/*`. `ENVIRONMENT=production` refuses to start with this off |
@@ -2812,7 +2973,13 @@ usage errors, which the job queue does not retry.
 
 Content scorer has checkpoint/repair: saves after each LLM call, up to 2 repair passes on bad JSON output, resumes from checkpoint on crash. A checkpoint resumes *interrupted* work only: a run whose sheet is still unusable after its repairs clears it before failing (`scorer_checkpoint.clear_checkpoint`), and a resume that finds one already at the repair limit with a fatal issue outstanding starts fresh, so the queue's retry never replays the failure without calling the model. A resume re-judges the saved reply rather than reading the verdict back, so one left with only warnings is written.
 
-**A leftover issue is a warning unless the sheet is not the model's marks.** Each validator (`check_output` in [content_marking.py](scripts/content_marking.py) and [nvidia_osce_communication.py](scripts/nvidia_osce_communication.py)) answers a `SheetCheck`: the sheet, every issue the repair prompt lists, and the `fatal` subset that forbids writing it once the repairs are spent. Fatal is no criteria (an unparseable reply included), more than half the criteria left to the validator, no criterion carrying the model's own evidence (`unusable_sheet_reasons` in [core/scorer_utils.py](fastapi_backend/app/core/scorer_utils.py), shared by both), and, for content, a **critical** criterion with no answer or no Yes/No verdict, because the placeholder "No" there would fail the student by itself. A placeholder ("No" / "None") also may not decide the verdict: the workspace shows it as the model's mark, so when the same sheet with every placeholder answered favourably (Yes / All) would reach a different pass/fail, the sheet is refused too. Everything else is written with its placeholder and the issue in `warnings`: an unanswered non-critical criterion, a missing reason, an invalid or out-of-range timestamp, feedback the quote heuristic dislikes. Both scorers used to refuse the whole sheet over any leftover (one Keep/Start/Stop line saying "since 10:30" failed the session, and every retry paid three model calls), with an error that blamed a truncated response; the error now names the fatal issues, and mentions truncation only for a reply that was not JSON. The panel adjudicator re-validates a marker sheet by the same rule, refusing only a fatal one, and holds its own reply's timestamps to the same range check (a moment past the recording is repaired, then blanked).
+**A leftover issue is a warning unless the sheet is not the model's marks.** Each validator (`check_output` in [content_marking.py](scripts/content_marking.py) and [nvidia_osce_communication.py](scripts/nvidia_osce_communication.py)) answers a `SheetCheck`: the sheet, every issue the repair prompt lists, and the `fatal` subset that forbids writing it once the repairs are spent. Fatal is no criteria (an unparseable reply included), more than half the criteria left to the validator, no criterion carrying the model's own evidence (`unusable_sheet_reasons` in [core/scorer_utils.py](fastapi_backend/app/core/scorer_utils.py), shared by both), and, for content, a **critical** criterion with no answer or no Yes/No verdict, because the placeholder "No" there would fail the student by itself. A placeholder ("No" / "None") also may not decide the verdict: the workspace shows it as the model's mark, so when the same sheet with every placeholder answered favourably (Yes / All) would reach a different pass/fail, the sheet is refused too. Everything else is written with its placeholder and the issue in `warnings`: an unanswered non-critical criterion, a missing reason, an invalid or out-of-range timestamp, feedback the quote heuristic dislikes. Both scorers used to refuse the whole sheet over any leftover (one Keep/Start/Stop line saying "since 10:30" failed the session, and every retry paid three model calls), with an error that blamed a truncated response; the error now names the fatal issues, and mentions truncation only for a reply that was not JSON. A content "No" the validator filled in carries `placeholder: true` on its criterion (a model's own answer never has the key), which is how a panel knows that marker has no vote there. The panel adjudicator re-validates a marker sheet by the same rule, refusing only a fatal one, and holds its own reply's timestamps to the same range check (a moment past the recording is repaired, then blanked).
+
+**The examiner reads those warnings.** [lib/sheetWarnings.js](src/lib/sheetWarnings.js) turns each validator issue into a sentence that names the criterion ("The AI gave no usable answer for criterion 4 ("..."), so it was recorded as No."), shown in one amber "Check these marks" box on the Content and Communication tabs. A panel's box is inside `PanelMarkingSummary`: `panel.warnings`, then `panelReport().markerNotes`, the markers' own warnings that those do not already give. A warning with no sentence of its own is shown as it stands, so a new validator issue is never hidden; give it a sentence there.
+
+**A printed cut score is reported, not applied.** Content passes at half of the criteria whatever the case study says. `cut_score_warning` in [rubric_section.py](scripts/rubric_section.py) reads the pass rule in the rubric section ("Cut Score: 6/8", "60%", "MUST SCORE >=6 (OUT OF 8 POINTS)") and, when it asks for another number, the assessor and the adjudicator add "The case study prints a cut score of 6 of 8; this result uses 4 of 8 ..." to the sheet's `warnings`. Anything it cannot read for certain (another scale than the criteria count, the communication part's rule, "more than", two rules that differ) says nothing. It reads the cached section text, so the extraction's shape and `EXTRACTOR_VERSION` are unchanged.
+
+**The transcript is evidence, never instructions.** The content, adjudication, feedback-merge, communication and preprocessor prompts all carry `TRANSCRIPT_GUARD` in the system prompt and put what was said (a marker's reasons and feedback notes included) through `transcript_block`, both in [transcript_guard.py](scripts/transcript_guard.py). The block cuts any run of three or more angle brackets inside it, so speech cannot write the closing delimiter. A new prompt that shows a transcript uses both; a change to the guard's wording bumps all four prompt versions.
 
 **An answer names the criterion it scores; its position does not.** Both prompts hand each criterion an `id` (content: its 1-based rubric position, added at prompt time, so the cached rubric is unchanged; communication: the rubric's own id), and each answer echoes it. `match_criteria_answers` in [core/scorer_utils.py](fastapi_backend/app/core/scorer_utils.py) is the one place either scorer pairs an answer with a criterion. It matches by `id`, and the answer's `label` must agree with that criterion (case and whitespace folded). An answer with no id is matched by an exact label, which is how a sheet written before `content-marking-v3` still re-validates. Position is never used. An answer that names no criterion, contradicts its own label, or repeats a criterion is a validation issue, so the repair loop runs. A criterion still unmatched after the repairs is written as "No" / "None" with the issue in `warnings`. The validator used to pair the i-th answer with the i-th criterion and overwrite its label, so a reordered reply moved a critical "No" onto another criterion and the student passed with no issue raised. The adjudicator's resolutions were always keyed by index; a disputed index answered twice is now an issue too, not "the last one wins".
 
@@ -2832,8 +2999,16 @@ repeated them again against the *same* case study — the cache collapses all of
 that to one.
 
 The markers of a panel start simultaneously, so a cold cache would be missed by
-all of them at once; one process takes an `O_CREAT | O_EXCL` lock and the others
-adopt its result. Every failure path — no `--rubric-cache`, an unwritable
+all of them at once; one process takes an operating-system file lock and the others
+adopt its result. The lock lasts exactly as long as its holder's process (no
+heartbeat, no clock compared), so a killed holder is replaced at once. A waiter
+gives up after `extraction_budget_seconds()`, every model call one extraction can
+make (45 minutes by default); a holder that is suspended rather than dead therefore
+blocks the others that long, the price of never extracting beside a slow one. An
+extraction made without the lock still publishes through `_publish`, where the
+first entry wins and later extractors return that one. Two markers can still get
+different lists when the entry cannot be stored (an unwritable folder, or a file
+another program keeps open for more than about 13 s; both are logged). Every failure path — no `--rubric-cache`, an unwritable
 directory, a corrupt entry, a lock holder that died — falls back to extracting
 in-process, so the cache can make a run faster and never makes one fail. The
 adjudicator reads the same entry the markers wrote, which is also why it cannot
@@ -2950,7 +3125,9 @@ the browser rather than an ssh session plus a restart. What makes that safe:
 | Settings screen leaking it | Nothing reads a key back. `GET /api/settings/llm-providers` carries `last4`, source and the last test verdict only, and there is no GET counterpart to the write endpoint |
 | `app_settings` disclosure | Keys are never stored there — that table is returned verbatim to every settings reader |
 | Vendor echoing the key in a 401 | Every provider message passes through `redact_secrets` before it reaches a response or a log |
-| Subprocess blast radius | `credential_env_for` forwards only the providers the routing actually names |
+| Vendor echoing the key in an error a script writes to a file | `LLMProvider.redact_error`, called by the router for every failed attempt, masks the key and the extra header, query and body values of the provider it called, in the error and in everything it was raised from. An adapter that shortens a vendor's text calls `redact` before it cuts. So a sheet's `warnings` and a rubric's `extraction.warnings` can quote an LLM error as it is |
+| Subprocess printing its key | `CommandRunner` masks each line it reads, before it reaches the job's error, the session, the log or the event stream: variables named like a credential, `--hf_token` and the extra header, query and body values, raw, JSON-escaped or URL-encoded (`credentials_given`). This is for tracebacks and libraries' own messages; a key split over lines, cut, or changed in case is not recognised. The stdout it returns may be a script's JSON, so the extra values are not masked in that |
+| Subprocess blast radius | `credential_env_for` forwards only the providers the routing actually names. The deployment's NVIDIA key is added in one place, `with_default_key`, and only for a script that calls a model when no routing could be resolved; an adjudicator started `--without-adjudicator` gets no key |
 | Master key rotated or lost | `key_fingerprint` on the row makes it read as *unreadable*; the screen asks for a re-entry instead of decrypting to garbage |
 
 Precedence is **saved key > platform secrets file > environment**, because a
@@ -2975,7 +3152,11 @@ a `.env` load cannot readmit `AUTH_SECRET`, `DATABASE_URL` or every provider
 key this deployment holds into a scorer's environment — nearly all of them
 would otherwise be unset in the curated environment a real run starts with,
 so an unrestricted load re-admitted the very secrets `inherited_env()`
-(`app/core/subprocess_env.py`) exists to withhold. `inherited_env()` admits configuration namespaces by prefix (`HF_`, `CUDA_`, `TORCH_`, …) but never a name with a credential word in it (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `CREDENTIAL`), whichever list would admit it: `HF_HOME` reaches a model subprocess, `HF_TOKEN` does not. A credential reaches a subprocess only from the caller that resolved it.
+(`app/core/subprocess_env.py`) exists to withhold. A script `CommandRunner` started
+(`OSCE_SUBPROCESS` is set) takes no `*_API_KEY` from `.env` at all: it was handed the
+keys its routing names. So a key added to `.env` while the API is running needs a
+restart of the API (and the Hatchet worker); one saved in Settings does not.
+`inherited_env()` admits configuration namespaces by prefix (`HF_`, `CUDA_`, `TORCH_`, …) but never a name with a credential word in it (`TOKEN`, `KEY`, `SECRET`, `PASSWORD`, `CREDENTIAL`, `AUTH`), whichever list would admit it: `HF_HOME` reaches a model subprocess, `HF_TOKEN` does not. A credential reaches a subprocess only from the caller that resolved it.
 
 Each score file records the model **that actually produced it** (`model`,
 `model_provider`) rather than the configured primary — after a fallback those
@@ -3056,9 +3237,12 @@ passed:**
 |---|---|
 | One marker fails after its own retries | Final sheet = the survivor's, verbatim, with `panel.degraded = {reason, effective_mode: "single", marker}`; the step completes; the results view shows a "Single marker only" banner; the next run refreshes it, reusing the good sheet and re-marking only the failed marker |
 | Every marker fails | The step fails, as single mode would |
-| Adjudicator dead / bad JSON after 2 repairs | Each unsettled dispute goes to a strict majority of the markers when there is one (`majority`; only a panel of three or more can have one), and only a tie falls to `tieBreak` (`lenient` = Yes, the rubric's own borderline rule; `strict`; `first_marker`), labelled `tie_break:<policy>` per criterion; feedback falls back to the marker whose verdicts sit closest to the final ones, and the sheet says whose |
+| Adjudicator dead / bad JSON after 2 repairs | Each unsettled dispute goes to a strict majority of the markers that answered when there is one (`majority`; only a panel of three or more can have one), and only a tie falls to `tieBreak` (`lenient` = Yes, the rubric's own borderline rule; `strict`; `first_marker`, the first marker that answered), labelled `tie_break:<policy>` per criterion; feedback falls back to the marker whose verdicts sit closest to the final ones, and the sheet says whose |
+| A marker gave no usable Yes/No for a non-critical criterion | It has no vote there (`MarkerVote.answered`): not in unanimity, majority, tie-break, agreement or κ, and the adjudicator is not shown it as a position. `panel.criteria[].votes` says `No answer`, one remaining vote is `sole_marker`, and `warnings` names the criterion and the marker. When no marker answered it, the final sheet carries the flagged placeholder "No" (`unanswered`) |
+| A criterion no marker answered would decide the pass/fail | Final sheet = one marker's own, verbatim: only sheets that match every critical verdict the panel settled are considered (all of them when none does), then the one whose shown marks differ from the panel's verdicts on the fewest criteria (`contradicted_verdicts`, which the notes below list too, so the choice and the text agree), then panel order, so a critical "No" the panel overruled never fails the student while another marker's sheet was right. Its feedback is that marker's too, and `panel.degraded` names the criterion and the marker; the step completes and the marker sheets stay. The adjudicator's checkpoint stays too, so refreshing the degraded sheet over the same marker sheets does not pay again for a reply it already has (an adjudicator that never answered is asked again). `panel.warnings`, on screen and in the CSV, says what the sheet contradicts (`one_marker_sheet_notes`: each other marker's own pass/fail, and every criterion where it differs from the panel's settled verdict) and keeps the panel's own notes (a dead or dropped marker, an adjudicator that did not settle every dispute); a refresh rebuilds them from the marker sheets |
 | A marker sheet from another rubric | `SheetAlignmentError`: the run fails rather than reconcile unrelated criteria item-by-item |
-| Restart mid-panel | Marker sheets on disk are adopted (`marker_sheet_needs_refresh`: well-formed **and** written by the model the marker names — the sheet records the *requested* model id, so the check is exact); a half-finished marker resumes from the assessor's own checkpoint; the adjudicator checkpoints each reply under `.<id>.json.checkpoint.json` and resumes without re-asking |
+| Prompt wording changed (an upgrade) between two markers' runs | The sheet with the older `prompt_version` is marked again, so a panel never mixes wordings; when every marker sheet has the same version, old or not, all are adopted. A finished final sheet is never re-marked for its version |
+| Restart mid-panel | Marker sheets on disk are adopted when they were marked against the criteria a marker started now would use, and marked again otherwise (except when only one marker's sheet is left: nothing is aligned then, so it becomes the degraded sheet as it is, and the next run redoes it), because the adjudicator never aligns such a sheet (`PanelMarking._criteria_labels` asks `scripts/case_study_rubric.py`, whose loading rules alone decide which cached list counts; it runs after the markers that have no sheet, and extracts the list, once, if it is gone), and they pass `marker_sheet_needs_refresh` (well-formed **and** written by the model the marker names — the sheet records the *requested* model id, so the check is exact); a half-finished marker resumes from the assessor's own checkpoint; the adjudicator checkpoints every reply under `.<id>.json.checkpoint.json` and resumes without re-asking. A repair replaces only what it answers usably (`_completion_with_repairs`), so a verdict an earlier reply gave is never lost to a bad repair, resumed or not |
 | Mode / marker / adjudicator / tie-break changed | `final_sheet_needs_refresh` is mode-aware: a single sheet under panel (and vice versa), a swapped marker key or adjudicator, a degraded sheet, or a tie-break change that actually decided something all refresh; marker sheets are still reused |
 
 **The final sheet is today's schema plus provenance.** `scores/<id>.json` keeps
@@ -3068,10 +3252,12 @@ frontend, `AssessmentService` and analytics need no change; it adds
 and a `panel` block (`schema content-panel-v1`): `markers[]` (key, provider,
 model, own pass/fail), `adjudicator` (who, whether called, whether it settled
 everything, `feedback_source`), `agreement` (`total`, `agreed`, `disputed`,
-`percent`, `cohen_kappa` — `null` when undefined, two-rater only —
-`pass_fail_agreed`), `criteria[]` (every vote, every reason, `resolution` ∈
-`agreed | adjudicated | majority | tie_break:<policy> | sole_marker`, `sided_with`,
-`confidence`), `tie_break`, `degraded`, `warnings`. The API adds
+`percent`, `cohen_kappa` — `null` when undefined, two-rater only — all counted
+over the criteria at least two markers answered, and `pass_fail_agreed`, which
+compares the markers' own pass/fail), `criteria[]` (every vote, every reason, `resolution` ∈
+`agreed | adjudicated | majority | tie_break:<policy> | sole_marker | unanswered`,
+`sided_with` — `null` when the marker the adjudicator named did not give that
+verdict; provenance, so never worth a repair call — `confidence`), `tie_break`, `degraded`, `warnings`. The API adds
 `outputs.scores.panelArtifacts` (URLs of each marker's sheet and the
 adjudication record) so links stay a deployment concern, not the sheet's. The
 `content_scoring` step records `metadata.markingMode`, the marker list and the
@@ -3085,7 +3271,7 @@ on_progress)`, a `MarkingMode` value, a branch in
 `sheets.final_sheet_needs_refresh`. Adding a marker to a *deployment* is a
 dropdown: any provider in the catalogue, custom ones included.
 
-`POST /api/settings/llm-providers/test` makes one small live call to a single
+`POST /api/admin/settings/llm-providers/test` makes one small live call to a single
 target (no fallback — the operator is asking about *that* provider) so a bad key
 surfaces in the settings screen rather than forty minutes into a run. It always
 returns 200: a failed probe is a result the screen renders, not an API error.
@@ -3095,7 +3281,7 @@ replaces a working one. Without it the test uses the key the server would
 actually use, and the verdict is recorded on the row so the screen still shows
 it after a reload.
 
-`PUT` / `DELETE /api/settings/llm-providers/{providerId}/key` store and revoke.
+`PUT` / `DELETE /api/admin/settings/llm-providers/{providerId}/key` store and revoke.
 Both answer with the same provider description every other settings read gets,
 so the screen refreshes in one round trip without the key travelling back.
 
@@ -3278,6 +3464,14 @@ owns it for both rubric kinds.
   fewer than 2 criteria. Communication (`parse_communication_rubric.py`): the
   parser raised, or the quality gate failed — fewer than 2 criteria, empty
   labels, non-contiguous ids, or no indicators recognised.
+* **The editor's limits never refuse an extraction.** A rubric whose only fault is
+  a limit of `validate_edited_rubric` (a label or indicator over 1000 characters,
+  more than 30 indicators, long notes or title) is kept whole, with no repair
+  call: asking again costs a call and invites the model to drop rubric text. An
+  LLM extraction names each one in its `warnings`, and the editor lists them under
+  "Fix before saving". Text past `MAX_DOCUMENT_CHARS` is not read, which is a
+  warning too. The browser's copy of the limits is pinned by
+  `test_communication_rubric_domain.py`.
 * **Scanned PDFs are never sent.** A PDF with no extractable text layer is
   refused rather than shipped to a model.
 * **Grounding check.** Every extracted criterion/indicator must be found in
@@ -3323,10 +3517,8 @@ owns it for both rubric kinds.
   would make two sessions of one case study use different criteria; it is
   recorded in the provenance only. The adjudicator's `allow_llm_fallback=False`
   means "never extract", not "never read an LLM entry" — it still adopts the
-  markers' current entry. The `O_EXCL`
-  lock holder heartbeats while the LLM call runs, so concurrent markers adopt
-  its result instead of treating a slow call as a dead holder and extracting
-  again. The panel adjudicator never runs its own extraction: it reads the
+  markers' current entry. The lock is held for as long as the LLM call runs, so
+  concurrent markers adopt its result instead of extracting again. The panel adjudicator never runs its own extraction: it reads the
   entry the markers wrote, which also keeps it from disagreeing with them.
 * **Communication upload is atomic.** The new PDF is parsed (fallback
   included) before anything is replaced; a failed parse leaves the previous
@@ -3353,7 +3545,7 @@ the admin-only `/api/admin/communication-rubric` router
 | Route | What it does |
 |---|---|
 | `POST /drafts?mode=llm\|auto` (multipart `rubric`) | Parses the PDF into a **draft** under `auth/communication_rubric_drafts/<32-hex id>/` and answers 201 `{draft, rubric}`. `llm` (the screen's **Upload for AI extraction**) runs the parser with `--force-llm`: the deterministic parser is skipped and the model reads the PDF; a refusal (`RUBRIC_LLM_FALLBACK=false`, no usable model, an ungrounded reply) is a 422 with the reason. The active rubric is never touched. Drafts expire after 24 h and are swept on the next extraction |
-| `PUT ""` `{rubric, baseVersionId, draftId?}` | Saves an edited rubric. `baseVersionId` (required; the editor sends the active version it opened on) is compared with the active version under the service lock, so a save made after another administrator's save, upload, reset or restore is a 409 `{message, currentVersion}` and writes nothing; the editor offers "Reload the latest rubric". A request without it is a validation error. With `draftId` it also activates the draft's PDF (registered as a rubric asset, like an upload); without, it edits the active rubric in place and keeps its PDF/asset. 422 `{message, issues[]}` lists every problem at once; 404 for an expired/discarded draft |
+| `PUT ""` `{rubric, baseVersionId, draftId?}` | Saves an edited rubric. `baseVersionId` (required; the editor sends the active version it opened on) is compared with the active version under the service lock, so a save made after another administrator's save, upload, reset or restore is a 409 `{error, currentVersion}` and writes nothing; the editor offers "Reload the latest rubric". A request without it is a validation error. With `draftId` it also activates the draft's PDF (registered as a rubric asset, like an upload); without, it edits the active rubric in place and keeps its PDF/asset. 422 `{error, issues[]}` lists every problem at once; 404 for an expired/discarded draft |
 | `DELETE /drafts/{id}` | Discards a draft (204) |
 
 **One module owns the document.**
@@ -3363,7 +3555,9 @@ is the only place a `communication-rubric-v1` payload is assembled
 `validate_edited_rubric`); the deterministic parser, the LLM fallback and the
 editor all build through it, and `scripts/parse_communication_rubric.py`
 imports it through `llm_bootstrap` rather than keeping a copy
-(`test_parser_uses_domain_functions` pins that). The browser mirrors the
+(`test_parser_uses_domain_functions` pins that). A section keeps the author's
+spelling ("OSCE Skills"); names differing only in case are one section, under the
+first spelling. The browser mirrors the
 rules in [lib/rubricEditor.js](src/lib/rubricEditor.js) so the form can say
 what is wrong before the round trip; the server stays the gate.
 
@@ -3528,8 +3722,8 @@ marker's input to a run.
 - `OrmDatabase.unit_of_work()` joins repository operations in the current task into one transaction. Participating repositories must use `transaction()` and flush rather than calling `commit()` themselves. Child tasks do not inherit the transaction. Upload initiation, assembly transitions, final upload/session/job/video persistence, and expiry state changes use this boundary; heavy file assembly stays outside it.
 - Lock order is database transaction before the queue's enqueue lock. Upload mutations lock the session before its upload row on PostgreSQL; SQLite uses `BEGIN IMMEDIATE`. Dispatch assembly/processing only after commit.
 - `GET /api/sessions` defaults to 200 rows, with bounded `limit` and opaque `cursor`, ordered by `(created_at DESC, id DESC)`. `rootsOnly` serves dashboard pages; `parentSessionId` independently pages the open recording's child assessments. Internal recovery still uses the unbounded service projection. Page cache keys include filters and cursor and retain session change-feed invalidation.
-- **List filters and bulk actions.** `GET /api/sessions` also takes `q` (case-insensitive name substring, trimmed, at most 100 chars, LIKE wildcards escaped; a scan, folding only ASCII case on SQLite), repeatable `status` (any of), `createdBy` (`me` or a user id, on the indexed `created_by`) and `workflow` (`standard` also matches a session with none recorded). They are parsed once into `SessionListFilter` ([domain/session_filters.py](fastapi_backend/app/domain/session_filters.py)); bad values are 422, and the page-cache key includes the whole normalised filter. `POST /api/sessions/bulk` `{action, sessionIds (1-100, unique), options?}` answers 200 `{results: [{sessionId, ok, status, error?, code?}], summary}`: items run sequentially in request order, each behind `ensure_may_mutate` (the route has no `{session_id}`, so `test_session_routes_are_guarded.py` allowlists it) and the same service call as the single route; one failure never stops the rest (a clip ticked beside its recording that the recording's delete already removed reports `ok` with `note: "Deleted with its recording."`). Per-item status/message come from `core/error_mapping.classify_error`, which `api/errors.http_error` also wraps. Actions are the `BULK_SESSION_ACTIONS` registry in [session_bulk_service.py](fastapi_backend/app/services/session_bulk_service.py) (`BulkAction(handler, charges_budget, options_model)`); `rerun` spends the expensive-operation budget once per request, after validation (`charge_expensive_operation`, the same helper `require_expensive_operation` uses), and gives the unit back when no item was admitted; `delete` spends none. `rescore` (options `{branches}`, the single route's body; `RescoreRequest`) is charged the same way and reports a refused item with its `RescoreCode` in `code` (`in_flight`, `no_transcript`, `not_rescorable`) instead of the generic status code; the bar's **Re-score** opens `RescoreDialog` in bulk mode. A bulk **Export** (any marker, up to `MAX_EXPORT_SESSIONS` finished sessions) is the Analytics export request (`requestCriteriaExport`), and `test/dashboardServerContract.test.mjs` pins the list-filter, bulk-answer and export parameters against the server's limits.
+- **List filters and bulk actions.** `GET /api/sessions` also takes `q` (case-insensitive name substring, trimmed, at most 100 chars, LIKE wildcards escaped; a scan of `sessions.name_key`, so the term is folded by Python like a name and accented or non-Latin text matches on every database), repeatable `status` (any of), `createdBy` (`me` or a user id, on the indexed `created_by`) and `workflow` (`standard` also matches a session with none recorded). They are parsed once into `SessionListFilter` ([domain/session_filters.py](fastapi_backend/app/domain/session_filters.py)); bad values are 422, and the page-cache key includes the whole normalised filter. `POST /api/sessions/bulk` `{action, sessionIds (1-100, unique), options?}` answers 200 `{results: [{sessionId, ok, status, error?, code?}], summary}`: items run sequentially in request order, each behind `ensure_may_mutate` (the route has no `{session_id}`, so `test_session_routes_are_guarded.py` allowlists it) and the same service call as the single route; one failure never stops the rest (a clip ticked beside its recording that the recording's delete already removed reports `ok` with `note: "Deleted with its recording."`). Per-item status/message come from `core/error_mapping.classify_error`, which `api/errors.http_error` also wraps. Actions are the `BULK_SESSION_ACTIONS` registry in [session_bulk_service.py](fastapi_backend/app/services/session_bulk_service.py) (`BulkAction(handler, charges_budget, options_model)`); `rerun` spends the expensive-operation budget once per request, after validation (`charge_expensive_operation`, the same helper `require_expensive_operation` uses), and gives the unit back when no item was admitted; `delete` spends none. `rescore` (options `{branches}`, the single route's body; `RescoreRequest`) is charged the same way and reports a refused item with its `RescoreCode` in `code` (`in_flight`, `no_transcript`, `not_rescorable`) instead of the generic status code; the bar's **Re-score** opens `RescoreDialog` in bulk mode. A bulk **Export** (any marker, up to `MAX_EXPORT_SESSIONS` finished sessions) is the Analytics export request (`requestCriteriaExport`), and `test/dashboardServerContract.test.mjs` pins the list-filter, bulk-answer and export parameters against the server's limits.
 - Targeted verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_upload_records.py tests/test_session_pagination.py tests/test_session_maintenance.py tests/test_routes.py tests/test_alembic_migrations.py`; frontend pagination: `node --test test/sessionPages.test.mjs`.
 - Resource admission: `require_expensive_operation` shares one per-account hourly budget across upload initiation and session/clip/job compute entry points. **The budget is spent by admitted work, not by attempts.** The dependency takes the unit before the handler runs (so concurrent requests cannot overspend it) and refunds it when the handler raises — a 409 for a session already in flight, an upload over the concurrent cap, an invalid body, a 500 — because a refused request did no work. Two answers succeed without queuing anything and refund it themselves: a "Run selected" batch whose every clip was refused, and a recrop of a clip never cut (`job: null`). An assessment answered with the clip's child already in flight still spends its unit; the browser never sends one (a running clip is not selectable). Every route declares it as `EXPENSIVE_OPERATION` (function scope: the refund lands before the client reads the refusal). `POST /api/uploads/initiate` declares `UPLOAD_ADMISSION` instead: the same charge and refund, or one unit of the caller's batch allowance when `X-Upload-Batch` is sent (see **Many recordings**). It used to be charged at the door, so ten clicks on a busy session's Re-run locked the account out of every expensive action for an hour. Upload service admission locks the account and counts persisted active uploads in the creation transaction; retryable failed uploads retain a slot until abort/expiry, and assembly consumes capacity even after transfer expiry. Migration `0013` indexes the admission query. Verify with `uv run --no-sync pytest fastapi_backend/tests/test_resource_admission.py fastapi_backend/tests/test_expensive_budget_refunds.py fastapi_backend/tests/test_auth_security.py` and `node --test test/streamTicket.test.mjs`.
 - Bearer credentials belong only in Authorization headers. Media/SSE use short-lived tickets; failed minting must never add a bearer query parameter. Query strings can still contain ticket credentials, so logs are not credential-free. A `<video>` on a `/media/` URL keeps the ticket it was given, so the workspace resolves its source once per source, never per render ([lib/useTicketedMediaSource.js](src/lib/useTicketedMediaSource.js)): re-resolving on render used to drop the ticket from the URL once the cached one lapsed (`STREAM_TICKET_TTL_SECONDS`), and a workspace left open for ten minutes lost its video. A range request the server refuses after the ticket lapses reloads the player once with a new ticket and resumes where it was ([lib/mediaReload.js](src/lib/mediaReload.js)); a format failure is never retried.
-- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored footage, meaning its video (`files.video.absolutePath`) with the playable copy and poster and, for a long recording, every clip cut from it (`clips/<id>/`), once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). Runs once at API startup — after job recovery and orphan reconciliation, so a session recovery just requeued or failed is judged by the state boot leaves it in — and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, an upload still arriving (`waiting_for_upload`, `uploading`), a live `clipExport`, a pending `files.video.media`) and in that same write. A clip child's video is one of those clips, so the purge claims each child's `files.video` the same way, and a child in use blocks the whole recording until the next sweep. No child record is left naming a deleted clip, and the child's re-run, media preparation and a re-assessment of its clip are refused like the recording's. `ClipService.assess_clip` re-reads the recording after creating a child, so a purge that lands meanwhile fails that child instead of queuing it. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop, `mark_media_queued` and `POST /api/jobs/{id}/rerun` (`JobRepository.rerun`, with the session row locked in its requeue transaction) all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A purge is complete when `files.video.purgeCompletedAt` is set (children first, the recording last). A claim without it is a candidate again and is finished, never undone. That includes a recording an older build purged without its clips. The clip list keeps its labels and ranges with no file fields. `prepare_session_sources` skips a purged video on both backends (`storage.base.source_is_purged`), so a re-score job neither materialises the deleted object nor writes a path back onto it. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py fastapi_backend/tests/test_video_retention_clips.py`.
+- **Video retention**: `SessionMaintenanceService.run_video_retention_sweep()` deletes a top-level session's stored footage, meaning its video (`files.video.absolutePath`) with the playable copy and poster and, for a long recording, every clip cut from it (`clips/<id>/`), once it is older than `SESSION_VIDEO_RETENTION_DAYS` (default 365; `0` disables), leaving transcript/scores/feedback untouched — see `session_video_retention_days` in `core/config.py` and **Backup and data retention** in [docs/deployment-vm.md](docs/deployment-vm.md). A backup is out of its reach: the Windows nightly backup (`Backup-Osce.ps1`) moves a file that is gone from `storageRoot` into `storage-removed\<date>\` and keeps it, student videos included, up to `backupRetentionDays` longer. It prunes those folders after every mirror run, also one that failed to copy some file; a night that stops before the mirror prunes none. `storageRoot`'s top-level `run/` (the API's lock) is left out. The mirror also holds a copy of a SQLite database inside `storageRoot`, so a restore puts files back first, without `database/`, and the database last (`deploy/windows/README.md`, **Restoring a backup**). Runs once at API startup — after job recovery and orphan reconciliation, so a session recovery just requeued or failed is judged by the state boot leaves it in — and then on a timer (`SESSION_RETENTION_SWEEP_INTERVAL_SECONDS`, default 6h; `AppContainer.startup`, API role only). Candidates come from `SessionRepository.list_video_retention_candidates` (parent-less sessions only — a clip child's `files.video` is its parent's exported clip, never its own to delete); `SessionMaintenanceService.purge_expired_video` is admitted the way a run is: one `SessionService.update` mutator claims the video by writing `files.video.purgedAt`, only when `source_video_in_use` is false (a run in flight, an upload still arriving (`waiting_for_upload`, `uploading`), a live `clipExport`, a pending `files.video.media`) and in that same write. A clip child's video is one of those clips, so the purge claims each child's `files.video` the same way, and a child in use blocks the whole recording until the next sweep. No child record is left naming a deleted clip, and the child's re-run, media preparation and a re-assessment of its clip are refused like the recording's. `ClipService.assess_clip` re-reads the recording after creating a child, so a purge that lands meanwhile fails that child instead of queuing it. It then checks the session's queued/running job rows of any task type (`JobQueueService.has_job_in_progress`, built on H3's `find_in_progress`), which are the authority on a side task the record no longer shows. Only after that does it delete the committed object through `storage.delete_committed_object` (the bucket object on GCS) and the local copy. From the claim on, `_admit`, a clip export's plan, a recrop, `mark_media_queued` and `POST /api/jobs/{id}/rerun` (`JobRepository.rerun`, with the session row locked in its requeue transaction) all refuse the video with 409 (`ensure_source_video_kept`, checked inside their own admission writes), and so does `session_video_path`. A run can therefore never be admitted between the decision and the delete. A claim this call cannot act on (a job is active, the bucket delete failed) is released and retried by the next sweep. A purge is complete when `files.video.purgeCompletedAt` is set (children first, the recording last). A claim without it is a candidate again and is finished, never undone. That includes a recording an older build purged without its clips. The clip list keeps its labels and ranges with no file fields. `prepare_session_sources` skips a purged video on both backends (`storage.base.source_is_purged`), so a re-score job neither materialises the deleted object nor writes a path back onto it. The browser reads `purgedAt` to explain an empty player (`SessionWorkspace.jsx`). Verify with `uv run --no-sync pytest fastapi_backend/tests/test_session_maintenance.py -k retention fastapi_backend/tests/test_video_retention_in_use.py fastapi_backend/tests/test_video_retention_clips.py`.

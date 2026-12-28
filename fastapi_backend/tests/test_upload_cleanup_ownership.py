@@ -328,6 +328,77 @@ def test_gcs_deleted_assembly_of_a_repeated_pdf_discards_its_own_copy(tmp_path, 
     asyncio.run(_run())
 
 
+# --- S12a: a repeated PDF leaves one object, the shared one -----------------
+
+
+def test_gcs_repeated_uploads_of_one_pdf_keep_one_object(tmp_path, monkeypatch) -> None:
+    async def _run() -> None:
+        container, bucket = _gcs_container(tmp_path, monkeypatch)
+        await _init_gcs(container)
+        service = container.async_uploads
+        refs = []
+        for _ in range(3):
+            upload_id, session_id, _keys = await _upload_directly(container, bucket)
+            await service.complete(upload_id, CompleteUploadRequest())
+            session = await _until_settled(container, session_id)
+            await service._background_tasks.drain()
+            refs.append(session["files"]["caseStudy"]["storageRef"]["key"])
+
+        assert len(set(refs)) == 1
+        assert [key for key in bucket.objects if key.endswith(".pdf")] == [refs[0]]
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_gcs_a_repeated_pdf_whose_commit_fails_keeps_its_copy_for_the_retry(tmp_path, monkeypatch) -> None:
+    async def _run() -> None:
+        container, bucket = _gcs_container(tmp_path, monkeypatch)
+        await _init_gcs(container)
+        service = container.async_uploads
+        first_id, first_session, first_keys = await _upload_directly(container, bucket)
+        await service.complete(first_id, CompleteUploadRequest())
+        await _until_settled(container, first_session)
+
+        upload, keys = await _fail_gcs_commit_after_registration(container, bucket, monkeypatch)
+        await service._background_tasks.drain()
+        assert keys["caseStudy"] in bucket.objects, "nothing points at the shared one yet"
+
+        await service.complete(str(upload["id"]), CompleteUploadRequest())
+        session = await _until_settled(container, str(upload["sessionId"]))
+        await service._background_tasks.drain()
+
+        assert session["status"] == "uploaded", session.get("error")
+        assert session["files"]["caseStudy"]["storageRef"]["key"] == first_keys["caseStudy"]
+        assert [key for key in bucket.objects if key.endswith(".pdf")] == [first_keys["caseStudy"]]
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_gcs_a_retry_that_finds_its_own_registration_keeps_the_object(tmp_path, monkeypatch) -> None:
+    """The first attempt registered this very object, so the retry is told the
+    PDF already exists: the "duplicate" is the registered one."""
+
+    async def _run() -> None:
+        container, bucket = _gcs_container(tmp_path, monkeypatch)
+        await _init_gcs(container)
+        service = container.async_uploads
+        upload, keys = await _fail_gcs_commit_after_registration(container, bucket, monkeypatch)
+        await service._background_tasks.drain()
+
+        await service.complete(str(upload["id"]), CompleteUploadRequest())
+        session = await _until_settled(container, str(upload["sessionId"]))
+        await service._background_tasks.drain()
+
+        assert session["files"]["caseStudy"]["rubricDeduplicated"] is True
+        assert session["files"]["caseStudy"]["storageRef"]["key"] == keys["caseStudy"]
+        assert keys["caseStudy"] in bucket.objects
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
 # --- Deleting before the commit: the delete discards the upload itself ------
 
 

@@ -11,8 +11,10 @@ asked. Three general rules and one list keep that true:
 * a single word that carries one whole part of a hyphenated or multi-word term
   ("follows" in "follow-up") is that part, inflected, not the term;
 * a rewrite never repeats the word beside it ("follow-up up");
-* ``COMMON_WORDS`` in medicine_names.py lists the ordinary words a seeded term
-  would swallow whole ("constant" -> "decongestant").
+* ``COMMON_WORDS`` in medicine_names.py lists the plain words a seeded term would
+  swallow whole ("constant" -> "decongestant"), protected in every window, and
+  ``ORDINARY_WORDS`` in ordinary_words.py the plain words that only together
+  sound like a term.
 
 ``tests/data/common_english_words.txt`` is every word of three or more letters
 the repository's own prose used at least three times: a sweep of ordinary
@@ -24,6 +26,8 @@ from pathlib import Path
 
 import pytest
 
+from app.pipeline.medicine_names import COMMON_WORDS
+from app.pipeline.ordinary_words import is_ordinary_word
 from app.pipeline.transcript_correction import correct_segments
 from app.repositories.corpus_repository import SEED_CORPORA
 
@@ -73,6 +77,21 @@ def test_no_seeded_corpus_rewrites_a_common_english_word(corpus: tuple[str, list
         text, _ = corrected(word, terms)
         if text != word:
             rewritten.append(f"{word}->{text}")
+    assert rewritten == []
+
+
+@pytest.mark.parametrize("corpus", SEED_CORPORA, ids=[name for name, _ in SEED_CORPORA])
+def test_no_seeded_corpus_rewrites_common_words_said_together(corpus: tuple[str, list[str]]) -> None:
+    """Every window of two words and more, not only single ones: common words
+    strung between function words, and each protected word between neighbours."""
+    _, terms = corpus
+    common = [word for word in COMMON_WORDS_FILE.read_text(encoding="utf-8").split() if is_ordinary_word(word)]
+    function_words = "the is of a to and in it for i have my was you this on no with do your".split()
+    said = [
+        f"{function_words[i % 20]} {word} {function_words[i // 20 % 20]}"
+        for i, word in enumerate(sorted(COMMON_WORDS) * 4 + common[::2])
+    ]
+    rewritten = [f"{text}->{after}" for text in said if (after := corrected(text, terms)[0]) != text]
     assert rewritten == []
 
 

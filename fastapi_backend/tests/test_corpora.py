@@ -133,7 +133,7 @@ def test_clip_child_session_inherits_parent_corpus(tmp_path: Path) -> None:
         async def write(self, session: dict) -> None:
             self.sessions[str(session["id"])] = copy.deepcopy(session)
 
-        async def create_named(self, session: dict) -> None:
+        async def create_named(self, session: dict, **_) -> None:
             await self.write(session)
 
         def public_session(self, session: dict) -> dict:

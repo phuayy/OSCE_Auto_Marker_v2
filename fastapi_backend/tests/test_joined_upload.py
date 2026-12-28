@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -26,6 +27,7 @@ from app.domain.users import UserRole, UserStatus
 from app.schemas.uploads import CompleteUploadRequest, InitiateUploadRequest
 from app.services.container import create_container
 from tests.fixtures.local_upload import PDF, committed_files, settled, stub_ffprobe
+from tests.test_gcs_upload_lifecycle import _gcs_container
 from tests.test_routes import build_test_client
 from tests.test_session_maintenance import _init, _settings, _settings_with_retention
 
@@ -127,14 +129,76 @@ def test_one_video_is_unchanged(tmp_path) -> None:
     asyncio.run(_run())
 
 
-def test_parts_that_would_share_a_stored_name_are_refused(tmp_path) -> None:
+SAME_STORED_NAMES = [
+    ("GX01.MP4", "GX01.MP4", "gx01.mp4"),  # two memory cards; one name on Windows
+    ("Station 1.mp4", "Station-1.mp4", "Station (1).mp4"),
+    ("学生一.mp4", "学生二.mp4", "é.mp4"),  # nothing survives sanitising
+    ("a" * 72 + "-1.mp4", "a" * 72 + "-2.mp4", "a" * 72 + "-3.mp4"),
+]
+
+
+@pytest.mark.parametrize("names", SAME_STORED_NAMES, ids=["case", "punctuation", "non-ascii", "long"])
+def test_parts_whose_names_would_collide_are_each_kept(tmp_path, names) -> None:
     async def _run() -> None:
         container = await _container(tmp_path)
-        with pytest.raises(AppError, match="same file name") as refused:
-            await container.async_uploads.initiate(
-                InitiateUploadRequest(files=[_video("GX01.MP4"), _video("gx01.mp4"), CASE])
-            )
-        assert refused.value.status_code == 400
+        upload_id, session_id = await _joined_upload(container, names=names)
+        await container.async_uploads.complete(upload_id, CompleteUploadRequest())
+        session = await settled(container, session_id)
+
+        parts = session["files"]["videoParts"]
+        # Each recording kept its own bytes, in order, and its own name.
+        assert [Path(p["storageRef"]["localPath"]).read_bytes() for p in parts] == PARTS
+        assert [p["originalName"] for p in parts] == list(names)
+        assert len({p["storageRef"]["key"].casefold() for p in parts}) == 3
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_gcs_parts_whose_names_would_collide_are_each_kept(tmp_path, monkeypatch) -> None:
+    async def _run() -> None:
+        container, bucket = _gcs_container(tmp_path, monkeypatch)
+        await _init(container)
+
+        async def no_dispatch(_job):
+            return None
+
+        container.jobs.start_job = no_dispatch
+        initiated = await container.async_uploads.initiate(
+            InitiateUploadRequest(files=[*(_video("GX01.MP4", len(body)) for body in PARTS), CASE])
+        )
+        for plan, body in zip(initiated["fileUploads"], [*PARTS, PDF]):
+            assert bucket.receive_direct_upload(plan["key"], body, plan["mimeType"])
+        await container.async_uploads.complete(initiated["uploadId"], CompleteUploadRequest())
+        session = await settled(container, initiated["session"]["id"])
+
+        assert session["status"] == "queued", session.get("error")
+        refs = [p["storageRef"] for p in session["files"]["videoParts"]]
+        assert [bucket.objects[ref["key"]].data for ref in refs] == PARTS
+        assert [Path(ref["localPath"]).read_bytes() for ref in refs] == PARTS
+        await container.shutdown()
+
+    asyncio.run(_run())
+
+
+def test_an_upload_reserved_under_plain_part_names_still_completes(tmp_path) -> None:
+    """Keys are minted once, at initiate: a transfer that straddles the update
+    keeps the ones its record holds."""
+
+    async def _run() -> None:
+        container = await _container(tmp_path)
+        upload_id, session_id = await _joined_upload(container)
+        upload = await container.async_uploads.repository.read(upload_id)
+        for record in upload["files"][:3]:
+            record["key"] = f"sessions/{session_id}/source/video/{record['safeName']}"
+        await container.async_uploads.repository.write(upload)
+
+        await container.async_uploads.complete(upload_id, CompleteUploadRequest())
+        session = await settled(container, session_id)
+        parts = session["files"]["videoParts"]
+        assert [Path(p["storageRef"]["localPath"]).name for p in parts] == ["part1.mp4", "part2.mp4", "part3.mp4"]
+        await container.session_maintenance.delete_session(session_id)
+        assert [p.name for p in committed_files(container)] == ["case.pdf"]
         await container.shutdown()
 
     asyncio.run(_run())

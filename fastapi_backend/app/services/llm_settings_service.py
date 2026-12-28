@@ -415,8 +415,8 @@ class LLMSettingsService:
             )
         elif panel.adjudicator is not None:
             reasons.append(
-                f"Adjudicator {panel.adjudicator.key} has no API key configured here; "
-                f"disputed criteria fall to the '{panel.tie_break}' tie-break."
+                f"Adjudicator {panel.adjudicator.key} has no API key configured here, so the panel decides disputed "
+                f"criteria by the markers' majority, or on a tie by the '{panel.tie_break}' tie-break."
             )
 
         return MarkingPlan(

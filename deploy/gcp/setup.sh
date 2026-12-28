@@ -9,6 +9,7 @@
 #   * a GPU VM (L4, with a T4 fallback where the zone and quota allow) that
 #     installs the app on first boot, serves it over HTTPS with its own
 #     certificate, and switches itself off when idle;
+#   * a daily backup (snapshot) of that VM's disk;
 #   * a static IP and an HTTPS name for it (your own domain, or a free
 #     <ip>.sslip.io name that needs no DNS);
 #   * the start gate on Cloud Run, with a service account that can only start
@@ -183,7 +184,9 @@ global_gpu_quota() {
 zones_with() {  # zones_with ACCEL → zones in $REGION offering it
   # The filter sees `zone` as its full URL (https://…/zones/<zone>), so the
   # pattern is anchored on "/zones/", not on the start of the value.
-  gc compute accelerator-types list --filter="name=$1 AND zone~/zones/$REGION-" \
+  # The list asks every zone there is: one far away that does not answer is no
+  # reason to stop, and one here that does not answer is no zone to choose.
+  CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=true gc compute accelerator-types list --filter="name=$1 AND zone~/zones/$REGION-" \
     --format='value(zone.basename())' 2>/dev/null | sort -u
 }
 
@@ -523,7 +526,44 @@ ensure_vm() {
     create_vm
     VM_STARTED=1
   fi
+  ensure_backups
   config_save
+}
+
+# A daily snapshot of every disk the VM has. The schedule belongs to the disk,
+# not to the VM, which is off most of the time. Nothing here stops a setup: the
+# marker works without backups, and the next run tries again.
+ensure_backups() {
+  local disk disks attached
+  if gc compute resource-policies describe "$OSCE_SNAPSHOT_SCHEDULE" --region "$REGION" >/dev/null 2>&1; then
+    gc compute resource-policies update snapshot-schedule "$OSCE_SNAPSHOT_SCHEDULE" --region "$REGION" \
+      --max-retention-days "$OSCE_SNAPSHOT_DAYS" >/dev/null ||
+      warn "Could not set the backups' retention to $OSCE_SNAPSHOT_DAYS days (message above)."
+  # Stored in the VM's own region: the default is a multi-region, which costs
+  # more and takes students' videos out of the region that was chosen for them.
+  elif ! gc compute resource-policies create snapshot-schedule "$OSCE_SNAPSHOT_SCHEDULE" --region "$REGION" \
+      --description "Daily backup of the OSCE marker disk" \
+      --daily-schedule --start-time "$OSCE_SNAPSHOT_TIME" --max-retention-days "$OSCE_SNAPSHOT_DAYS" \
+      --on-source-disk-delete apply-retention-policy --storage-location "$REGION" \
+      --snapshot-labels "$OSCE_SNAPSHOT_LABEL" >/dev/null; then
+    warn "Could not create the daily backup schedule (message above). The marker may have NO backups; run setup again to retry."
+    return 0
+  fi
+  if ! disks="$(gc compute instances describe "$INSTANCE" --zone "$ZONE" --flatten=disks \
+      --format='value(disks.source.basename())')" || [[ -z "$disks" ]]; then
+    warn "Could not read the VM's disks. The marker may have NO backups; run setup again to retry."
+    return 0
+  fi
+  for disk in $disks; do
+    attached="$(gc compute disks describe "$disk" --zone "$ZONE" --flatten=resourcePolicies \
+      --format='value(resourcePolicies.basename())' 2>/dev/null || true)"
+    if ! grep -qx "$OSCE_SNAPSHOT_SCHEDULE" <<<"$attached" &&
+        ! gc compute disks add-resource-policies "$disk" --zone "$ZONE" --resource-policies "$OSCE_SNAPSHOT_SCHEDULE" >/dev/null; then
+      warn "Could not turn on daily backups for disk $disk (message above). Run setup again to retry."
+      continue
+    fi
+    ok "Disk $disk is backed up daily; each new backup is kept $OSCE_SNAPSHOT_DAYS days (earlier ones keep the days they were made with)"
+  done
 }
 
 # The VM reports its install to the guest attribute osce/install. A report is
@@ -608,7 +648,7 @@ GATE_MACHINE_PROFILES: "$MACHINE_PROFILES"
 EOF
   gc run deploy "$OSCE_GATE_SERVICE" --source "$HERE/gate" --region "$REGION" \
     --service-account "$(sa_email "$OSCE_GATE_SA")" \
-    --allow-unauthenticated --min-instances 0 --max-instances 2 \
+    --allow-unauthenticated --min-instances 0 --max-instances 1 \
     --env-vars-file "$envfile" \
     --set-secrets "GATE_SESSION_SECRET=$OSCE_SECRET_GATE:latest" >/dev/null
   rm -f "$envfile"
@@ -660,8 +700,8 @@ ${_B}${_G}All set.${_N}
        shows a link to copy and send yourself.
     3. Change the admin password from the Account page.
 
-  The machine switches itself off after ${IDLE_MINUTES} idle minutes; $switch_on. While it is off you pay only for its disk and its fixed
-  address (roughly US\$25-30 a month together; see deploy/gcp/QUICKSTART.md).
+  The machine switches itself off after ${IDLE_MINUTES} idle minutes; $switch_on. While it is off you pay only for its disk, the disk's daily
+  backups and its fixed address (roughly US\$30-40 a month together; see deploy/gcp/QUICKSTART.md).
 
   Update to newer code later:   git pull && bash deploy/gcp/setup.sh --update
   Remove everything:            bash deploy/gcp/teardown.sh

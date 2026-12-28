@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, Query, status
 
 from app.api.dependencies import get_container, require_admin
@@ -119,7 +121,7 @@ async def test_webhook(
         subscription,
         NotificationType.WEBHOOK_TEST.value,
         {
-            "id": f"test-{webhook_id}",
+            "id": str(uuid4()),
             "sessionId": None,
             "title": "Test event",
             "body": "This is a test event from the OSCE AI Marker.",

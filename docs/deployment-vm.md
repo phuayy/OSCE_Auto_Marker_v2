@@ -160,7 +160,13 @@ case-study PDFs, transcripts, score JSON — everything a session's payload
 points at by `absolutePath`). Restoring one without the other breaks artifact
 reads: a database from before a video was deleted, replayed against a
 storage tree from after, points at a file that is no longer there, and vice
-versa. Snapshot both at the same time, on the same schedule.
+versa. Snapshot both at the same time, on the same schedule. To restore, stop
+the app, put the files back first and the database last: with SQLite the copy
+of `STORAGE_ROOT` contains a database of its own
+(`database/*.sqlite3`, `-wal`, `-shm`), which must not land on the one you
+restore. Leave that folder out of the copy
+([deploy/windows/README.md](../deploy/windows/README.md), "Restoring a backup",
+has the commands for Windows).
 
 - **SQLite** (the single-marker default): the file lives at
   `STORAGE_ROOT/database/*.sqlite3`. It is written in WAL mode, so a plain
@@ -172,6 +178,30 @@ versa. Snapshot both at the same time, on the same schedule.
   up any other Postgres database — `pg_dump` for a logical snapshot,
   `pg_basebackup` / your provider's automated snapshots for a physical one.
   Nothing here is OSCE-AI-Marker-specific.
+  `scripts/backup_database.py --restore <dump> --confirm` puts a dump back all or
+  nothing: exit 0, or exit 2 with the database as it was. Give this app a
+  database of its own, owned by its role: the restore first drops **every table in
+  the app's schema**, another application's included, with the views and foreign
+  keys (in any schema) that use them, and only what is in the dump comes back. Grants are not restored;
+  repeat any `GRANT` you made to another role, such as a read-only reporting one.
+- **When that restore is refused for something that is not the app's** (`must be
+  owner of extension …`, `must be owner of table …`: an extension a superuser
+  installed, another owner's table in another schema), or because the app lives in
+  a schema other than `public` (`permission denied for database …`: its role does
+  not own the database; `cannot drop schema …`: something that is not in the dump
+  was added there), the live data is untouched. Restore by hand into a new, empty
+  database instead:
+
+  ```bash
+  createdb --owner=<app role> osce_restored        # as a superuser
+  pg_restore --no-owner --no-privileges --dbname=postgresql://<app role>@<host>/osce_restored <dump>
+  ```
+
+  For an app in a schema of its own, also run `ALTER ROLE <app role> IN DATABASE
+  osce_restored SET search_path = <schema>` as a superuser.
+  An error that names only that extension or table can be ignored; any other
+  cannot. Then point `APP_DATABASE_URL` at the new database and run
+  `npm run db:check` before starting the app.
 - **`STORAGE_ROOT`**: a filesystem backup (`rsync`, a snapshotting volume) on
   `STORAGE_BACKEND=local`. On `STORAGE_BACKEND=gcs` the bytes live in the
   bucket, not on this VM — back up the bucket with GCS's own tools (object
@@ -200,7 +230,10 @@ the only decision an operator makes is the window (or turning it off for a
 deployment with its own, longer-lived policy). A request to erase a session
 entirely — video, transcript, scores, everything — is `DELETE
 /api/sessions/{id}` (see **Session storage lifecycle contracts** in
-[CLAUDE.md](../CLAUDE.md)), not this sweep.
+[CLAUDE.md](../CLAUDE.md)), not this sweep. Neither reaches a backup: the
+Windows nightly backup keeps a deleted file for up to `backupRetentionDays`
+more ([deploy/windows/README.md](../deploy/windows/README.md), "Files deleted
+from storage").
 
 ## Two things to know
 

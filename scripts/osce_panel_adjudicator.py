@@ -48,11 +48,12 @@ from content_marking import (
     compute_scoring_summary,
     enforce_expected_resolutions_array,
     marker_letter,
+    placeholders_decide_verdict,
     to_repo_relative,
     validate_adjudication_output,
     validate_feedback_output,
 )
-from case_study_rubric import load_case_study_rubric, rubric_source_anchor
+from case_study_rubric import CaseStudyRubric, load_case_study_rubric, rubric_source_anchor
 from env_loader import load_env_file
 from llm_bootstrap import (
     MIN_PANEL_MARKERS,
@@ -76,6 +77,7 @@ from scorer_checkpoint import (
     read_checkpoint,
     write_checkpoint,
 )
+from rubric_section import cut_score_warning
 from scorer_env_allowlist import LLM_SCORER_ENV_ALLOWLIST
 from scorer_inputs import InputError, optional_directory, required_file, run_main, session_id_from
 
@@ -141,7 +143,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # --- inputs ------------------------------------------------------------------
 
 
-def load_rubric_criteria(case_study_path: Path, cache_dir: Path | None = None) -> list[dict[str, Any]]:
+def load_rubric(case_study_path: Path, cache_dir: Path | None = None) -> CaseStudyRubric:
     """The same extraction the markers ran, so the sheets align to it.
 
     Literally the same: both go through ``case_study_rubric``, so when the
@@ -152,7 +154,7 @@ def load_rubric_criteria(case_study_path: Path, cache_dir: Path | None = None) -
     this run may use. Running another one (possibly on a different model) would
     produce a different criteria list than the sheets were marked against.
     """
-    return load_case_study_rubric(case_study_path, cache_dir=cache_dir, allow_llm_fallback=False).criteria
+    return load_case_study_rubric(case_study_path, cache_dir=cache_dir, allow_llm_fallback=False)
 
 
 def marker_rubric_extraction(payloads: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -190,17 +192,24 @@ def load_marker_sheet(
         raise ValueError(f"Marker sheet {path} is not readable JSON: {error}") from error
     if not isinstance(payload, dict):
         raise ValueError(f"Marker sheet {path} is not a JSON object.")
-    raw_labels = [
-        str(item.get("label") or "")
+    raw_criteria = [
+        item
         for item in (payload.get("criteria") if isinstance(payload.get("criteria"), list) else [])
         if isinstance(item, dict)
     ]
-    reconciliation.check_sheet_labels(path.stem, [str(item["label"]) for item in rubric_criteria], raw_labels)
+    reconciliation.check_sheet_labels(
+        path.stem,
+        [str(item["label"]) for item in rubric_criteria],
+        [str(item.get("label") or "") for item in raw_criteria],
+    )
     # Only what would have stopped the marker writing the sheet refuses it
     # here: a leftover the marker recorded as a warning (an unanswered
     # non-critical criterion, feedback the quote heuristic dislikes) is part
     # of a sheet the marker legitimately wrote.
-    check = check_output(payload, rubric_criteria)
+    # A placeholder goes back in as the missing answer it stands for, so the
+    # validator judges it, and flags it, as it did for the marker.
+    answers = [{**item, "value": None} if item.get("placeholder") else item for item in raw_criteria]
+    check = check_output({**payload, "criteria": answers}, rubric_criteria)
     if check.fatal:
         raise ValueError(f"Marker sheet {path} fails validation: " + "; ".join(check.fatal[:5]))
     normalised = check.payload
@@ -227,6 +236,8 @@ class CallOutcome:
     repair_attempts: int = 0
     issues: list[str] = field(default_factory=list)
     raw_content: str = ""
+    # The replies before it: a repaired result may still rest on one of them.
+    earlier_raw_content: list[str] = field(default_factory=list)
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -237,6 +248,8 @@ class CallOutcome:
             "provider_id": self.provider_id,
             "repair_attempts": self.repair_attempts,
             "issues": list(self.issues),
+            "raw_content": self.raw_content,
+            "earlier_raw_content": list(self.earlier_raw_content),
         }
 
 
@@ -248,12 +261,19 @@ def build_dispute_requests(
 ) -> list[dict[str, Any]]:
     """What the adjudicator is shown per dispute, with marker order shuffled.
 
+    Only the markers that answered hold a position; one that gave no usable
+    verdict has none to show.
+
     ``order`` records which sheet each lettered position came from, so the
     reply's ``sided_with`` letter can be mapped back to a marker.
     """
     requests: list[dict[str, Any]] = []
     for criterion in disputes:
-        order = reconciliation.shuffled_order(f"{session_id}:{criterion.index}", len(sheets))
+        order = [
+            position
+            for position in reconciliation.shuffled_order(f"{session_id}:{criterion.index}", len(sheets))
+            if criterion.votes[position].answered
+        ]
         positions: list[dict[str, Any]] = []
         for letter_index, sheet_position in enumerate(order):
             vote = criterion.votes[sheet_position]
@@ -275,7 +295,7 @@ def build_dispute_requests(
                 "index": criterion.index + 1,
                 "label": criterion.label,
                 "is_critical": criterion.is_critical,
-                "order": list(order),
+                "order": order,
                 "positions": positions,
             }
         )
@@ -299,11 +319,14 @@ def _completion_with_repairs(
     """One call plus up to ``MAX_REPAIR_ATTEMPTS`` structured re-prompts.
 
     ``validate`` maps a parsed payload to ``(result, issues)``; the loop stops
-    at the first reply with no issues. Each reply is checkpointed under
-    ``checkpoint_key`` so a crash between calls resumes from the last reply
-    rather than paying for it again.
+    at the first reply with no issues. A later reply replaces only the parts of
+    the result it answers usably, so a repair can never lose what an earlier
+    reply settled. Every reply is checkpointed under ``checkpoint_key``, so a
+    crash between calls resumes with all of them rather than paying again.
     """
     outcome = CallOutcome(called=True)
+    earlier: list[str] = []
+    result: dict[Any, Any] = {}
     saved = checkpoint_state.get(checkpoint_key) if isinstance(checkpoint_state.get(checkpoint_key), dict) else None
 
     def remember(message: Any, attempts: int) -> None:
@@ -312,14 +335,24 @@ def _completion_with_repairs(
             "model": getattr(message, "model", ""),
             "provider_id": getattr(message, "provider_id", ""),
             "repair_attempts": attempts,
+            "earlier": earlier,
         }
         write_checkpoint(checkpoint_path, checkpoint_context, checkpoint_state)
+
+    def judge(content: str) -> list[str]:
+        payload, parse_error = safe_extract_payload(content)
+        usable, found = validate(payload)
+        result.update(usable)
+        return [parse_error, *found] if parse_error else found
 
     if saved and saved.get("content"):
         last_message: Any = CheckpointMessage(
             str(saved["content"]), model=str(saved.get("model") or ""), provider_id=str(saved.get("provider_id") or "")
         )
         repair_attempts = int(saved.get("repair_attempts") or 0)
+        earlier = [str(content) for content in saved.get("earlier") or []]
+        for content in earlier:
+            judge(content)
     else:
         try:
             last_message = complete_scoring(
@@ -336,10 +369,7 @@ def _completion_with_repairs(
         repair_attempts = 0
         remember(last_message, repair_attempts)
 
-    payload, parse_error = safe_extract_payload(last_message.content or "")
-    result, issues = validate(payload)
-    if parse_error:
-        issues = [parse_error, *issues]
+    issues = judge(last_message.content or "")
 
     while issues and repair_attempts < MAX_REPAIR_ATTEMPTS:
         repair_attempts += 1
@@ -357,18 +387,17 @@ def _completion_with_repairs(
             issues.append(f"Repair attempt {repair_attempts} failed: {error}")
             print(f"[osce_panel_adjudicator] {label} repair attempt {repair_attempts} aborted: {error}", file=sys.stderr)
             break
+        earlier.append(last_message.content or "")
         last_message = next_message
         remember(last_message, repair_attempts)
-        payload, parse_error = safe_extract_payload(last_message.content or "")
-        result, issues = validate(payload)
-        if parse_error:
-            issues = [parse_error, *issues]
+        issues = judge(last_message.content or "")
 
     outcome.model = getattr(last_message, "model", "") or ""
     outcome.provider_id = getattr(last_message, "provider_id", "") or ""
     outcome.repair_attempts = repair_attempts
     outcome.issues = list(issues)
     outcome.raw_content = last_message.content or ""
+    outcome.earlier_raw_content = earlier
     outcome.ok = not issues
     return result, issues, outcome
 
@@ -467,7 +496,10 @@ def merge_feedback(
         ]
         result, _issues, outcome = _completion_with_repairs(
             router,
-            build_feedback_merge_messages(session_id, final_criteria, blocks),
+            # A criterion no marker answered has no verdict to coach on.
+            build_feedback_merge_messages(
+                session_id, [item for item in final_criteria if not item.get("placeholder")], blocks
+            ),
             label="panel-feedback",
             expected_items=None,
             criteria_validator=lambda _content, _expected: None,
@@ -516,7 +548,10 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
     routing_summary = describe_routing(router) if router is not None else "(no adjudicator)"
     print(f"[osce_panel_adjudicator] adjudicator routing: {routing_summary}", file=sys.stderr)
 
-    rubric_criteria = load_rubric_criteria(case_study_path, optional_directory(args.rubric_cache))
+    rubric = load_rubric(case_study_path, optional_directory(args.rubric_cache))
+    rubric_criteria = rubric.criteria
+    cut_score = cut_score_warning(rubric.rubric_section_text, len(rubric_criteria))
+    printed_rule = [cut_score] if cut_score else []
     transcript = load_transcript(transcript_path)
     loaded = [load_marker_sheet(path, rubric_criteria) for path in marker_paths]
     sheets = [sheet for sheet, _payload in loaded]
@@ -563,11 +598,31 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
         checkpoint_state=checkpoint_state,
     )
     final_criteria = reconciliation.build_final_criteria(aligned, resolutions)
+    # The panel's verdict would rest on a criterion nobody answered. Every sheet
+    # loaded above passed that same rule on its own, as in single mode, so one of
+    # them stands, as a degraded panel, instead of failing the run: never one the
+    # panel overruled on a critical criterion while another was right on them all.
+    lone_marker: reconciliation.MarkerSheet | None = None
+    right_on_critical: list[reconciliation.MarkerSheet] = []
+    if placeholders_decide_verdict(final_criteria):
+        right_on_critical = [
+            sheet
+            for sheet in sheets
+            if all(
+                vote.value == item["value"]
+                for vote, item in zip(sheet.criteria, final_criteria, strict=True)
+                if item["is_critical"]
+            )
+        ]
+        lone_marker = min(
+            right_on_critical or sheets,
+            key=lambda sheet: len(reconciliation.contradicted_verdicts(sheet, final_criteria)),
+        )
     feedback, feedback_outcome, feedback_source = merge_feedback(
-        router,
+        None if lone_marker else router,
         session_id,
         final_criteria,
-        sheets,
+        [lone_marker] if lone_marker else sheets,
         checkpoint_path=checkpoint_path,
         checkpoint_context=checkpoint_context,
         checkpoint_state=checkpoint_state,
@@ -578,13 +633,24 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
     settled_all = all(
         resolution.resolution == reconciliation.RESOLUTION_ADJUDICATED for resolution in resolutions.values()
     )
-    warnings = list(args.warning)
+    unsettled: list[str] = []
     if not settled_all:
-        warnings.append(
-            "The adjudicator did not settle every disputed criterion; the remainder went "
-            f"to the markers' majority, or on a tie to the '{tie_break}' tie-break."
+        who, what = (
+            ("The adjudicator did not settle every disputed criterion", "the remainder")
+            if adjudication.called
+            else ("No adjudicator was available", "the disputed criteria")
+        )
+        unsettled.append(
+            # A one-marker sheet shows none of the verdicts the panel settled.
+            (
+                f"{who}; the panel's verdicts on {what} came from the markers' majority, "
+                f"or on a tie from the '{tie_break}' tie-break."
+                if lone_marker
+                else f"{who}; {what} went to the markers' majority, or on a tie to the '{tie_break}' tie-break."
+            )
             + (f" ({adjudication.error})" if adjudication.error else "")
         )
+    warnings = [*args.warning, *printed_rule, *reconciliation.unanswered_warnings(aligned, sheets), *unsettled]
     if feedback_source != "merged":
         warnings.append(f"Coaching feedback is one marker's ({feedback_source}); it could not be merged.")
 
@@ -637,6 +703,35 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
     if warnings:
         final_sheet["warnings"] = warnings
     final_sheet["scoring_summary"] = compute_scoring_summary(final_criteria)
+    if lone_marker:
+        blanks = ", ".join(f"criterion {item.index + 1} ({item.label!r})" for item in aligned if not item.cast)
+        final_sheet = reconciliation.degraded_panel_sheet(
+            json.loads(marker_paths[sheets.index(lone_marker)].read_text(encoding="utf-8")),
+            lone_marker,
+            reason=(
+                f"No marker gave a usable answer for {blanks}, and that alone would decide pass or fail. "
+                f"This is one marker's own sheet ({lone_marker.key}). "
+                + (
+                    "No other marker's sheet is closer to the panel's verdicts."
+                    if not any(item["is_critical"] for item in final_criteria)
+                    else "It agrees with the panel on every critical criterion, and no other sheet that does is "
+                    "closer to the panel's other verdicts."
+                    if right_on_critical
+                    else "No marker's sheet agrees with the panel on every critical criterion, and none is closer "
+                    "to the panel's verdicts overall."
+                )
+            ),
+            tie_break=tie_break,
+            warnings=[
+                *reconciliation.one_marker_sheet_notes(lone_marker, sheets, final_criteria),
+                *args.warning,
+                *printed_rule,
+                *unsettled,
+            ],
+        )
+        final_sheet["panel"]["adjudicator"].update(
+            called=adjudication.called, provider_id=adjudication.provider_id, model=adjudication.model
+        )
 
     record = {
         "schema": ADJUDICATION_RECORD_SCHEMA,
@@ -649,8 +744,8 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
             {**request, "index": request["index"] - 1}  # back to the sheet's 0-based index
             for request in requests
         ],
-        "adjudication": {**adjudication.describe(), "raw_content": adjudication.raw_content},
-        "feedback": {**feedback_outcome.describe(), "source": feedback_source, "raw_content": feedback_outcome.raw_content},
+        "adjudication": adjudication.describe(),
+        "feedback": {**feedback_outcome.describe(), "source": feedback_source},
         "resolutions": [
             {
                 "index": resolution.index,
@@ -668,7 +763,10 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
     write_text_atomic(adjudication_path, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
     output_json = json.dumps(final_sheet, indent=2, ensure_ascii=False)
     write_text_atomic(output_path, output_json + "\n")
-    checkpoint_path.unlink(missing_ok=True)
+    if not lone_marker:
+        # A degraded sheet is refreshed each time the step runs, over the same
+        # marker sheets: the saved replies keep that from being paid for again.
+        checkpoint_path.unlink(missing_ok=True)
     print(f"Saved: {output_path}", file=sys.stderr)
     print(output_json)
     return 0

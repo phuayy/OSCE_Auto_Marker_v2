@@ -28,15 +28,11 @@ import gzip
 import re
 from typing import Any
 
-# Phrases speech models emit over silence, music or crosstalk. Whisper's come
-# from subtitle-scraped training data (YouTube outros, subtitle-house credits);
-# the rest are degenerate short outputs. Matched against the whole
-# normalized segment only — "thank you for coming in today" is real speech and
-# must survive.
-FILLER_PHRASES: frozenset[str] = frozenset(
+# Filler nobody says in a station: subtitle credits and sound labels from the
+# material a model was trained on, so the phrase alone is enough to drop the
+# segment.
+SUBTITLE_PHRASES: frozenset[str] = frozenset(
     {
-        "thank you",
-        "thank you very much",
         "thank you for watching",
         "thanks for watching",
         "thank you so much for watching",
@@ -44,8 +40,31 @@ FILLER_PHRASES: frozenset[str] = frozenset(
         "please subscribe to my channel",
         "subscribe to my channel",
         "like and subscribe",
-        "see you next time",
         "see you in the next video",
+        # Stored in normalize_phrase() form: "Amara.org" loses its dot.
+        "subtitles by the amara org community",
+        "amara org",
+        "www amara org",
+        "subtitles by",
+        "transcription by castingwords",
+        "copyright",
+        "all rights reserved",
+        "no speech",
+        "applause",
+        "background noise",
+    }
+)
+
+# Phrases speech models emit over silence, music or crosstalk. Whisper's come
+# from subtitle-scraped training data (YouTube outros, subtitle-house credits);
+# the rest are degenerate short outputs. Matched against the whole
+# normalized segment only — "thank you for coming in today" is real speech and
+# must survive.
+FILLER_PHRASES: frozenset[str] = SUBTITLE_PHRASES | frozenset(
+    {
+        "thank you",
+        "thank you very much",
+        "see you next time",
         "bye",
         "bye bye",
         "goodbye",
@@ -56,19 +75,8 @@ FILLER_PHRASES: frozenset[str] = frozenset(
         "hmm",
         "uh",
         "um",
-        # Stored in normalize_phrase() form: "Amara.org" loses its dot.
-        "subtitles by the amara org community",
-        "amara org",
-        "www amara org",
-        "subtitles by",
-        "transcription by castingwords",
-        "copyright",
-        "all rights reserved",
         "music",
-        "applause",
         "silence",
-        "background noise",
-        "no speech",
     }
 )
 
@@ -81,6 +89,11 @@ DEFAULT_MAX_NGRAM_REPEATS = 2
 # Longer phrases than this are not degenerate repetition, they are a speaker
 # repeating themselves for emphasis.
 _MAX_NGRAM_WORDS = 6
+# A person says "no" four or five times, not eight. A two-word phrase repeated
+# this often compresses past the ratio anyway; a single word does not until
+# about twenty.
+_LOOP_REPEATS = 8
+_BRACKETED = re.compile(r"[\[(*].*[\])*]")
 
 
 def normalize_phrase(text: str) -> str:
@@ -171,6 +184,20 @@ def _inspect(
     }
 
 
+def _is_speech_too(record: dict[str, Any]) -> bool:
+    """Whether a flag rests only on what real speakers also say: "Thank you.",
+    "Goodbye.", or "No, no, no, that is fine". Dropping one deletes evidence, so
+    it takes a signal a speaker does not give: low decoder confidence, a long
+    loop, a subtitle phrase, or the brackets of a sound label ("[Music]")."""
+    text = record["text"]
+    phrase = normalize_phrase(text)
+    if phrase in SUBTITLE_PHRASES or (phrase in FILLER_PHRASES and _BRACKETED.fullmatch(text)):
+        return False
+    if record["metrics"]["ngramRepeats"] >= _LOOP_REPEATS:
+        return False
+    return set(record["reasons"]) <= {"filler_phrase", "repeated_ngram"}
+
+
 def screen_segments(
     segments: list[dict[str, Any]],
     *,
@@ -183,7 +210,8 @@ def screen_segments(
 
     Flagged segments are annotated in place with a ``hallucination`` block, so
     a transcript read on its own still explains itself. With ``drop`` they are
-    also removed from the returned list — except when every segment is flagged,
+    also removed from the returned list, unless the flag rests only on something
+    people do say (``_is_speech_too``) — and except when every segment is flagged,
     which is a broken screen rather than a fully hallucinated encounter: the run
     then keeps all segments and each record says so. Segment ids are never
     renumbered, so ``corrections`` entries stay resolvable across a drop.
@@ -201,10 +229,12 @@ def screen_segments(
         return list(segments), []
 
     drop_all = drop and len(flagged_indexes) == len(segments)
-    dropping = drop and not drop_all
+    dropped: set[int] = set()
     for position, index in enumerate(flagged_indexes):
         record = flags[position]
-        record["action"] = "dropped" if dropping else "flagged"
+        if drop and not drop_all and not _is_speech_too(record):
+            dropped.add(index)
+        record["action"] = "dropped" if index in dropped else "flagged"
         if drop_all:
             record["retained"] = "every_segment_flagged"
         segments[index]["hallucination"] = {
@@ -213,7 +243,4 @@ def screen_segments(
             "action": record["action"],
         }
 
-    if not dropping:
-        return list(segments), flags
-    dropped = set(flagged_indexes)
     return [segment for index, segment in enumerate(segments) if index not in dropped], flags

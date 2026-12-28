@@ -40,7 +40,7 @@ import { formatScore } from '@/lib/scoreDisplay';
 import { useScoreDisplay } from '@/lib/useScoreDisplay';
 import { downloadBlob, rowsToCsv, toSafeDownloadName } from '@/lib/download';
 import { contentCriteriaState, feedbackCsvRows } from '@/lib/scoreSheet';
-import { panelCsvColumns, panelReport } from '@/lib/panelReport';
+import { panelCsvColumns, panelCsvRows, panelReport } from '@/lib/panelReport';
 import {
   buildCommunicationCriteria,
   buildCommunicationSummary,
@@ -75,6 +75,8 @@ import {
 import LongVideoSummaryCharts from '@/LongVideoSummaryCharts.jsx';
 import { PanelMarkingSummary, PanelVotes } from '@/PanelMarkingSummary.jsx';
 import { describeRubricExtraction } from '@/lib/rubricExtraction';
+import { describeSheetWarnings } from '@/lib/sheetWarnings';
+import SheetWarningsNote from '@/workspace/SheetWarningsNote.jsx';
 import { sheetRubricVersionLabel } from '@/lib/rubricVersions';
 import CommunicationScoresTab from '@/workspace/CommunicationScoresTab.jsx';
 import ManualTimelineEditor from '@/workspace/ManualTimelineEditor.jsx';
@@ -569,18 +571,8 @@ export default function SessionWorkspace({
         contentRows.push(['No content rubric criteria were returned.', '', '', '', '']);
       }
 
-      if (contentPanel) {
-        contentRows.push(
-          [],
-          ['Panel'],
-          ['Markers', contentPanel.markers.map((marker) => `${marker.initial}: ${marker.label}`).join(' / ')],
-          ['Adjudicator', contentPanel.adjudicator.label || 'none'],
-          ['Agreement', contentPanel.agreementLabel || ''],
-          ['Degraded', contentPanel.degraded ? contentPanel.degraded.reason : 'No'],
-        );
-      }
-
       contentRows.push(
+        ...panelCsvRows(contentPanel),
         [],
         ['Keep / Start / Stop Feedback'],
         ['Type', 'Notes'],
@@ -1156,6 +1148,9 @@ export default function SessionWorkspace({
                           </div>
                         ) : null}
 
+                        {/* A panel's are in its own summary below. */}
+                        {contentPanel ? null : <SheetWarningsNote notes={describeSheetWarnings(scoreReport)} />}
+
                         {!scoringSummary && session?.status === SessionStatus.COMPLETED && !aiCriteria.length ? (
                           <div className="rounded-xl border border-amber-200 bg-gradient-to-br from-amber-50 to-white p-4 text-sm leading-relaxed text-amber-950 shadow-sm">
                             <p className="font-semibold text-amber-900">No rubric JSON attached to this session.</p>
@@ -1281,6 +1276,7 @@ export default function SessionWorkspace({
                       sessionStatus={session?.status || null}
                       onSeek={seekToSeconds}
                       extractionNotice={describeRubricExtraction(communicationPayload?.rubric_extraction)}
+                      warnings={describeSheetWarnings(communicationPayload, { placeholder: 'None' })}
                       rubricVersionLabel={sheetRubricVersionLabel(communicationPayload)}
                     />
                   </TabsContent>

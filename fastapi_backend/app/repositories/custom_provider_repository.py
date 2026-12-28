@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from sqlalchemy import delete, select
 
+from app.core.utils import utc_iso
 from app.database.models import CustomProviderRecord, utc_now
 from app.database.orm import OrmDatabase
 from app.llm.custom import CustomProviderSpec
+from app.repositories.upsert import insert_for
 
 
 class CustomProviderRepository:
@@ -37,35 +39,21 @@ class CustomProviderRepository:
         merging would make "clear this field" impossible to express — a header
         the operator deleted would survive every subsequent save.
         """
+        now = utc_now()
+        definition = {
+            "label": spec.label,
+            "vendor": spec.vendor,
+            "description": spec.description,
+            "base_url": spec.base_url,
+            "api_format": spec.api_format,
+            "config_json": spec.to_storage(),
+            "enabled": spec.enabled,
+            "updated_at": now,
+            "updated_by": updated_by,
+        }
+        stmt = insert_for(self.database, CustomProviderRecord).values(id=spec.id, created_at=now, **definition)
         async with self.database.transaction() as db:
-            record = await db.get(CustomProviderRecord, spec.id)
-            now = utc_now()
-            if record is None:
-                db.add(
-                    CustomProviderRecord(
-                        id=spec.id,
-                        label=spec.label,
-                        vendor=spec.vendor,
-                        description=spec.description,
-                        base_url=spec.base_url,
-                        api_format=spec.api_format,
-                        config_json=spec.to_storage(),
-                        enabled=spec.enabled,
-                        created_at=now,
-                        updated_at=now,
-                        updated_by=updated_by,
-                    )
-                )
-                return
-            record.label = spec.label
-            record.vendor = spec.vendor
-            record.description = spec.description
-            record.base_url = spec.base_url
-            record.api_format = spec.api_format
-            record.config_json = spec.to_storage()
-            record.enabled = spec.enabled
-            record.updated_at = now
-            record.updated_by = updated_by
+            await db.execute(stmt.on_conflict_do_update(index_elements=["id"], set_=definition))
 
     async def delete(self, provider_id: str) -> bool:
         async with self.database.transaction() as db:
@@ -92,8 +80,8 @@ class CustomProviderRepository:
                 "baseUrl": record.base_url,
                 "apiFormat": record.api_format,
                 "enabled": record.enabled,
-                "createdAt": record.created_at.isoformat() if record.created_at else "",
-                "updatedAt": record.updated_at.isoformat() if record.updated_at else "",
+                "createdAt": utc_iso(record.created_at) if record.created_at else "",
+                "updatedAt": utc_iso(record.updated_at) if record.updated_at else "",
                 "updatedBy": record.updated_by or "",
             }
         )

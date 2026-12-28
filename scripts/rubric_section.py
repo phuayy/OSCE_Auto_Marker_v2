@@ -7,6 +7,7 @@ subprocess (``nvidia_osce_assessor.py``) and by unit tests under any interpreter
 from __future__ import annotations
 
 import re
+from fractions import Fraction
 
 # "PART 1." / "Part 2:" opening a heading in a combined marking guide.
 _PART_PREFIX = r"part\s*\d+\s*[.:)\-\u2013]"
@@ -122,6 +123,79 @@ def affirmed_flags(text: str, flag: re.Pattern[str], start: int = 0, end: int | 
         if _NEGATION_BEFORE_FLAG_RE.search(text, max(start, match.start() - _NEGATION_LOOKBEHIND_CHARS), match.start())
         is None
     ]
+
+
+# "Cut Score: 4/8", "Pass mark: 60%", "TO PASS, STUDENT MUST SCORE >=5 (OUT OF 8 POINTS)".
+_PASS_RULE_RE = re.compile(
+    r"\bcut[ \t-]*(?:off[ \t-]*)?score\b|\bpass(?:ing)?[ \t]*(?:mark|score)\b"
+    r"|\bto[ \t]+pass[ \t]*,?[ \t]+(?:the[ \t]+)?students?[ \t]+must[ \t]+score\b",
+    flags=re.IGNORECASE,
+)
+_RATIO_RE = re.compile(
+    r"(?<![\d/.])(\d{1,3})\s*(?:points?|marks?)?\s*\(?\s*(?:/|(?:out\s+)?of)\s*(\d{1,3})(?!\s*/|[\d.]\d)", flags=re.IGNORECASE
+)
+_PERCENT_RE = re.compile(r"(?<![\d.])(\d{1,3})\s*(?:%|percent\b)", flags=re.IGNORECASE)
+# ": 5", ">= 5 marks", "is at least 5", and no other number on the line.
+_LONE_NUMBER_RE = re.compile(r"[\s:=>\u2265-]*(?:is\s+)?(?:at\s+least\s+)?(\d{1,3})(?![\d./])\D*$", flags=re.IGNORECASE)
+# The communication part's own rule, or a comparison that is not "at least".
+_OTHER_RULE_RE = re.compile(
+    r"communication|\bpart\s*[2-9]|>(?!\s*=)|<|\b(?:more|greater|less|fewer|lower)\s+than\b|\b(?:above|over|below|under)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def cut_score_warning(rubric_section: str, total: int) -> str | None:
+    """What to tell the examiner when the rubric section prints a cut score other
+    than the one every content sheet uses, at least half of its ``total`` criteria.
+
+    ``None`` when they agree, and whenever the printed rule cannot be read for
+    certain: no number, a scale that is not the criteria count, another part's
+    rule, or two rules that differ.
+    """
+    text = str(rubric_section or "")
+    rules = {
+        _printed_cut_score(text[text.rfind("\n", 0, rule.start()) + 1 : rule.start()], text[rule.end() :], total)
+        for rule in _PASS_RULE_RE.finditer(text)
+    }
+    if len(rules) != 1 or None in rules:
+        return None
+    [(printed, needed)] = rules
+    used = (total + 1) // 2
+    if needed == used:
+        return None
+    return (
+        f"The case study prints a cut score of {printed}; this result uses {used} of {total} "
+        "(at least half of the criteria)."
+    )
+
+
+def _printed_cut_score(before: str, after: str, total: int) -> tuple[str, int] | None:
+    """The rule as printed, and how many of ``total`` criteria it asks for."""
+    line, _, rest = after.partition("\n")
+    wrapped = not re.search(r"\d", line) or bool(re.search(r"(?:\bof|\bout|[/(])\s*$", line, flags=re.IGNORECASE))
+    if wrapped:
+        line = f"{line} {rest.lstrip().partition(chr(10))[0]}"
+    if _OTHER_RULE_RE.search(before + line):
+        return None
+    ratios, percents = _RATIO_RE.findall(line), _PERCENT_RE.findall(line)
+    if len(ratios) > 1 or len(percents) > 1:
+        return None
+    asks: list[tuple[str, int]] = []
+    if ratios:
+        marks, scale = map(int, ratios[0])
+        if scale != total:
+            return None
+        asks.append((f"{marks} of {scale}", marks))
+    if percents:
+        share = int(percents[0])
+        asks.append((f"{share}%", -(-Fraction(share * total, 100) // 1)))
+    if not asks and not wrapped:
+        marks = _LONE_NUMBER_RE.match(line)
+        if marks:
+            asks.append((f"{int(marks[1])} of {total}", int(marks[1])))
+    if not asks or len({needed for _, needed in asks}) != 1 or not 0 < asks[0][1] <= total:
+        return None
+    return asks[0]
 
 
 def diagnose_missing_rubric_section(case_study_text: str) -> str:

@@ -12,7 +12,7 @@ predicate.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from app.llm.panel import MarkingMode
@@ -21,6 +21,8 @@ from app.pipeline.marking.fingerprint import sheet_marked_from
 from app.pipeline.marking.reconciliation import (
     MARKING_MODE_PANEL,
     MARKING_MODE_SINGLE,
+    SheetAlignmentError,
+    check_sheet_labels,
     is_tie_break_resolution,
 )
 
@@ -123,6 +125,16 @@ def marker_sheet_needs_refresh(
     return not sheet_marked_from(payload, inputs)
 
 
+def sheet_matches_criteria(payload: Mapping[str, Any], labels: Sequence[str]) -> bool:
+    """Was this marker sheet marked against the criteria the case study has now?
+    The adjudicator asks the same question, and fails the run on a "no"."""
+    try:
+        check_sheet_labels("", labels, [str(item.get("label") or "") for item in payload["criteria"]])
+    except SheetAlignmentError:
+        return False
+    return True
+
+
 def _panel_marker_keys(payload: Mapping[str, Any]) -> set[str]:
     panel = payload.get("panel")
     markers = panel.get("markers") if isinstance(panel, Mapping) else None
@@ -189,6 +201,7 @@ __all__ = [
     "final_sheet_needs_refresh",
     "marker_sheet_needs_refresh",
     "sheet_marking_mode",
+    "sheet_matches_criteria",
     "sheet_matches_marker",
     "sheet_needs_refresh",
 ]

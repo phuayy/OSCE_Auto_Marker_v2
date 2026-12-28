@@ -58,6 +58,7 @@ from app.llm.router import LLMRouter  # noqa: E402
 from app.llm.runtime import (  # noqa: E402
     build_router_from_env,
     request_defaults_from_env,
+    request_timeout_from_env,
 )
 
 __all__ = [
@@ -76,6 +77,7 @@ __all__ = [
     "build_router_from_env",
     "describe_routing",
     "request_defaults_from_env",
+    "request_timeout_from_env",
     "validator_from",
     "create_completion",
     "read_bool_env",

@@ -190,6 +190,28 @@ jobs:
             fastapi_backend/tests/test_health_and_config.py \
             fastapi_backend/tests/test_container_roles.py \
             -q
+      # test_backup_restore_safety.py skips when pg_dump is older than the server.
+      - name: Install the PostgreSQL 17 client
+        run: |
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
+      # Row locks, 36-character ids and name rules that hold on SQLite's single
+      # writer can still fail here. These files run each case on both databases
+      # (BACKENDS in test_last_admin_race.py); a new file that does the same
+      # belongs in this list.
+      - run: |
+          uv run --no-sync python -m pytest \
+            fastapi_backend/tests/test_last_admin_race.py \
+            fastapi_backend/tests/test_account_change_races.py \
+            fastapi_backend/tests/test_webhook_retry_follows_subscription.py \
+            fastapi_backend/tests/test_clip_child_names.py \
+            fastapi_backend/tests/test_job_run_lease.py \
+            fastapi_backend/tests/test_repository_write_races.py \
+            fastapi_backend/tests/test_deleted_session_student.py \
+            fastapi_backend/tests/test_api_timestamps_are_utc.py \
+            fastapi_backend/tests/test_superseded_clips.py \
+            fastapi_backend/tests/test_backup_restore_safety.py \
+            -q
 
   release:
     needs: [frontend, backend, migrations, postgres]

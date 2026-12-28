@@ -47,14 +47,27 @@ export function useNotifications(enabled) {
   // null until the first successful poll — everything already in the DB at
   // page load goes to the feed/badge without popping a toast.
   const knownIdsRef = useRef(null);
+  // This sign-in's polls, null while signed out: how many were sent, how many
+  // are still out, and the number up to which an answer is too old to show.
+  const pollsRef = useRef(null);
+  // Mark-reads not answered yet, whoever was signed in when they were sent.
+  const marksOutRef = useRef(0);
 
   // Returns true when the backend answered (even 401/500), false when it is
   // unreachable — the poll loop backs off on false.
   const refresh = useCallback(async () => {
+    const polls = pollsRef.current;
+    if (!polls) return true;
+    polls.sent += 1;
+    polls.out += 1;
+    const number = polls.sent;
     try {
       const body = await apiJson('/api/notifications', {
         fallbackMessage: 'Failed to load notifications.',
       });
+      if (polls !== pollsRef.current || number <= polls.stale) return true;
+      polls.stale = number;
+      setHasLoaded(true);
       const list = Array.isArray(body.notifications) ? body.notifications : [];
       setItems(list);
       setUnreadCount(Number(body.unreadCount) || 0);
@@ -76,15 +89,19 @@ export function useNotifications(enabled) {
     } finally {
       // A failed first poll ends the wait too: the backoff loop retries on
       // its own, and the connection badge — not the feed — is what says the
-      // backend is unreachable.
-      setHasLoaded(true);
+      // backend is unreachable. Not while another answer is on its way: a
+      // second poll, or the re-read that follows a mark-read.
+      polls.out -= 1;
+      if (polls === pollsRef.current && polls.out === 0 && marksOutRef.current === 0) setHasLoaded(true);
     }
   }, []);
 
   useEffect(() => {
     if (!enabled) {
       // Logged out (or session expired): stop polling and reset so the next
-      // login seeds fresh — no stale items, no toast replay.
+      // login seeds fresh — no stale items, no toast replay — and drop whatever
+      // is still in flight, which would be shown to whoever signs in next.
+      pollsRef.current = null;
       setItems([]);
       setUnreadCount(0);
       setToast(null);
@@ -92,6 +109,7 @@ export function useNotifications(enabled) {
       knownIdsRef.current = null;
       return undefined;
     }
+    pollsRef.current = { sent: 0, out: 0, stale: 0 };
     let cancelled = false;
     let timerId;
     let delay = SAFETY_POLL_INTERVAL_MS;
@@ -163,25 +181,36 @@ export function useNotifications(enabled) {
     if (!incoming.read) setToast(incoming);
   });
 
-  const dismiss = useCallback(async (id) => {
+  // The optimistic change is the caller's; this sends it, and the last one out
+  // re-reads the feed, which also restores server truth after a refusal. That
+  // includes one sent before a sign-out: the same account may be back.
+  const markRead = useCallback(
+    async (path) => {
+      marksOutRef.current += 1;
+      // A poll sent before this still says unread.
+      if (pollsRef.current) pollsRef.current.stale = pollsRef.current.sent;
+      try {
+        // Marking what is already read again changes nothing, so a lost
+        // response is safe to send again.
+        await apiJson(path, { method: 'POST', idempotent: true });
+      } catch {
+        // The re-read below says what the server kept.
+      }
+      marksOutRef.current -= 1;
+      if (marksOutRef.current === 0) refresh();
+    },
+    [refresh],
+  );
+
+  const dismiss = useCallback((id) => {
     // Optimistic: badge and list update immediately, server call follows.
     setToast((current) => (current && current.id === id ? null : current));
     setItems((previous) => previous.map((item) => (item.id === id ? { ...item, read: true } : item)));
     setUnreadCount((count) => Math.max(0, count - 1));
-    try {
-      const body = await apiJson(`/api/notifications/${id}/read`, {
-        method: 'POST',
-        // Marking the same row read twice is the same row read; a lost
-        // response is safe to send again.
-        idempotent: true,
-      });
-      setUnreadCount(Number(body.unreadCount) || 0);
-    } catch {
-      // Row stays optimistically read; the next poll restores server truth.
-    }
-  }, []);
+    return markRead(`/api/notifications/${id}/read`);
+  }, [markRead]);
 
-  const dismissAll = useCallback(async () => {
+  const dismissAll = useCallback(() => {
     // Optimistic, like `dismiss`: every row reads as dismissed and the badge
     // clears before the server answers. One request marks the whole set — a
     // loop over `dismiss` would announce one change per row and have every open
@@ -189,24 +218,8 @@ export function useNotifications(enabled) {
     setToast(null);
     setItems((previous) => previous.map((item) => (item.read ? item : { ...item, read: true })));
     setUnreadCount(0);
-    try {
-      const body = await apiJson('/api/notifications/read-all', {
-        method: 'POST',
-        // Marking what is already read again changes nothing, so a lost
-        // response is safe to send again.
-        idempotent: true,
-      });
-      // Server truth, not the assumed zero: a notification raised while this
-      // request ran is still unread, and the push that announced it may have
-      // landed before this response did.
-      setUnreadCount(Number(body.unreadCount) || 0);
-    } catch {
-      // A single dismiss that fails leaves one row wrong until the safety
-      // poll; this one leaves the whole badge wrong, so re-read the server
-      // rather than show an empty bell for up to a minute.
-      refresh();
-    }
-  }, [refresh]);
+    return markRead('/api/notifications/read-all');
+  }, [markRead]);
 
   return { items, unreadCount, hasLoaded, toast, dismiss, dismissAll };
 }

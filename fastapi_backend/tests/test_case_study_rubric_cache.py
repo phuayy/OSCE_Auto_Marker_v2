@@ -10,6 +10,7 @@ to a failed run.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -166,16 +167,16 @@ def test_a_marker_that_takes_the_lock_after_the_holder_finished_adopts_its_entry
     cycle — extract, publish, release. The free lock it then takes means
     "finished", so it must adopt the entry rather than extract a second time."""
     cache_dir = tmp_path / "cache"
-    original_acquire = case_study_rubric._acquire_lock
+    original_try_lock = case_study_rubric._try_lock
     raced: list[bool] = []
 
-    def acquire_after_another_marker_finished(lock_path: Path) -> bool:
+    def try_after_another_marker_finished(descriptor: int) -> bool:
         if not raced:
             raced.append(True)
             load_case_study_rubric(case_study, cache_dir=cache_dir)
-        return original_acquire(lock_path)
+        return original_try_lock(descriptor)
 
-    monkeypatch.setattr(case_study_rubric, "_acquire_lock", acquire_after_another_marker_finished)
+    monkeypatch.setattr(case_study_rubric, "_try_lock", try_after_another_marker_finished)
 
     result = load_case_study_rubric(case_study, cache_dir=cache_dir)
 
@@ -183,24 +184,11 @@ def test_a_marker_that_takes_the_lock_after_the_holder_finished_adopts_its_entry
     assert result.source == "cache"
     assert len(result.criteria) == 3
     # The lock taken only to find the entry already there is still released.
-    assert not case_study_rubric.entry_path(cache_dir, result.digest).with_suffix(".lock").exists()
-
-
-def test_a_stale_lock_does_not_block_a_run(case_study: Path, tmp_path: Path, monkeypatch) -> None:
-    """A process killed while holding the lock must not make every later run
-    wait it out — the lock is stolen once it is older than the stale window."""
-    cache_dir = tmp_path / "cache"
-    digest = case_study_rubric.file_digest(case_study)
-    lock_path = case_study_rubric.entry_path(cache_dir, digest).with_suffix(".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path.write_text("", encoding="utf-8")
-
-    monkeypatch.setattr(case_study_rubric, "LOCK_STALE_SECONDS", 0.0)
-    rubric = load_case_study_rubric(case_study, cache_dir=cache_dir)
-
-    assert rubric.source == "extracted"
-    assert case_study_rubric.entry_path(cache_dir, digest).exists()
-    assert not lock_path.exists()
+    lock = case_study_rubric._open_lock(
+        case_study_rubric.entry_path(cache_dir, result.digest).with_suffix(".lock")
+    )
+    assert lock is not None and original_try_lock(lock)
+    os.close(lock)
 
 
 def test_an_unwritable_cache_still_returns_the_rubric(case_study: Path, tmp_path: Path, monkeypatch) -> None:
@@ -210,7 +198,7 @@ def test_an_unwritable_cache_still_returns_the_rubric(case_study: Path, tmp_path
     def refuse(*_args, **_kwargs):
         raise OSError("read-only volume")
 
-    monkeypatch.setattr(case_study_rubric.tempfile, "NamedTemporaryFile", refuse)
+    monkeypatch.setattr(case_study_rubric, "atomic_replace", refuse)
     rubric = load_case_study_rubric(case_study, cache_dir=cache_dir)
 
     assert rubric.source == "extracted"

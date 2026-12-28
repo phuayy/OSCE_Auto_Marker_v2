@@ -19,9 +19,9 @@ import { UPLOAD_PHASE } from './uploadTracking.js';
 
 // The backend picks the transport at initiate: parts relayed through this API
 // on a local deployment, straight at the bucket on a cloud one.
-async function sendFile({ file, plan, onProgress, completedParts, api, transports, concurrency }) {
+async function sendFile({ file, plan, onProgress, completedParts, api, transports, concurrency, signal }) {
   if (plan.strategy === 'gcs_resumable') {
-    return transports.uploadFileToResumableSession(file, plan, onProgress);
+    return transports.uploadFileToResumableSession(file, plan, onProgress, { signal });
   }
   if (plan.strategy !== 'local_multipart') {
     throw new Error(`Unsupported upload strategy: ${plan.strategy || 'unknown'}.`);
@@ -95,7 +95,7 @@ const defaultWait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * until the upload is assembling. The browser can close at any point after
  * the import was accepted: the server finishes on its own.
  */
-async function importFromDrive({ uploadId, sessionId, file, plan, bytesBefore, api, tracker, wait }) {
+async function importFromDrive({ uploadId, sessionId, file, plan, bytesBefore, api, tracker, wait, unfinished }) {
   tracker.note(sessionId, 'Google Drive is sending the video straight to the server.');
   const accessToken = await file.drive.getAccessToken();
   await api.apiJson(`/api/uploads/${uploadId}/files/${plan.fileId}/import`, {
@@ -104,6 +104,8 @@ async function importFromDrive({ uploadId, sessionId, file, plan, bytesBefore, a
     idempotent: true,
     fallbackMessage: 'Could not start the Google Drive import.',
   });
+  // The server's to finish from here, signed in or not.
+  unfinished.reservation = null;
   for (;;) {
     const { upload } = await api.apiJson(`/api/uploads/${uploadId}`, {
       fallbackMessage: 'Could not read the Google Drive import progress.',
@@ -134,8 +136,39 @@ async function importFromDrive({ uploadId, sessionId, file, plan, bytesBefore, a
  *
  * `initiateHeaders` are extra headers for the initiate call only; a batch
  * upload sends `X-Upload-Batch` through it (see lib/batchUpload.js).
+ *
+ * `signal` is the sign-in the upload belongs to (`signInSignal()`): once it
+ * fires nothing more is sent, so no request goes out as the next account. On a
+ * sign-out the unfinished upload is then discarded with the token being signed
+ * out; after an expiry there is none left, and the server's sweep reclaims it.
  */
-export async function submitUpload({
+export async function submitUpload({ api, signal, ...options }) {
+  // `reservation` is the answer to the initiate, awaited or not, until the upload is done with.
+  const unfinished = { reservation: null };
+  const discard = async ({ headers }) => {
+    const uploadId = (await unfinished.reservation)?.uploadId;
+    if (!uploadId) return;
+    await api.apiJson(`/api/uploads/${uploadId}`, { method: 'DELETE', headers, fallbackMessage: 'Could not discard the upload.' });
+  };
+  const onSignInEnded = () => signal.reason.pending?.push(discard(signal.reason).catch(() => {}));
+  signal?.addEventListener('abort', onSignInEnded, { once: true });
+  try {
+    return await runUpload({
+      ...options,
+      api: { apiJson: (url, init) => api.apiJson(url, { signal, ...init }) },
+      signal,
+      unfinished,
+    });
+  } finally {
+    signal?.removeEventListener('abort', onSignInEnded);
+  }
+}
+
+function stopIfAborted(signal) {
+  if (signal?.aborted) throw new ApiError('The request was cancelled.', { kind: ERROR_KIND.ABORT });
+}
+
+async function runUpload({
   request,
   files,
   tracker,
@@ -145,6 +178,8 @@ export async function submitUpload({
   concurrency = DEFAULT_PART_CONCURRENCY,
   initiateHeaders,
   wait = defaultWait,
+  signal,
+  unfinished,
 }) {
   const { videos, caseStudy } = files;
   if (!Array.isArray(videos) || videos.length === 0) {
@@ -158,8 +193,12 @@ export async function submitUpload({
   }
   const [video] = videos;
   const totalBytes = videos.reduce((sum, item) => sum + item.size, 0) + caseStudy.size;
-  const initiateBody = await api.apiJson('/api/uploads/initiate', {
+  stopIfAborted(signal);
+  unfinished.reservation = api.apiJson('/api/uploads/initiate', {
     method: 'POST',
+    // Never cut off: the server reserves the session either way, and only the
+    // answer says what to discard.
+    signal: undefined,
     headers: initiateHeaders,
     fallbackMessage: 'Async upload initiation failed.',
     json: {
@@ -183,6 +222,8 @@ export async function submitUpload({
       ],
     },
   });
+  const initiateBody = await unfinished.reservation;
+  stopIfAborted(signal);
 
   const session = initiateBody.session;
   const sessionId = session?.id;
@@ -215,7 +256,7 @@ export async function submitUpload({
       plan.kind === 'caseStudy' ? 'case study' : videos.length > 1 ? `recording ${position} of ${videos.length}` : 'video';
     tracker.reportProgress(sessionId, bytesFromCompletedFiles + uploadedBytes, label);
   };
-  const shared = { uploadId, sessionId, tracker, api, transports, concurrency, onProgress };
+  const shared = { uploadId, sessionId, tracker, api, transports, concurrency, onProgress, signal };
 
   if (fromDrive) {
     // The case study first: the server completes the upload the moment the
@@ -230,6 +271,7 @@ export async function submitUpload({
       api,
       tracker,
       wait,
+      unfinished,
     });
     tracker.setPhase(sessionId, UPLOAD_PHASE.DONE);
     tracker.forget(sessionId);

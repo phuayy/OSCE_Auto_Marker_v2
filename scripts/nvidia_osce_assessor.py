@@ -53,6 +53,7 @@ from scorer_checkpoint import (
     read_checkpoint,
     write_checkpoint,
 )
+from rubric_section import cut_score_warning
 from scorer_env_allowlist import LLM_SCORER_ENV_ALLOWLIST
 from scorer_inputs import optional_directory, required_file, run_main, session_id_from
 
@@ -360,8 +361,9 @@ def main() -> int:
         # Terminal: the next attempt must call the model, not replay this.
         clear_checkpoint(checkpoint_path)
         raise RuntimeError(diagnostic)
-    if issues:
-        normalized_payload["warnings"] = issues
+    cut_score = cut_score_warning(case_study_rubric.rubric_section_text, len(rubric_criteria))
+    if issues or cut_score:
+        normalized_payload["warnings"] = [*issues, *([cut_score] if cut_score else [])]
 
     normalized_payload["session_id"] = session_id
     normalized_payload["transcript_file"] = to_repo_relative(transcript_path)

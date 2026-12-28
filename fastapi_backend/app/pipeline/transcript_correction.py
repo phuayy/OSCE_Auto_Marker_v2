@@ -27,7 +27,9 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from app.pipeline.medicine_names import fold_word, protected_stem, word_stem
+from app.core.utils import write_text_atomic
+from app.pipeline.medicine_names import fold_word, protected_stem, stated_prefixes, word_stem
+from app.pipeline.ordinary_words import is_ordinary_word
 from app.pipeline.phonetics import phonetic_codes
 
 _EDGE_PUNCTUATION = ".,;:!?…\"'()[]{}"
@@ -44,15 +46,17 @@ _TERM_PART = re.compile(r"[\s\-]+")
 # What may join two words inside one token ("quinine/chloroquine").
 _WORD_JOINERS = re.compile(r"[/\u2013\u2014]+")
 
-# Prefixes that state opposite findings: no window saying one is ever a
-# misrecognition of a term saying the other.
-_OPPOSITE_PREFIXES = (("hypo", "hyper"), ("hyper", "hypo"))
-
 # A window wider than its term, reading this close to it without its first or
 # last word and no more than _EDGE_WORD_GAIN closer with it, has taken in a
 # neighbour.
 _WHOLE_WITHOUT_EDGE_RATIO = 0.9
 _EDGE_WORD_GAIN = 0.02
+
+# How much closer than this the ordinary words of a phrase must read to the part
+# of the term they stand for: "side affects" (0.86) is "side effects", "her
+# attack" (0.75) is not "heart attack". Losing a correction costs less than
+# writing a finding nobody mentioned.
+_ORDINARY_REST_RATIO = 0.75
 
 
 @dataclass(frozen=True)
@@ -103,6 +107,8 @@ class _Term:
     stems: frozenset[str]
     # The term's parts split at spaces and hyphens ("follow", "up"), casefolded.
     parts: tuple[str, ...]
+    # "hypo" or "hyper", when the term says one.
+    prefixes: frozenset[str]
     letters: str
     keys: tuple[str, str]
     # difflib indexes its *second* sequence once (``set_seq2``) and re-scans
@@ -209,6 +215,7 @@ def _prepare_terms(terms: list[Any]) -> list[_Term]:
             casefold_words=frozenset(casefold.split()),
             stems=frozenset(word_stem(fold_word(word)) for word in casefold.split()),
             parts=tuple(part for part in _TERM_PART.split(casefold) if part),
+            prefixes=frozenset(stated_prefixes([text])),
             letters=_letters(text),
             keys=phonetic_codes(text),
         )
@@ -305,7 +312,6 @@ def _another_word(window_letters: str, span: int, term: _Term, policy: Correctio
     """True when the window's shape says it is a different word, not a
     misrecognition of the term, however well it scores.
 
-    * The window says "hypo" where the term says "hyper", or the reverse.
     * The window carries the whole term and more ("influenzae" against
       "influenza"): the speaker said the term inflected, or a longer word. A
       long medicine spelled with one stray final letter ("salbutamole") is
@@ -318,9 +324,6 @@ def _another_word(window_letters: str, span: int, term: _Term, policy: Correctio
     """
     if window_letters == term.letters:
         return False
-    for said, meant in _OPPOSITE_PREFIXES:
-        if said in window_letters and said not in term.letters and meant in term.letters:
-            return True
     if term.letters in window_letters:
         return not _stray_final_letter(window_letters, span, term, policy)
     if window_letters in term.letters and len(window_letters) < policy.relaxed_length:
@@ -330,6 +333,16 @@ def _another_word(window_letters: str, span: int, term: _Term, policy: Correctio
             if any(window_letters == part + ending for ending in _PART_INFLECTIONS):
                 return True
     return False
+
+
+def _misses_the_prefix(cores: list[str], term: _Term) -> bool:
+    """True when the term says "hypo" or "hyper" and the window does not say the
+    same one, or says the other as well. The window has to say it itself: a
+    "thyroidism" after "hyper" is not "hypothyroidism", nor is one after
+    nothing."""
+    if len(term.prefixes) != 1 or _letters("".join(cores)) == term.letters:
+        return False
+    return frozenset(stated_prefixes(cores, any_remainder=True)) != term.prefixes
 
 
 def _stray_final_letter(window_letters: str, span: int, term: _Term, policy: CorrectionPolicy) -> bool:
@@ -357,6 +370,8 @@ def _takes_a_neighbour(cores: list[str], match: _Match, term: _Term, policy: Cor
         return False
     if match.span > len(term.words):
         for shorter in (cores[1:], cores[:-1]):
+            if _misses_the_prefix(shorter, term):
+                continue
             ratio = _ratio_against(term.letters_matcher, _letters("".join(shorter)))
             if ratio >= max(_WHOLE_WITHOUT_EDGE_RATIO, match.ratio - _EDGE_WORD_GAIN):
                 return True
@@ -376,6 +391,43 @@ def _takes_a_neighbour(cores: list[str], match: _Match, term: _Term, policy: Cor
         return False
     rest = SequenceMatcher(None, _letters("".join(said)), _letters("".join(meant)))
     return rest.ratio() < policy.min_phonetic_char_ratio
+
+
+def _says_ordinary_words(cores: list[str], term: _Term, policy: CorrectionPolicy) -> bool:
+    """True when the window reads as plain English rather than as the term.
+
+    * One ordinary word matches the term by itself: "injection" against
+      "infection", said alone or with a neighbour ("an injection").
+    * Every word is ordinary: "my gran had" is not "migraine". A word of the
+      term's own ("side affects") lets the others stand for the rest of it, if
+      they read close to that rest.
+
+    A window with one word nobody says ("para set a mole", "nasal blog") is a
+    misrecognition, and so is one that spells the term letter for letter ("heart
+    burn") or says its "hypo" or "hyper" split in two ("hi per tension").
+    """
+    if len(cores) > 1 and _letters("".join(cores)) == term.letters:
+        return False
+    if term.prefixes and stated_prefixes(cores) != stated_prefixes(cores[1:]):
+        return False
+    if len(cores) > 1:
+        others = [core for core in cores if core.casefold() not in term.casefold_words]
+        if others and all(map(is_ordinary_word, others)):
+            said = {core.casefold() for core in cores}
+            unsaid = "".join(word for word in term.casefold.split() if word not in said)
+            rest = SequenceMatcher(None, _letters("".join(others)), _letters(unsaid))
+            relaxed = policy.relaxed_ratio_delta if len(_letters(unsaid)) >= policy.relaxed_length else 0.0
+            if len(others) == len(cores) or rest.ratio() <= _ORDINARY_REST_RATIO - relaxed:
+                return True
+    for core in cores:
+        letters = _letters(core)
+        if (
+            letters != term.letters
+            and is_ordinary_word(core)
+            and _evaluate(core, letters, 1, term, policy) is not None
+        ):
+            return True
+    return False
 
 
 def _repeats_neighbour(tokens: list[str | None], start: int, span: int, term: _Term) -> bool:
@@ -543,6 +595,8 @@ def _rank_candidates(
                 match = _evaluate(window_text, _letters(window_text), span, term, policy)
                 if (
                     match is None
+                    or _misses_the_prefix(cores, term)
+                    or _says_ordinary_words(cores, term, policy)
                     or _repeats_neighbour(tokens, start, span, term)
                     or _takes_a_neighbour(cores, match, term, policy)
                 ):
@@ -581,7 +635,7 @@ def apply_replacements_to_file(path: Path, corrections: list[dict[str, Any]]) ->
     updated = "\n".join(lines)
     if updated == text:
         return False
-    path.write_text(updated, encoding="utf-8")
+    write_text_atomic(path, updated)
     return True
 
 

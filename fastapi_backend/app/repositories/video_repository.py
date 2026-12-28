@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import timezone
 from typing import Any
 from uuid import uuid4
 
 from sqlalchemy import delete, select
 
+from app.core.utils import utc_iso
 from app.database.models import VideoRecord
 from app.database.orm import OrmDatabase
 
@@ -61,9 +61,6 @@ class VideoRepository:
 
     @staticmethod
     def _to_dict(rec: VideoRecord) -> dict[str, Any]:
-        created = rec.created_at
-        if created is not None and created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
         return {
             "id": rec.id,
             "sessionId": rec.session_id,
@@ -76,5 +73,5 @@ class VideoRepository:
             "absolutePath": rec.absolute_path,
             "publicUrl": rec.public_url,
             "storageRef": rec.storage_ref_json,
-            "createdAt": created.isoformat().replace("+00:00", "Z") if created else None,
+            "createdAt": utc_iso(rec.created_at) if rec.created_at else None,
         }

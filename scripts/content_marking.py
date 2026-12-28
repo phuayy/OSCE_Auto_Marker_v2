@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from rubric_section import affirmed_flags
+from transcript_guard import TRANSCRIPT_GUARD, transcript_block
 from llm_bootstrap import (
     SheetCheck,
     evidence_timestamp_range_issue,
@@ -32,10 +33,10 @@ from llm_bootstrap import (
 ROOT_DIR = Path(__file__).resolve().parents[1]
 
 # Bump on any change to build_system_prompt / build_user_prompt wording.
-PROMPT_VERSION = "content-marking-v3"
+PROMPT_VERSION = "content-marking-v4"
 # Bump on any change to the adjudication or feedback-merge wording. Recorded on
 # a panel's adjudication record, separately from the markers' prompt version.
-ADJUDICATION_PROMPT_VERSION = "content-adjudication-v2"
+ADJUDICATION_PROMPT_VERSION = "content-adjudication-v3"
 
 MAX_CASE_STUDY_CONTEXT_CHARS = 36_000
 MAX_RUBRIC_SECTION_CHARS = 48_000
@@ -287,6 +288,8 @@ def build_system_prompt(rubric_criteria: list[dict[str, Any]]) -> str:
     return f"""
 You are an OSCE assessment model evaluating a doctor/student interaction with an actor-patient.
 
+{TRANSCRIPT_GUARD}
+
 {TRANSCRIPT_RELIABILITY_CONTEXT}
 
 {LENIENCY_POLICY}
@@ -399,9 +402,7 @@ Rubric section from end of case study PDF:
 ---
 
 Transcript content (timestamps included):
----
-{transcript_text}
----
+{transcript_block(transcript_text)}
 """.strip()
 
 
@@ -508,12 +509,13 @@ def check_output(
     and an evidence timestamp the recording never reached (``transcript_end``,
     the transcript's last moment; the timestamp is replaced by the 00:00:00
     placeholder).
+
+    A "No" the validator filled in carries ``"placeholder": True``; a model's
+    own answer never has the key. A panel reads it: that marker has no vote.
     """
     issues: list[str] = []
     fatal: list[str] = []
     defaulted: list[str] = []
-    # Positions in ``normalized_criteria`` the validator filled in itself.
-    defaulted_at: set[int] = set()
 
     criteria = payload.get("criteria")
     if not isinstance(criteria, list) or not criteria:
@@ -556,7 +558,6 @@ def check_output(
                 # Unanswered, ambiguous or no verdict: the issue says so and
                 # drives the repair; the placeholder credits nothing.
                 defaulted.append(label)
-                defaulted_at.add(len(normalized_criteria))
                 if is_critical:
                     fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
             if source_item is None:
@@ -568,6 +569,7 @@ def check_output(
                         "value": "No",
                         "timestamp": "00:00:00",
                         "reason": PLACEHOLDER_REASON,
+                        "placeholder": True,
                     }
                 )
                 continue
@@ -585,6 +587,7 @@ def check_output(
                     "value": normalized_value or "No",
                     "timestamp": checked_timestamp(index, source_item),
                     "reason": reason,
+                    **({"placeholder": True} if normalized_value is None else {}),
                 }
             )
     else:
@@ -602,11 +605,9 @@ def check_output(
             if normalized_value is None:
                 issues.append(f"criteria[{index}] value must be exactly Yes or No.")
                 defaulted.append(label)
-                defaulted_at.add(len(normalized_criteria))
-                normalized_value = "No"
 
             normalized_is_critical = normalize_is_critical(item.get("is_critical"))
-            if normalized_is_critical and len(normalized_criteria) in defaulted_at:
+            if normalized_is_critical and normalized_value is None:
                 fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
 
             reason = str(item.get("reason", "")).strip()
@@ -618,9 +619,10 @@ def check_output(
                 {
                     "label": label,
                     "is_critical": normalized_is_critical,
-                    "value": normalized_value,
+                    "value": normalized_value or "No",
                     "timestamp": checked_timestamp(index, item),
                     "reason": reason,
+                    **({"placeholder": True} if normalized_value is None else {}),
                 }
             )
 
@@ -662,24 +664,19 @@ def check_output(
         ),
         *fatal,
     ]
-    if defaulted_at and not fatal and _placeholders_decide_verdict(normalized_criteria, defaulted_at):
-        fatal.append(
-            f"The {len(defaulted_at)} criteria with no usable answer decide the pass/fail verdict."
-        )
+    if not fatal and placeholders_decide_verdict(normalized_criteria):
+        fatal.append(f"The {len(defaulted)} criteria with no usable answer decide the pass/fail verdict.")
     return SheetCheck(normalized_payload, issues, fatal)
 
 
-def _placeholders_decide_verdict(criteria: list[dict[str, Any]], defaulted_at: set[int]) -> bool:
+def placeholders_decide_verdict(criteria: list[dict[str, Any]]) -> bool:
     """True when the validator's placeholder "No"s are what make the sheet fail.
 
     The placeholder is written as a mark the examiner cannot tell from the
     model's, so it may stand only where it changes nothing that matters: the
     same sheet with every placeholder answered Yes must reach the same verdict.
     """
-    favourable = [
-        {**item, "value": "Yes"} if position in defaulted_at else item
-        for position, item in enumerate(criteria)
-    ]
+    favourable = [{**item, "value": "Yes"} if item.get("placeholder") else item for item in criteria]
     return compute_scoring_summary(criteria)["pass_fail"] != compute_scoring_summary(favourable)["pass_fail"]
 
 
@@ -737,6 +734,8 @@ You are the adjudicating examiner on an OSCE marking panel. Several examiners ma
 same student consultation independently against the same rubric. They agreed on most
 criteria; those are already settled. You decide ONLY the criteria listed in the request,
 where the examiners disagreed.
+
+{TRANSCRIPT_GUARD}
 
 {TRANSCRIPT_RELIABILITY_CONTEXT}
 
@@ -799,11 +798,12 @@ def build_adjudication_user_prompt(session_id: str, disputes: list[dict[str, Any
                     "",
                     f"Examiner {position['letter']} marked: {position['value']} "
                     f"(cited {position.get('timestamp') or 'no timestamp'})",
-                    f"Examiner {position['letter']} reason: {position.get('reason') or '(none given)'}",
+                    f"Examiner {position['letter']} reason:",
+                    transcript_block(position.get("reason") or "(none given)"),
                     f"Transcript around the moment Examiner {position['letter']} cited:",
-                    "---",
-                    evidence or "(no transcript within the window — the cited moment may be wrong)",
-                    "---",
+                    transcript_block(
+                        evidence or "(no transcript within the window — the cited moment may be wrong)"
+                    ),
                 ]
             )
         blocks.append("\n".join(lines))
@@ -837,11 +837,6 @@ def validate_adjudication_output(
     """
     issues: list[str] = []
     expected = {int(item["index"]): item for item in disputes}
-    letters = {
-        str(position["letter"]).upper()
-        for item in disputes
-        for position in (item.get("positions") or [])
-    }
 
     raw = payload.get("resolutions")
     if not isinstance(raw, list) or not raw:
@@ -886,10 +881,14 @@ def validate_adjudication_output(
             if range_issue:
                 issues.append(range_issue)
                 timestamp = "00:00:00"
+        verdicts = {
+            str(position["letter"]).upper(): position.get("value")
+            for position in (expected[index].get("positions") or [])
+        }
+        # Provenance only: a letter that did not give this verdict names nobody,
+        # and is not worth a paid repair.
         sided_raw = str(item.get("sided_with") or "").strip().upper()
-        sided_with = sided_raw if sided_raw in letters else None
-        if sided_raw and sided_with is None and sided_raw.lower() != SIDED_WITH_NEITHER:
-            issues.append(f"resolutions[{index}] sided_with must be an examiner letter or '{SIDED_WITH_NEITHER}'.")
+        sided_with = sided_raw if verdicts.get(sided_raw) == value else None
         confidence: float | None
         try:
             confidence = float(item.get("confidence")) if item.get("confidence") is not None else None
@@ -941,10 +940,12 @@ def enforce_expected_resolutions_array(raw_content: str, expected_len: int | Non
 
 
 def build_feedback_merge_system_prompt() -> str:
-    return """
+    return f"""
 You are the adjudicating examiner on an OSCE marking panel, writing the student's final
 coaching feedback. Several examiners each wrote Keep/Start/Stop notes and a summary. The
 panel has since settled every rubric criterion; the final verdicts are given.
+
+{TRANSCRIPT_GUARD}
 
 Write ONE merged set of notes that:
 - reflects the FINAL verdicts (a criterion the panel awarded is not something to "start"),
@@ -960,14 +961,14 @@ Write ONE merged set of notes that:
 You must return ONLY valid JSON, with no markdown and no additional text.
 
 Required JSON shape:
-{
-  "keep_start_stop": {
+{{
+  "keep_start_stop": {{
     "keep": "1-3 coaching sentences for what the student should continue doing",
     "start": "1-3 coaching sentences for what the student should start doing",
     "stop": "1-3 coaching sentences for what the student should stop doing"
-  },
+  }},
   "overall_summary": "2-4 concise sentences"
-}
+}}
 """.strip()
 
 
@@ -1004,7 +1005,7 @@ Final verdicts:
 {verdict_lines}
 
 Examiners' feedback:
-{body}
+{transcript_block(body)}
 """.strip()
 
 

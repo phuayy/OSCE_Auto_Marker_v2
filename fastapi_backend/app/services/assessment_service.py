@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Sequence
 from contextlib import aclosing
+from datetime import UTC, tzinfo
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -57,7 +58,7 @@ class AssessmentService:
         return await self.repository.list_result_rows()
 
     async def open_results_export(
-        self, export_filter: ResultsExportFilter, layout: ExportLayout
+        self, export_filter: ResultsExportFilter, layout: ExportLayout, zone: tzinfo = UTC
     ) -> AsyncIterator[str]:
         """Start a per-criterion CSV export and hand back its text, streamed.
 
@@ -65,11 +66,12 @@ class AssessmentService:
         refused here — before any byte exists to be sent — because a file that
         stops half way looks finished. What is returned is an unstarted
         generator: the rows are read as the caller consumes it, never held
-        whole. Empty results are a header-only file, not an error.
+        whole. Empty results are a header-only file, not an error. Dates are
+        days in ``zone``.
         """
         await self._refuse_over(MAX_EXPORT_ROWS, export_filter)
-        lines = self._long_lines(export_filter) if layout is ExportLayout.LONG else self._wide_lines(export_filter)
-        return self._chunked(lines)
+        lines = self._long_lines if layout is ExportLayout.LONG else self._wide_lines
+        return self._chunked(lines(export_filter, zone))
 
     async def export_mark_sheet(self, export_filter: ResultsExportFilter) -> bytes:
         """The examiners' mark sheet for the filtered sessions, as ``.xlsx``.
@@ -97,19 +99,19 @@ class AssessmentService:
                 status_code=422,
             )
 
-    async def _long_lines(self, export_filter: ResultsExportFilter) -> AsyncIterator[str]:
+    async def _long_lines(self, export_filter: ResultsExportFilter, zone: tzinfo) -> AsyncIterator[str]:
         yield csv_line(LONG_HEADER)
         async with aclosing(self.repository.stream_criterion_export_rows(export_filter)) as rows:
             async for row in rows:
-                yield csv_line(long_row(row))
+                yield csv_line(long_row(row, zone))
 
-    async def _wide_lines(self, export_filter: ResultsExportFilter) -> AsyncIterator[str]:
+    async def _wide_lines(self, export_filter: ResultsExportFilter, zone: tzinfo) -> AsyncIterator[str]:
         # The header needs every column, and a column can first appear on the
         # last row: so the export reads the rows twice — once to learn the
         # columns, once to write — holding only the column map, never the rows.
         # Both passes run in one read transaction, so a result re-scored or
         # added in between cannot put a row under a column the header lacks.
-        layout = WideLayout()
+        layout = WideLayout(zone)
         async with self.repository.read_snapshot() as snapshot:
             async with aclosing(self._results(export_filter, snapshot)) as groups:
                 async for group in groups:

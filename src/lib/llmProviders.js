@@ -289,7 +289,7 @@ export const MIN_PANEL_MARKERS = 2;
 export const TIE_BREAK_LABELS = lookupTable({
   [TieBreak.LENIENT]: 'Lenient — award the criterion (the rubric’s own rule for borderline evidence)',
   [TieBreak.STRICT]: 'Strict — withhold the criterion',
-  [TieBreak.FIRST_MARKER]: 'First marker — keep what marker 1 said',
+  [TieBreak.FIRST_MARKER]: 'First marker — on a tie, keep what the first marker that answered said',
 });
 
 function targetOf(raw, description) {
@@ -423,7 +423,7 @@ export function panelWarnings({ description, mode, markers, adjudicator }) {
   const adjudicatorProvider = findProvider(description, adjudicator?.providerId);
   if (adjudicatorProvider && !isProviderReady(adjudicatorProvider)) {
     warnings.push(
-      `${adjudicatorProvider.label} has no API key configured on the server, so disputed criteria will fall to the tie-break policy instead of being adjudicated.`,
+      `${adjudicatorProvider.label} has no API key configured on the server, so the panel will decide disputed criteria by the markers’ majority, or on a tie by the tie-break policy.`,
     );
   }
   if (adjudicator?.providerId && chosen.some((target) => targetKey(target) === targetKey(adjudicator))) {

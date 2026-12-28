@@ -2,6 +2,7 @@ import React from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { IndicatorList } from '@/workspace/primitives.jsx';
+import SheetWarningsNote from '@/workspace/SheetWarningsNote.jsx';
 import { formatScore, isRawScoreDisplay } from '@/lib/scoreDisplay';
 import { useScoreDisplay } from '@/lib/useScoreDisplay';
 import { lookupTable } from '@/lib/lookupTable';
@@ -34,6 +35,7 @@ export default function CommunicationScoresTab({
   sessionStatus,
   onSeek,
   extractionNotice = null,
+  warnings = [],
   scale = DEFAULT_SCALE,
   rubricVersionLabel = '',
 }) {
@@ -61,6 +63,7 @@ export default function CommunicationScoresTab({
             {extractionNotice.model || 'an AI model'} because the standard parser could not. Check it against the rubric PDF.
           </div>
         ) : null}
+        <SheetWarningsNote notes={warnings} />
         {summary ? (
           <div
             className={`rounded-xl border p-4 ${
