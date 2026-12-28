@@ -674,9 +674,12 @@ def test_the_export_never_selects_a_payload_column(tmp_path) -> None:
         finally:
             await database.shutdown()
 
-    selects = [sql for sql in asyncio.run(_run()) if sql.lstrip().upper().startswith("SELECT")]
-    assert selects
-    assert all("payload" not in sql.lower() for sql in selects), selects
+    # The clip-list rule reads payloads inside the database; none may be among
+    # the columns any of these queries hands back.
+    exports = [sql for sql in asyncio.run(_run()) if "assessment_results" in sql]
+    assert len(exports) == 5  # each layout counts first; wide reads twice
+    returned = [sql[sql.rindex("SELECT assessment_sessions.id"):].split("FROM", 1)[0] for sql in exports]
+    assert all("payload" not in columns.lower() for columns in returned), returned
 
 
 # ------------------------------------------------------------------------ route

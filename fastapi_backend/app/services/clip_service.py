@@ -37,6 +37,7 @@ from app.domain.sessions import (
     ensure_source_video_kept,
     existing_file,
     find_clip,
+    is_superseded_clip,
     session_clips,
     session_video_path,
 )
@@ -1488,7 +1489,7 @@ class ClipService:
         except FileNotFoundError as error:
             raise AppError("Parent session not found.", status_code=404) from error
         entries = await self.sessions.repository.child_summaries(parent_id)
-        child_sessions = [entry.session for entry in entries]
+        child_sessions = [entry.session for entry in entries if not is_superseded_clip(entry.session, parent_session)]
         clips = session_clips(parent_session)
         clips_by_id = {str(clip.get("id")): clip for clip in clips if isinstance(clip, dict) and clip.get("id")}
         rows = [

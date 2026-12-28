@@ -141,10 +141,13 @@ def test_projection_matches_the_entity_query_and_loads_no_payload(tmp_path) -> N
         assert by_id["standard-1"]["rootSessionName"] == "Asthma run 3 (renamed)"
         assert by_id["orphan-1"]["rootSessionName"] is None
 
-        select_sql = [s for s in statements if s.lstrip().upper().startswith("SELECT")]
+        select_sql = [s for s in statements if "assessment_results" in s]
         assert select_sql, "no SELECT captured"
         for sql in select_sql:
-            assert "payload" not in sql.lower(), sql
+            # The clip-list rule reads payloads inside the database; none may
+            # be among the columns handed back.
+            returned = sql[sql.rindex("SELECT assessment_sessions.id"):].split("FROM", 1)[0]
+            assert "payload" not in returned.lower(), sql
         await database.shutdown()
 
     asyncio.run(_run())

@@ -2577,6 +2577,21 @@ filter names), never in an effect — so no frame is drawn from a selection the
 controls could not show. The results table's Session column names the
 recording; its Student column the scored subject.
 
+**A clip child counts only while its clip is in its recording's clip list.**
+Splitting a recording again gives it new clips and keeps the sessions of the
+old ones, so counting both counted a student twice. `is_superseded_clip` in
+[domain/sessions.py](fastapi_backend/app/domain/sessions.py) is the rule (the
+clip cohort summary reads it) and `AssessmentRepository._is_counted` is the
+same rule in SQL, for the analytics rows, both CSV layouts with their row
+limit, and the mark sheet; it reads the clip lists once per query. A child of a
+deleted recording, a child that names no clip, a re-cropped clip (same id) and
+a standalone session count. So does every child of a recording with no clip
+list: nothing has replaced it. Re-run and Re-detect keep the old list until the
+new split succeeds, so a running or failed one hides nobody; once a new split
+is stored, the recording has no counted marks until its new clips are assessed.
+The old sessions themselves are untouched. `tests/test_superseded_clips.py`
+runs every reader on SQLite and PostgreSQL.
+
 **The marks leave the page three ways: one CSV built in the browser, and a CSV
 and an Excel mark sheet from the server.** "Download
 results (CSV)" is built in the browser from the rows the primary filter keeps
