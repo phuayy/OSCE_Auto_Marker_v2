@@ -14,6 +14,7 @@ import { AlertTriangle, ChevronDown, ChevronUp, FileJson, Users } from 'lucide-r
 
 import { resolveMediaUrl } from '@/auth';
 import { lookupTable } from '@/lib/lookupTable';
+import SheetWarningsNote from '@/workspace/SheetWarningsNote.jsx';
 
 const TONE_CLASSES = lookupTable({
   neutral: 'bg-slate-200 text-slate-700',
@@ -134,12 +135,7 @@ export function PanelMarkingSummary({ report, artifacts = null }) {
         </div>
       ) : null}
 
-      {report.warnings.map((warning) => (
-        <div key={warning} className="mt-2 flex items-start gap-2 text-[11px] text-amber-800">
-          <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-          <span>{warning}</span>
-        </div>
-      ))}
+      <SheetWarningsNote className="mt-3" notes={[...report.warnings, ...report.markerNotes]} />
     </div>
   );
 }

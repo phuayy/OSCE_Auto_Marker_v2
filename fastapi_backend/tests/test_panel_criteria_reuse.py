@@ -242,3 +242,40 @@ def test_a_lone_sheet_needs_no_criteria(tmp_path, monkeypatch) -> None:
     panel.down = {"gemini"}
     assert panel.attempt() == "ok"
     assert panel.calls == []
+
+
+def _restamp(panel: Panel, key: str, version: str, age: float = 0) -> None:
+    path = panel_dir(panel.tmp_path) / f"{key}.json"
+    path.write_text(
+        json.dumps({**json.loads(path.read_text(encoding="utf-8")), "prompt_version": version}), encoding="utf-8"
+    )
+    stamp = path.stat().st_mtime + age
+    os.utime(path, (stamp, stamp))
+
+
+def test_a_half_finished_panel_never_mixes_two_prompt_wordings(tmp_path, monkeypatch) -> None:
+    """An upgrade changed the marking prompt between the two markers' runs."""
+    panel = Panel(tmp_path, monkeypatch, "parsed")
+    _restamp(panel, "nvidia__nemotron", "content-marking-v0")
+    panel.forget("gemini__gemini-pro")
+
+    assert panel.attempt() == "ok"
+    assert sorted(panel.calls) == MARK_BOTH
+
+
+def test_two_wordings_already_on_disk_keep_the_newer_sheet(tmp_path, monkeypatch) -> None:
+    """The earlier attempt stopped before it could mark the older sheet again."""
+    panel = Panel(tmp_path, monkeypatch, "parsed")
+    _restamp(panel, "nvidia__nemotron", "content-marking-v0", age=-60)
+
+    assert panel.attempt() == "ok"
+    assert panel.calls == ["mark-nvidia"]
+
+
+def test_finished_marker_sheets_of_an_older_wording_are_not_marked_again(tmp_path, monkeypatch) -> None:
+    panel = Panel(tmp_path, monkeypatch, "parsed")
+    for key in ("nvidia__nemotron", "gemini__gemini-pro"):
+        _restamp(panel, key, "content-marking-v0")
+
+    assert panel.attempt() == "ok"
+    assert panel.calls == []

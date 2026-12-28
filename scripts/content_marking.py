@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from rubric_section import affirmed_flags
+from transcript_guard import TRANSCRIPT_GUARD, transcript_block
 from llm_bootstrap import (
     SheetCheck,
     evidence_timestamp_range_issue,
@@ -32,10 +33,10 @@ from llm_bootstrap import (
 ROOT_DIR = Path(__file__).resolve().parents[1]
 
 # Bump on any change to build_system_prompt / build_user_prompt wording.
-PROMPT_VERSION = "content-marking-v3"
+PROMPT_VERSION = "content-marking-v4"
 # Bump on any change to the adjudication or feedback-merge wording. Recorded on
 # a panel's adjudication record, separately from the markers' prompt version.
-ADJUDICATION_PROMPT_VERSION = "content-adjudication-v2"
+ADJUDICATION_PROMPT_VERSION = "content-adjudication-v3"
 
 MAX_CASE_STUDY_CONTEXT_CHARS = 36_000
 MAX_RUBRIC_SECTION_CHARS = 48_000
@@ -287,6 +288,8 @@ def build_system_prompt(rubric_criteria: list[dict[str, Any]]) -> str:
     return f"""
 You are an OSCE assessment model evaluating a doctor/student interaction with an actor-patient.
 
+{TRANSCRIPT_GUARD}
+
 {TRANSCRIPT_RELIABILITY_CONTEXT}
 
 {LENIENCY_POLICY}
@@ -399,9 +402,7 @@ Rubric section from end of case study PDF:
 ---
 
 Transcript content (timestamps included):
----
-{transcript_text}
----
+{transcript_block(transcript_text)}
 """.strip()
 
 
@@ -734,6 +735,8 @@ same student consultation independently against the same rubric. They agreed on 
 criteria; those are already settled. You decide ONLY the criteria listed in the request,
 where the examiners disagreed.
 
+{TRANSCRIPT_GUARD}
+
 {TRANSCRIPT_RELIABILITY_CONTEXT}
 
 {LENIENCY_POLICY}
@@ -795,11 +798,12 @@ def build_adjudication_user_prompt(session_id: str, disputes: list[dict[str, Any
                     "",
                     f"Examiner {position['letter']} marked: {position['value']} "
                     f"(cited {position.get('timestamp') or 'no timestamp'})",
-                    f"Examiner {position['letter']} reason: {position.get('reason') or '(none given)'}",
+                    f"Examiner {position['letter']} reason:",
+                    transcript_block(position.get("reason") or "(none given)"),
                     f"Transcript around the moment Examiner {position['letter']} cited:",
-                    "---",
-                    evidence or "(no transcript within the window — the cited moment may be wrong)",
-                    "---",
+                    transcript_block(
+                        evidence or "(no transcript within the window — the cited moment may be wrong)"
+                    ),
                 ]
             )
         blocks.append("\n".join(lines))
@@ -936,10 +940,12 @@ def enforce_expected_resolutions_array(raw_content: str, expected_len: int | Non
 
 
 def build_feedback_merge_system_prompt() -> str:
-    return """
+    return f"""
 You are the adjudicating examiner on an OSCE marking panel, writing the student's final
 coaching feedback. Several examiners each wrote Keep/Start/Stop notes and a summary. The
 panel has since settled every rubric criterion; the final verdicts are given.
+
+{TRANSCRIPT_GUARD}
 
 Write ONE merged set of notes that:
 - reflects the FINAL verdicts (a criterion the panel awarded is not something to "start"),
@@ -955,14 +961,14 @@ Write ONE merged set of notes that:
 You must return ONLY valid JSON, with no markdown and no additional text.
 
 Required JSON shape:
-{
-  "keep_start_stop": {
+{{
+  "keep_start_stop": {{
     "keep": "1-3 coaching sentences for what the student should continue doing",
     "start": "1-3 coaching sentences for what the student should start doing",
     "stop": "1-3 coaching sentences for what the student should stop doing"
-  },
+  }},
   "overall_summary": "2-4 concise sentences"
-}
+}}
 """.strip()
 
 
@@ -999,7 +1005,7 @@ Final verdicts:
 {verdict_lines}
 
 Examiners' feedback:
-{body}
+{transcript_block(body)}
 """.strip()
 
 

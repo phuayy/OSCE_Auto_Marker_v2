@@ -254,12 +254,20 @@ class PanelMarking:
         # A lone sheet is aligned to nothing.
         if on_disk and fresh + len(on_disk) >= MIN_PANEL_MARKERS:
             labels = await self._criteria_labels(session_id, case_study_path, plan)
+        # A panel is marked from one prompt wording, the newest: an upgrade
+        # between two markers' runs leaves an older sheet beside a newer one.
+        newest = [result.payload for result in results.values() if isinstance(result, MarkerOutcome)] or [
+            on_disk[key]
+            for key in sorted(on_disk, key=lambda key: self.marker_output_path(session_id, key).stat().st_mtime_ns)
+        ][-1:]
         stale = []
         for assignment in plan.markers:
             sheet = on_disk.get(assignment.key)
             if sheet is None:
                 continue
-            if labels is not None and not sheet_matches_criteria(sheet, labels):
+            if sheet.get("prompt_version") != newest[0].get("prompt_version") or (
+                labels is not None and not sheet_matches_criteria(sheet, labels)
+            ):
                 stale.append(assignment)
                 continue
             path = self.marker_output_path(session_id, assignment.key)

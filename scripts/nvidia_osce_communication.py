@@ -52,6 +52,7 @@ from llm_bootstrap import (
 )
 from scorer_env_allowlist import NVIDIA_OSCE_COMMUNICATION_ENV_ALLOWLIST
 from scorer_inputs import optional_file, required_file, run_main, session_id_from
+from transcript_guard import TRANSCRIPT_GUARD, transcript_block
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 read_json_transcript_text = partial(read_transcript_text, include_ms=False)
@@ -100,7 +101,7 @@ def rubric_scoring_scale(rubric: dict[str, Any]) -> dict[str, int]:
 # Bump on any change to build_system_prompt / build_user_prompt / build_repair_prompt
 # wording. Stamped on every sheet, same contract as content_marking.PROMPT_VERSION:
 # sheets from different prompt versions are not comparable.
-COMMUNICATION_PROMPT_VERSION = "communication-scoring-v1"
+COMMUNICATION_PROMPT_VERSION = "communication-scoring-v2"
 
 
 # Temperature, top_p and max_tokens come from the shared environment defaults
@@ -381,6 +382,8 @@ the criterion's performance indicators:
 - "Some" -> at least one observable indicator is demonstrated, but fewer than half
 - "None" -> no observable indicator is demonstrated anywhere in the encounter
 
+{TRANSCRIPT_GUARD}
+
 MANDATORY transcript review (complete this BEFORE scoring any criterion):
 - Read the ENTIRE transcript from first line to last line at least once before you assign
   the first score. Do not score from memory, assumptions, or only the opening/closing turns.
@@ -531,9 +534,7 @@ OpenSMILE eGeMAPSv02 features (full functional set, one row per session):
 ---
 
 Transcript content (timestamps included):
----
-{transcript_text}
----
+{transcript_block(transcript_text)}
 """.strip()
 
 

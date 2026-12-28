@@ -75,6 +75,8 @@ import {
 import LongVideoSummaryCharts from '@/LongVideoSummaryCharts.jsx';
 import { PanelMarkingSummary, PanelVotes } from '@/PanelMarkingSummary.jsx';
 import { describeRubricExtraction } from '@/lib/rubricExtraction';
+import { describeSheetWarnings } from '@/lib/sheetWarnings';
+import SheetWarningsNote from '@/workspace/SheetWarningsNote.jsx';
 import { sheetRubricVersionLabel } from '@/lib/rubricVersions';
 import CommunicationScoresTab from '@/workspace/CommunicationScoresTab.jsx';
 import ManualTimelineEditor from '@/workspace/ManualTimelineEditor.jsx';
@@ -1146,6 +1148,9 @@ export default function SessionWorkspace({
                           </div>
                         ) : null}
 
+                        {/* A panel's are in its own summary below. */}
+                        {contentPanel ? null : <SheetWarningsNote notes={describeSheetWarnings(scoreReport)} />}
+
                         {!scoringSummary && session?.status === SessionStatus.COMPLETED && !aiCriteria.length ? (
                           <div className="rounded-xl border border-amber-200 bg-gradient-to-br from-amber-50 to-white p-4 text-sm leading-relaxed text-amber-950 shadow-sm">
                             <p className="font-semibold text-amber-900">No rubric JSON attached to this session.</p>
@@ -1271,6 +1276,7 @@ export default function SessionWorkspace({
                       sessionStatus={session?.status || null}
                       onSeek={seekToSeconds}
                       extractionNotice={describeRubricExtraction(communicationPayload?.rubric_extraction)}
+                      warnings={describeSheetWarnings(communicationPayload, { placeholder: 'None' })}
                       rubricVersionLabel={sheetRubricVersionLabel(communicationPayload)}
                     />
                   </TabsContent>

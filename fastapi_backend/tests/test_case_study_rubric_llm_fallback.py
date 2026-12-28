@@ -484,13 +484,13 @@ def test_adjudicator_disables_fallback_and_carries_provenance(tmp_path: Path, ll
 
     # No marker entry and a deterministic failure: a clear error, no LLM call.
     with pytest.raises(ValueError):
-        adjudicator["load_rubric_criteria"](path, tmp_path / "cache")
+        adjudicator["load_rubric"](path, tmp_path / "cache")
     assert llm.calls == []
 
     # Markers' entry present: adopted, still no call from the adjudicator.
     load(path, cache_dir=tmp_path / "cache")
     assert len(llm.calls) == 1
-    criteria = adjudicator["load_rubric_criteria"](path, tmp_path / "cache")
+    criteria = adjudicator["load_rubric"](path, tmp_path / "cache").criteria
     assert [item["label"] for item in criteria] == [item["label"] for item in LLM_PAYLOAD["criteria"]]
     assert len(llm.calls) == 1
 

@@ -53,7 +53,7 @@ from content_marking import (
     validate_adjudication_output,
     validate_feedback_output,
 )
-from case_study_rubric import load_case_study_rubric, rubric_source_anchor
+from case_study_rubric import CaseStudyRubric, load_case_study_rubric, rubric_source_anchor
 from env_loader import load_env_file
 from llm_bootstrap import (
     MIN_PANEL_MARKERS,
@@ -77,6 +77,7 @@ from scorer_checkpoint import (
     read_checkpoint,
     write_checkpoint,
 )
+from rubric_section import cut_score_warning
 from scorer_env_allowlist import LLM_SCORER_ENV_ALLOWLIST
 from scorer_inputs import InputError, optional_directory, required_file, run_main, session_id_from
 
@@ -142,7 +143,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 # --- inputs ------------------------------------------------------------------
 
 
-def load_rubric_criteria(case_study_path: Path, cache_dir: Path | None = None) -> list[dict[str, Any]]:
+def load_rubric(case_study_path: Path, cache_dir: Path | None = None) -> CaseStudyRubric:
     """The same extraction the markers ran, so the sheets align to it.
 
     Literally the same: both go through ``case_study_rubric``, so when the
@@ -153,7 +154,7 @@ def load_rubric_criteria(case_study_path: Path, cache_dir: Path | None = None) -
     this run may use. Running another one (possibly on a different model) would
     produce a different criteria list than the sheets were marked against.
     """
-    return load_case_study_rubric(case_study_path, cache_dir=cache_dir, allow_llm_fallback=False).criteria
+    return load_case_study_rubric(case_study_path, cache_dir=cache_dir, allow_llm_fallback=False)
 
 
 def marker_rubric_extraction(payloads: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -547,7 +548,10 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
     routing_summary = describe_routing(router) if router is not None else "(no adjudicator)"
     print(f"[osce_panel_adjudicator] adjudicator routing: {routing_summary}", file=sys.stderr)
 
-    rubric_criteria = load_rubric_criteria(case_study_path, optional_directory(args.rubric_cache))
+    rubric = load_rubric(case_study_path, optional_directory(args.rubric_cache))
+    rubric_criteria = rubric.criteria
+    cut_score = cut_score_warning(rubric.rubric_section_text, len(rubric_criteria))
+    printed_rule = [cut_score] if cut_score else []
     transcript = load_transcript(transcript_path)
     loaded = [load_marker_sheet(path, rubric_criteria) for path in marker_paths]
     sheets = [sheet for sheet, _payload in loaded]
@@ -646,7 +650,7 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
             )
             + (f" ({adjudication.error})" if adjudication.error else "")
         )
-    warnings = [*args.warning, *reconciliation.unanswered_warnings(aligned, sheets), *unsettled]
+    warnings = [*args.warning, *printed_rule, *reconciliation.unanswered_warnings(aligned, sheets), *unsettled]
     if feedback_source != "merged":
         warnings.append(f"Coaching feedback is one marker's ({feedback_source}); it could not be merged.")
 
@@ -721,6 +725,7 @@ def run_panel(args: argparse.Namespace, router: LLMRouter | None) -> int:
             warnings=[
                 *reconciliation.one_marker_sheet_notes(lone_marker, sheets, final_criteria),
                 *args.warning,
+                *printed_rule,
                 *unsettled,
             ],
         )

@@ -7,6 +7,8 @@
 // block (single-model marking, or one written before panels existed) yields
 // null, and the view renders exactly as it always has.
 
+import { describeSheetWarnings } from './sheetWarnings.js';
+
 export const RESOLUTION = Object.freeze({
   AGREED: 'agreed',
   ADJUDICATED: 'adjudicated',
@@ -61,6 +63,24 @@ export function describeAgreement(agreement) {
   return parts.join(' · ');
 }
 
+// The markers' own warnings that the panel's notes (`panelWarnings`) do not
+// already give: `Criterion 4 (...)` there explains a missing answer. One every
+// marker carries, as the only marker's all are, needs no letter.
+function markerNotes(markers, criteria, panelWarnings) {
+  const covered = new Set(
+    panelWarnings.map((warning) => /^Criterion (\d+) \(/.exec(warning)).filter(Boolean).map((match) => Number(match[1]) - 1),
+  );
+  const perMarker = markers.map(({ warnings }) => describeSheetWarnings({ criteria, warnings }, { covered }));
+  const notes = perMarker.flatMap((own, position) =>
+    own
+      .filter((note) => !panelWarnings.includes(note))
+      .map((note) =>
+        perMarker.every((other) => other.includes(note)) ? note : `Marker ${markers[position].initial}: ${note}`,
+      ),
+  );
+  return [...new Set(notes)];
+}
+
 // The report the score tab renders, or null when the sheet is not a panel's.
 export function panelReport(scoreReport) {
   const panel = scoreReport?.panel;
@@ -106,6 +126,7 @@ export function panelReport(scoreReport) {
   });
 
   const degraded = panel.degraded && typeof panel.degraded === 'object' ? panel.degraded : null;
+  const warnings = Array.isArray(panel.warnings) ? panel.warnings.map(String) : [];
 
   return {
     markers,
@@ -115,9 +136,8 @@ export function panelReport(scoreReport) {
     tieBreak: String(panel.tie_break || ''),
     degraded: degraded ? { reason: String(degraded.reason || ''), marker: String(degraded.marker || '') } : null,
     // What the degraded reason already says is not repeated under it.
-    warnings: (Array.isArray(panel.warnings) ? panel.warnings.map(String) : []).filter(
-      (warning) => !String(degraded?.reason || '').includes(warning),
-    ),
+    warnings: warnings.filter((warning) => !String(degraded?.reason || '').includes(warning)),
+    markerNotes: markerNotes(markers, scoreReport.criteria, warnings),
     criteria,
     disputedCount: Array.from(criteria.values()).filter((item) => item.disputed).length,
     majorityCount: Array.from(criteria.values()).filter((item) => item.resolution === RESOLUTION.MAJORITY).length,
@@ -143,6 +163,6 @@ export function panelCsvRows(report) {
     ['Adjudicator', report.adjudicator.label || 'none'],
     ['Agreement', report.agreementLabel],
     ['Degraded', report.degraded ? report.degraded.reason : 'No'],
-    ...report.warnings.map((warning) => ['Note', warning]),
+    ...[...report.warnings, ...report.markerNotes].map((note) => ['Note', note]),
   ];
 }
