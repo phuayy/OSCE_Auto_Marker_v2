@@ -7,9 +7,10 @@ every backup. A re-run keeps the row: its id is what Analytics filters by.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 
 import pytest
-from sqlalchemy import event, inspect, insert, select, text
+from sqlalchemy import event, func, inspect, insert, select, text
 
 from app.core.config import Settings
 from app.core.exceptions import AppError, SessionDeletedError
@@ -204,54 +205,103 @@ def test_startup_removes_only_students_with_neither_a_session_nor_an_assessment(
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_marks_stored_for_the_same_student_during_the_delete_keep_the_student(tmp_path, backend) -> None:
+    """The delete waits for those marks but cannot see them in the snapshot it
+    started from: only the foreign key knows the student is named again."""
+    url = backend(tmp_path) or tmp_path / "shared.sqlite3"
+
+    async def scenario() -> None:
+        api, worker = (AssessmentRepository(OrmDatabase(url)) for _ in range(2))
+        await api.upsert_assessment(session={"id": "s1", "studentId": "stu"}, results=RESULTS)
+        # As a re-run that then failed leaves it: a student, no assessment.
+        await api.delete_for_session("s1")
+
+        async with worker.database.unit_of_work():
+            await worker.upsert_assessment(session={"id": "s2", "studentId": "stu"}, results=RESULTS)
+            deleting = asyncio.create_task(api.delete_student_of({"id": "s1", "studentId": "stu"}))
+            await asyncio.sleep(0.3)  # until the delete waits for these marks to commit
+        await asyncio.wait_for(deleting, timeout=30)
+        assert [row["sessionId"] for row in await api.list_result_rows()] == ["s2"]
+        for repository in (api, worker):
+            await repository.database.shutdown()
+
+    asyncio.run(scenario())
+
+
+async def _with_assessed_students(url, students: int, left_behind: int = 0) -> tuple[OrmDatabase, Callable[[], int]]:
+    """A database with one session, assessment and student each, and how many
+    instructions SQLite has run on it since (counted by tens)."""
+    database = OrmDatabase(url)
+    await database.initialize()
+    await database.shutdown()
+    database, steps = OrmDatabase(url), 0
+
+    def count() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    if database.engine.dialect.name == "sqlite":
+        event.listen(
+            database.engine.sync_engine, "connect",
+            lambda connection, _record: connection.run_async(lambda raw: raw.set_progress_handler(count, 10)),
+        )
+    kept = [str(number) for number in range(students)]
+    gone = [f"gone-{number}" for number in range(left_behind)]
+    now = utc_now()
+    async with database.transaction() as db:
+        await db.execute(insert(StudentRecord), [
+            {"id": f"S{key}", "external_id": key, "display_name": NAME, "created_at": now, "updated_at": now}
+            for key in kept + gone
+        ])
+        await db.execute(insert(SessionRecord), [
+            {"id": key, "status": "completed", "payload": {}, "created_at": now, "updated_at": now} for key in kept
+        ])
+        await db.execute(insert(AssessmentSessionRecord), [
+            {"id": key, "student_id": f"S{key}", "status": "completed", "created_at": now, "updated_at": now}
+            for key in kept
+        ])
+    seeded = steps
+    return database, lambda: steps - seeded
+
+
+def test_a_delete_does_no_more_work_when_more_students_are_assessed(tmp_path) -> None:
+    async def delete(students: int) -> int:
+        database, spent = await _with_assessed_students(tmp_path / f"{students}.sqlite3", students)
+        repository = AssessmentRepository(database)
+        assert await repository.delete_for_session("7")
+        await repository.delete_student_of({"id": "7"})
+        work = spent()
+        async with database.session() as db:
+            assert await db.scalar(select(func.count()).select_from(StudentRecord)) == students - 1
+        await database.shutdown()
+        return work
+
+    async def scenario() -> tuple[int, int]:
+        return await delete(200), await delete(3200)
+
+    small, large = asyncio.run(scenario())
+    # Sixteen times the students.
+    assert 0 < small and large < 2 * small, (small, large)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("backlog", [False, True], ids=["clean", "backlog"])
 def test_the_sweep_reads_in_proportion_to_the_rows(tmp_path, backend, backlog) -> None:
-    """``assessment_sessions.student_id`` has no index, so a check per student
-    reads that whole table once per student: 50 s of startup at 8,000 students
-    on SQLite. Counted in SQLite's own instructions, not seconds."""
+    """Reading every assessment once per student kept startup busy for 50 s at
+    8,000 students on SQLite. Counted in its own instructions, not seconds."""
 
     async def sweep(students: int) -> int:
-        url = backend(tmp_path) or tmp_path / f"{students}.sqlite3"
-        database = OrmDatabase(url)
-        await database.initialize()
-        await database.shutdown()
-        database, steps = OrmDatabase(url), 0
-
-        def count() -> int:
-            nonlocal steps
-            steps += 1
-            return 0
-
-        if database.engine.dialect.name == "sqlite":
-            event.listen(
-                database.engine.sync_engine, "connect",
-                lambda connection, _record: connection.run_async(lambda raw: raw.set_progress_handler(count, 100)),
-            )
-        kept = [str(number) for number in range(students)]
-        gone = [f"gone-{number}" for number in range(students // 4)] if backlog else []
-        now = utc_now()
-        async with database.transaction() as db:
-            await db.execute(insert(StudentRecord), [
-                {"id": f"S{key}", "external_id": key, "display_name": NAME, "created_at": now, "updated_at": now}
-                for key in kept + gone
-            ])
-            await db.execute(insert(SessionRecord), [
-                {"id": key, "status": "completed", "payload": {}, "created_at": now, "updated_at": now} for key in kept
-            ])
-            await db.execute(insert(AssessmentSessionRecord), [
-                {"id": key, "student_id": f"S{key}", "status": "completed", "created_at": now, "updated_at": now}
-                for key in kept
-            ])
-        steps = 0
-        assert await AssessmentRepository(database).delete_orphaned_students() == len(gone)
-        spent = steps
+        left_behind = students // 4 if backlog else 0
+        database, spent = await _with_assessed_students(
+            backend(tmp_path) or tmp_path / f"{students}.sqlite3", students, left_behind
+        )
+        assert await AssessmentRepository(database).delete_orphaned_students() == left_behind
+        work = spent()
         async with database.session() as db:
-            assert set(await db.scalars(select(StudentRecord.external_id))) == set(kept)
-        async with database.engine.connect() as connection:
-            indexes = await connection.run_sync(lambda sync: inspect(sync).get_indexes("assessment_sessions"))
-        assert not [index for index in indexes if index["column_names"] == ["student_id"]]
+            assert set(await db.scalars(select(StudentRecord.external_id))) == {str(n) for n in range(students)}
         await database.shutdown()
-        return spent
+        return work
 
     async def scenario() -> tuple[int, int]:
         return await sweep(200), await sweep(1600)

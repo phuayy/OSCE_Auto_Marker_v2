@@ -23,6 +23,8 @@ a misspelling, and no name of a medicine: those are ``medicine_names``.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from app.pipeline.medicine_names import fold_word
 
 # Longest first; a stem keeps at least _MIN_STEM letters, so a short word is
@@ -638,18 +640,25 @@ ORDINARY_WORDS: frozenset[str] = frozenset(
 )
 
 
-def _base(word: str) -> str:
+def base_form(word: str) -> str:
+    """The word with one regular ending removed ("started" -> "start")."""
     for ending in _ENDINGS:
         if word.endswith(ending) and len(word) - len(ending) >= _MIN_STEM:
             return word[: -len(ending)]
     return word
 
 
-# A listed word and its own base: "depends" folds to "depend", "carried" and
-# "carry" both to "carr".
-_FORMS: frozenset[str] = ORDINARY_WORDS | frozenset(_base(word) for word in ORDINARY_WORDS)
+def with_base_forms(words: Iterable[str]) -> frozenset[str]:
+    """What ``base_form`` of any form of these words is found in: each word and
+    its own base, since "depends" folds to "depend" but "carried" and "carry" both
+    to "carr"."""
+    listed = frozenset(words)
+    return listed | frozenset(base_form(word) for word in listed)
+
+
+_FORMS: frozenset[str] = with_base_forms(ORDINARY_WORDS)
 
 
 def is_ordinary_word(token: str) -> bool:
     """Whether ``token`` is a form of a listed word."""
-    return _base(fold_word(token)) in _FORMS
+    return base_form(fold_word(token)) in _FORMS

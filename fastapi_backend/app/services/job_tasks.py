@@ -11,7 +11,7 @@ terminal. ``export_clips`` is the opposite: the user is sitting in that session'
 timeline editor watching clips appear, so flipping the session to ``processing``
 would eject them, and a failed export must not bury a session whose clip list is
 still perfectly good. Those tasks report progress on their own record instead.
-The same answer decides what keeps a session in flight across a restart: only a
+The same answer decides what keeps a session in flight: only a
 job of a status-owning type can ever move a session out of ``queued`` or
 ``processing``, so ``JobQueueService.reconcile_orphaned_sessions`` counts those
 and nothing else.
@@ -57,12 +57,12 @@ from app.domain.enums import JobLane, TaskType
 from app.domain.session_lifecycle import fail_clip_export
 from app.domain.sessions import join_recorded
 from app.services.media_preparation import CANCELLED_MESSAGE as MEDIA_CANCELLED_MESSAGE, abandon_media
-from app.services.session_service import SessionMutator
+from app.services.session_service import SessionMutator, SessionPredicate
 
 # (pipeline, clips, session_id, job_payload) -> None
 JobHandler = Callable[[Any, Any, str, dict[str, Any]], Awaitable[None]]
-# (pipeline, clips, session_id, message, job_id) -> None
-FinalFailureHandler = Callable[[Any, Any, str, str, str | None], Awaitable[None]]
+# (pipeline, clips, session_id, message, job_id, *, only_if=None) -> None
+FinalFailureHandler = Callable[..., Awaitable[None]]
 
 EXPORT_CANCELLED_MESSAGE = "Export was cancelled."
 
@@ -89,9 +89,9 @@ class JobTaskSpec:
     # For a task that reports on its own record: the mutator that ends that
     # record as failed (given the reason) when its job can never run again
     # (cancelled, failed for good without ``on_final_failure``, or no job row
-    # left after a restart).
+    # left).
     # Called as ``abandon(message, job_id=...)``; ``job_id`` is the job being
-    # ended, or None when no job row is left (startup reconciliation).
+    # ended, or None when no job row is left (``reconcile_orphans``).
     abandon: Callable[..., SessionMutator] | None = None
     # The reason ``abandon`` records when the job is cancelled. A cancel is
     # not a failure: nothing is announced for it.
@@ -130,8 +130,16 @@ async def _run_export_clips(_pipeline: Any, clips: Any, session_id: str, payload
     await clips.export_clips_by_id(session_id, payload)
 
 
-async def _fail_export_clips(_pipeline: Any, clips: Any, session_id: str, message: str, job_id: str | None) -> None:
-    await clips.fail_export(session_id, message, job_id=job_id)
+async def _fail_export_clips(
+    _pipeline: Any,
+    clips: Any,
+    session_id: str,
+    message: str,
+    job_id: str | None,
+    *,
+    only_if: SessionPredicate | None = None,
+) -> None:
+    await clips.fail_export(session_id, message, job_id=job_id, only_if=only_if)
 
 
 def abandon_clip_export(message: str, *, job_id: str | None = None) -> SessionMutator:

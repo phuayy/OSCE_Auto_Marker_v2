@@ -234,7 +234,7 @@ class _RecordingPipeline:
     async def process_session_by_id(self, _session_id: str, *, allow_processing: bool = False) -> dict[str, Any]:
         return {"ok": True}
 
-    async def mark_session_failed(self, session_id: str, _error: Exception) -> None:
+    async def mark_session_failed(self, session_id: str, _error: Exception, **_only_if: Any) -> None:
         self.failed.append(session_id)
 
 

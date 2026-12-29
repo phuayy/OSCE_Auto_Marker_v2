@@ -1,4 +1,4 @@
-"""Clinical words the corpus corrector takes as said, never as a misrecognition.
+"""Clinical words a transcript clean-up takes as said, never as a misrecognition.
 
 A transcript word that spells one of these is a real medicine the speaker named.
 ``transcript_correction`` never rewrites it into a different corpus term: turning
@@ -23,12 +23,13 @@ look-alikes are among them: a student's "palpitations" is not the seeded
 whole. ``PROTECTED_WORDS`` is what the corrector reads, through
 ``protected_stem``: a word is protected in every form it is said in, so the
 adjective "hypoglycaemic", the possessive "quinine's" and the hyphenated
-"hypo-glycaemia" are as safe as the words themselves.
+"hypo-glycaemia" are as safe as the words themselves. The optional LLM clean-up
+(``llm_preprocess``) is held to the first two lists through ``stated_terms``.
 """
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator
 
 MEDICINE_NAMES: frozenset[str] = frozenset(
     """
@@ -115,8 +116,8 @@ MEDICINE_NAMES: frozenset[str] = frozenset(
     pivmecillinam pizotifen polymyxin posaconazole povidone pramipexole prasugrel
     pravastatin praziquantel prazosin prednisolone prednisone pregabalin prilocaine
     primaquine primidone probenecid procaine prochlorperazine progesterone proguanil
-    promethazine propafenone propofol propranolol propylthiouracil protamine pyrantel
-    pyrazinamide pyridostigmine pyridoxine quetiapine quinapril quinidine quinine
+    promethazine propafenone propofol propranolol propylthiouracil protamine
+    pseudoephedrine pyrantel pyrazinamide pyridostigmine pyridoxine quetiapine quinapril quinidine quinine
     rabeprazole raloxifene raltegravir ramipril ranitidine ranolazine rasagiline
     remdesivir remifentanil repaglinide ribavirin riboflavin rifabutin rifampicin
     rifampin rifaximin rilpivirine riluzole risedronate risperidone ritonavir rituximab
@@ -241,11 +242,11 @@ def fold_word(token: str) -> str:
     return folded.replace("-", "").replace("'", "")
 
 
-def word_stem(word: str) -> str:
+def word_stem(word: str, min_stem: int = _MIN_STEM) -> str:
     """The word with one inflectional ending removed: the key two forms of
     one word share ("hypoglycaemic", "hypoglycaemia" -> "hypoglycaem")."""
     for ending in _INFLECTIONS:
-        if word.endswith(ending) and len(word) - len(ending) >= _MIN_STEM:
+        if word.endswith(ending) and len(word) - len(ending) >= min_stem:
             return word[: -len(ending)]
     return word
 
@@ -262,6 +263,51 @@ def protected_stem(token: str) -> str | None:
     """
     stem = word_stem(fold_word(token))
     return stem if stem in PROTECTED_STEMS else None
+
+
+# Letters UK and US (or older and newer) names of one thing differ in:
+# "hypoglycaemia" and "hypoglycemia", "cefalexin" and "cephalexin".
+_SPELLING_VARIANTS: tuple[tuple[str, str], ...] = (
+    ("ae", "e"), ("oe", "e"), ("ph", "f"), ("th", "t"), ("ch", "c"), ("y", "i"),
+)
+
+
+def _term_key(word: str) -> str:
+    key = fold_word(word)
+    for variant, shared in _SPELLING_VARIANTS:
+        key = key.replace(variant, shared)
+    # "anemia" is a letter shorter than the word the usual minimum is set for.
+    return word_stem(key, _MIN_STEM - 1)
+
+
+_TERM_KEYS: frozenset[str] = frozenset(_term_key(word) for word in MEDICINE_NAMES | CLINICAL_TERMS)
+
+
+def read_words(words: list[str], known: Callable[[str], bool]) -> Iterator[tuple[str, ...]]:
+    """Each word in order, and two together where they spell a known word a
+    transcriber split: ("un", "well", "unwell").
+
+    The parts stay beside the whole, which may be there by chance ("may be low" is
+    not "below"). "a" and "an" never join the next word: "a typical pain" and
+    "atypical pain" sound the same and say the opposite.
+    """
+    index = 0
+    while index < len(words):
+        pair = words[index : index + 2]
+        if len(pair) == 2 and pair[0] not in ("a", "an") and known("".join(pair)):
+            yield (*pair, "".join(pair))
+            index += 2
+        else:
+            yield (words[index],)
+            index += 1
+
+
+def stated_terms(words: list[str]) -> list[str]:
+    """Every medicine and clinical term the words name, in order, one key for all
+    forms and spellings of a term. ``COMMON_WORDS`` name none: "inflation" is what
+    a transcriber writes for "inflammation"."""
+    readings = read_words(words, lambda word: _term_key(word) in _TERM_KEYS)
+    return [key for *_, word in readings if (key := _term_key(word)) in _TERM_KEYS]
 
 
 def stated_prefixes(words: Iterable[str], *, any_remainder: bool = False) -> list[str]:

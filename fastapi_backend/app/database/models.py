@@ -75,6 +75,7 @@ class ExaminerRecord(Base):
 
 class AssessmentSessionRecord(Base):
     __tablename__ = "assessment_sessions"
+    __table_args__ = (Index("idx_assessment_sessions_student", "student_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     student_id: Mapped[str] = mapped_column(ForeignKey("students.id"), nullable=False)

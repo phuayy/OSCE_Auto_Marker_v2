@@ -293,7 +293,8 @@ class AppContainer:
                 name="transcription-model-prefetch",
             )
             # Recovers a job an unhandled exception left claimed but
-            # abandoned (see JobQueueService.reap_stale_jobs) — every
+            # abandoned (see JobQueueService.reap_stale_jobs), and a session
+            # whose job ended without it (reconcile_orphans) — every
             # process that could have claimed one runs this, not only the
             # API: a Hatchet worker's own claimed jobs need it too, and
             # startup-only recovery never covers that backend at all.

@@ -35,6 +35,9 @@ SESSION_INDEX_CACHE_KEY = "session_index"
 # it is re-run from scratch when another writer got in first.
 SessionMutator = Callable[[dict[str, Any]], Any]
 
+# Asked inside a mutator, on the document about to be written: may it be?
+SessionPredicate = Callable[[dict[str, Any]], bool]
+
 # storage ref -> the URL to play it from now, or None when the ref is not one
 # the resolver owns.
 PlaybackUrlResolver = Callable[[dict[str, Any]], "str | None"]

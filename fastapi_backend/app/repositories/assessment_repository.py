@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import ColumnElement, Select, String, case, cast, delete, exists, func, or_, select, text, tuple_
+from sqlalchemy import ColumnElement, Select, String, case, cast, delete, exists, func, or_, select, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -261,8 +261,9 @@ class AssessmentRepository:
 
         For a deleted session only: a re-run or re-score also drops the
         assessment rows, but the student row stays so its id does not change.
-        The foreign key is the check: ``assessment_sessions.student_id`` has no
-        index, so asking first would read that table twice."""
+        The foreign key is the check: marks another process stores for the same
+        student at this moment count too, and on PostgreSQL a condition in the
+        delete itself would not see them."""
         async with self.database.transaction() as db_session:
             await self.database.ensure_write_locked(db_session)
             try:
@@ -280,29 +281,14 @@ class AssessmentRepository:
         exists: a session being re-run has no assessment rows until it is
         scored again. A student is stored in the transaction that stores its
         assessment, and only once its session is committed, so no snapshot
-        shows one being created without one of the two.
-
-        ``assessment_sessions.student_id`` has no index, so the assessed
-        students are read once as a set, never looked up per student. SQLite
-        would still read the whole table for each row it deletes, to check the
-        foreign key, so there the deletes run under an index that is dropped
-        before the commit. PostgreSQL checks the key some twenty times faster,
-        and its index would lock the table against a worker storing marks."""
-        orphans = (
-            select(StudentRecord.id)
-            .where(~exists().where(SessionRecord.id == StudentRecord.external_id))
-            .except_(select(AssessmentSessionRecord.student_id))
-        )
+        shows one being created without one of the two."""
         async with self.database.transaction() as db_session:
-            await self.database.ensure_write_locked(db_session)
-            if await db_session.scalar(orphans.limit(1)) is None:
-                return 0
-            on_sqlite = self.database.engine.dialect.name == "sqlite"
-            if on_sqlite:
-                await db_session.execute(text("CREATE INDEX sweep_student_id ON assessment_sessions (student_id)"))
-            result = await db_session.execute(delete(StudentRecord).where(StudentRecord.id.in_(orphans)))
-            if on_sqlite:
-                await db_session.execute(text("DROP INDEX sweep_student_id"))
+            result = await db_session.execute(
+                delete(StudentRecord).where(
+                    ~exists().where(SessionRecord.id == StudentRecord.external_id),
+                    ~exists().where(AssessmentSessionRecord.student_id == StudentRecord.id),
+                )
+            )
         return int(result.rowcount or 0)
 
     # Analytics rows are read as one page for the client-side cross-tab
