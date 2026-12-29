@@ -14,6 +14,7 @@ import re
 from collections import Counter
 from difflib import SequenceMatcher
 from enum import StrEnum
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,8 @@ from app.core.json_utils import extract_json_object
 from app.core.process import CommandRunner
 from app.domain.actors import provenance_user_id
 from app.llm.credentials import with_default_key
-from app.pipeline.medicine_names import stated_prefixes
+from app.pipeline.medicine_names import stated_terms
+from app.pipeline.opposites import stated_sides
 from app.services.auth_service import AuthService
 from app.services.event_service import EventService
 
@@ -42,6 +44,7 @@ class PreprocessRejection(StrEnum):
     NUMBER_CHANGED = "number_changed"
     OPPOSITE_FINDING = "opposite_finding"
     WORDS_REORDERED = "words_reordered"
+    CLINICAL_TERM_CHANGED = "clinical_term_changed"
 
 
 # The floor on character similarity between the original and the proposed
@@ -141,14 +144,32 @@ def _ratio(left: str, right: str) -> float:
     return SequenceMatcher(None, left, right, autojunk=False).ratio()
 
 
-def _says_the_opposite(before: list[str], after: list[str]) -> bool:
-    """A "hypo" that became a "hyper", or the reverse: opposite findings one
-    letter apart, never a respelling of each other. They are read in order, so
-    two that trade places count; one side may only say fewer of them (a dropped
-    stutter, a prefix no pattern recognises)."""
-    fewer, more = sorted((stated_prefixes(words) for words in (before, after)), key=len)
+def _in_order(fewer: list[str], more: list[str]) -> bool:
+    """Whether `more` says everything `fewer` does, in the same order."""
     rest = iter(more)
-    return not all(prefix in rest for prefix in fewer)
+    return all(item in rest for item in fewer)
+
+
+def _says_the_opposite(before: list[str], after: list[str]) -> bool:
+    """A word that gave way to its opposite: a "left" that became a "right", a
+    "hypo" that became a "hyper". They are read in order, so two that trade places
+    count; one text may only say fewer of them (a dropped stutter or filler, a
+    misheard word that was one of them)."""
+    said, proposed = stated_sides(before), stated_sides(after)
+    return not all(
+        _in_order(*sorted((said[question], proposed[question]), key=len))
+        for question in said.keys() & proposed.keys()
+    )
+
+
+def _changes_a_clinical_term(before: list[str], after: list[str]) -> bool:
+    """Whether a medicine or clinical term said in `before` is not said in `after`.
+
+    One spelled correctly was said, not misheard, the rule the corpus corrector
+    holds too (``protected_stem``). A correction may add one, and may drop a repeat.
+    """
+    said = [term for term, _ in groupby(stated_terms(before))]
+    return not _in_order(said, stated_terms(after))
 
 
 def _reordered(before: list[str], after: list[str]) -> bool:
@@ -196,10 +217,12 @@ def judge_correction(original: str, proposed: str) -> PreprocessRejection | None
         return PreprocessRejection.NEGATION_CHANGED
     if [w for w in before if _is_number(w)] != [w for w in after if _is_number(w)]:
         return PreprocessRejection.NUMBER_CHANGED
-    if _says_the_opposite(before, after):
-        return PreprocessRejection.OPPOSITE_FINDING
     if _reordered(before, after):
         return PreprocessRejection.WORDS_REORDERED
+    if _says_the_opposite(before, after):
+        return PreprocessRejection.OPPOSITE_FINDING
+    if _changes_a_clinical_term(before, after):
+        return PreprocessRejection.CLINICAL_TERM_CHANGED
     return None
 
 
