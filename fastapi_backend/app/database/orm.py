@@ -41,6 +41,27 @@ def configure_sqlite_connection(dbapi_connection, _connection_record) -> None:
         cursor.close()
 
 
+def stop_sqlite_worker_once(dbapi_connection, _connection_record) -> None:
+    """Make every ``stop()`` of one aiosqlite connection the same stop.
+
+    A cancel that lands while SQLAlchemy is closing a cancelled query's
+    connection stops it a second time. aiosqlite's worker thread ends at the
+    first stop, so the future of the second is never answered and the close
+    that awaits it never returns: a shutdown or a CI run then hangs. Still so
+    in SQLAlchemy 2.0.59 with aiosqlite 0.22.1.
+    """
+    connection = dbapi_connection.driver_connection
+    stop = connection.stop
+    stopped: list[asyncio.Future | None] = []
+
+    def stop_once() -> asyncio.Future | None:
+        if not stopped:
+            stopped.append(stop())
+        return stopped[0]
+
+    connection.stop = stop_once
+
+
 class OrmDatabase:
     def __init__(self, database_url_or_path: Path | str, *, auto_migrate: bool = True) -> None:
         self.url = self._normalize_url(database_url_or_path)
@@ -51,6 +72,7 @@ class OrmDatabase:
             future=True,
         )
         if self.engine.dialect.name == "sqlite":
+            event.listen(self.engine.sync_engine, "connect", stop_sqlite_worker_once)
             event.listen(self.engine.sync_engine, "connect", configure_sqlite_connection)
         self._auto_migrate = auto_migrate
         self._initialize_lock = asyncio.Lock()

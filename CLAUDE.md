@@ -282,6 +282,7 @@ OSCE-AI-FYP/
 │   └── cloudflared/                       # Cloudflare Tunnel config example + the dashboard settings this app needs
 │   └── portable/                          # Install.cmd / Start.cmd / README.txt for the no-admin Windows bundle (scripts/build_portable.py)
 │   └── gcp/                               # On-demand GPU VM: README + gate/ (Cloud Run start page: Google sign-in, start with L4 -> T4 fallback, live boot stages; osce_gate.cli does the same start from a terminal); setup.sh / teardown.sh build or remove the whole deployment from Cloud Shell, including a daily snapshot schedule on the VM's disk (kept `OSCE_SNAPSHOT_DAYS`, then 3 more days in Google's recycle bin, so a purged video lives on for about 17 days; teardown deletes only backups of a disk that went with the VM and that Google, asked by name, says is gone (a list is not proof: gcloud can leave out a zone that does not answer and exit 0), matched by disk id, in this run or an earlier one that stopped half way, never deletes any other disk or backup, and ends by listing every disk still in the project) (setup/vm-startup.sh installs the app on the VM at every boot when the bundle changed; an update keeps the old code and takes a pre-update database backup until the new app is ready, rolls both back if it never is, and a boot watchdog plus a delayed power-off stop a failed start billing the GPU; `setup.sh --cohere` saves `ENGINES=cohere-transcribe` and the VM syncs that engine's environment at every boot, after the app is serving, so a failure there never touches the app), QUICKSTART.md is the non-technical walkthrough
+├── e2e/                             # Browser smoke tests: serve.py (real API + dist/ on an empty SQLite, one seeded session), smoke.test.mjs
 ├── engines/                         # One uv project per speech model that needs its own environment (README.md: install, add a model)
 ├── scripts/
 │   ├── run_api.py                   # Entry point: uvicorn launcher (API_HOST/API_PORT from config)
@@ -369,7 +370,7 @@ backend.
 
 The prefetch is the one startup step that is spawned rather than awaited: it downloads the selected engine's weights (several GB) so the first assessment does not pay for the fetch, and the API must serve requests while it runs. It is cancelled, not drained, on shutdown — the HuggingFace cache resumes a partial download on the next boot.
 
-Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. See [alembic/README.md](fastapi_backend/alembic/README.md).
+Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. Every connection's `stop()` acts once (`stop_sqlite_worker_once` in `orm.py`): a query cancelled again while its connection closes otherwise left that close waiting for ever. See [alembic/README.md](fastapi_backend/alembic/README.md).
 
 Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py`. Account and queue races, webhook deliveries and clip names have PostgreSQL cases too; the list CI runs is the `postgres` job in `.github/workflows/ci.yml`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
 
@@ -2810,6 +2811,7 @@ uv run python scripts/run_api.py --reload
 # Tests
 cd fastapi_backend && uv run pytest    # or: npm run test:api
 npm run test:ui                        # node --test over test/*.test.mjs
+npm run build && npm run test:e2e      # five flows in real Chrome (needs Chrome and ffmpeg)
 
 # Migrations (the app also applies these at startup unless DB_AUTO_MIGRATE=false)
 cd fastapi_backend && uv run alembic upgrade head
@@ -2923,6 +2925,14 @@ revision* — the next `alembic upgrade head` then finds an unstamped database a
 either fails or replays migrations over live tables. `npm run db:reset` clears
 the data and tells you to migrate; the API migrates at startup unless
 `DB_AUTO_MIGRATE=false`.
+
+**Smoke tests and Windows:** `e2e/` drives the built page and the real API
+through Chrome: sign-in, a finished session's marks and a rename, an upload up
+to `queued`, an invitation, and every lazily loaded page. `serve.py` never
+starts a queued job, so no model runs. CI runs it on every pull request. The
+backend suite also runs on Windows, the production platform, on pushes to main
+and on a manual run (`gh workflow run ci.yml --ref <branch>`); pull requests
+skip that job because it is slow. A release needs both.
 
 **Tests:** `test/` is the browser suite (`*.test.mjs`, run by `node --test`) and
 `fastapi_backend/tests/` the Python one. Anything that makes a live, billable
