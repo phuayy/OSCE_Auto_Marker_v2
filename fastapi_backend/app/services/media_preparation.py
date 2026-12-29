@@ -59,6 +59,7 @@ Commit = Callable[[dict[str, Any], SessionMutator], Awaitable[Any]]
 
 CANCELLED_MESSAGE = "Conversion was cancelled."
 INTERRUPTED_MESSAGE = "Interrupted by a server restart."
+STOPPED_MESSAGE = "Stopped before it finished."
 COPY_FAILED_MESSAGE = "The server could not make a playable copy of this video."
 
 

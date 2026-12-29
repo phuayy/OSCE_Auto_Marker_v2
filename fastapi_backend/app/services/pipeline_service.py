@@ -39,7 +39,7 @@ from app.services.event_service import EventService
 from app.services.media_preparation import MediaPreparationOutcome, prepare_session_media
 from app.services.preferences_service import PreferencesService
 from app.services.recording_stitching import RecordingStitcher
-from app.services.session_service import SessionMutator, SessionService
+from app.services.session_service import SessionMutator, SessionPredicate, SessionService
 from app.services.transcription_router import TranscriptionRouter
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard
@@ -178,20 +178,33 @@ class PipelineService:
             return session_id
         return str(session.get("name") or session_id)
 
-    async def mark_session_failed(self, session_id: str, error: Exception) -> None:
+    async def mark_session_failed(
+        self, session_id: str, error: Exception, *, only_if: SessionPredicate | None = None
+    ) -> None:
+        """Fail the session for good, and say so once the write has landed.
+
+        A failure the database did not take is not announced here: the session
+        is still in flight, and ``JobQueueService.reconcile_orphans`` fails and
+        announces it later. Nothing happens to a session ``only_if`` refuses.
+        """
         message = self._exception_message(error, "Processing failed.")
-        failed_step = "unknown"
-        found: dict[str, str] = {}
+        failed_step: str | None = None
 
         def mutate(session: dict[str, Any]) -> Any:
-            found["step"] = self._find_failed_step(session) or "unknown"
+            nonlocal failed_step
+            failed_step = None
+            if only_if is not None and not only_if(session):
+                return False
+            failed_step = self._find_failed_step(session) or "unknown"
             return fail_session(session, message)
 
         try:
             await self.sessions.update(session_id, mutate)
-            failed_step = found.get("step") or "unknown"
         except Exception:
-            logger.exception("Failed to persist failed session state for session %s.", session_id)
+            logger.exception("Failed to persist failed session state for session %s: %s", session_id, message)
+            return
+        if failed_step is None:
+            return
         # Single, searchable line naming the step the pipeline failed at.
         logger.error(
             "Session processing failed at step '%s': %s",

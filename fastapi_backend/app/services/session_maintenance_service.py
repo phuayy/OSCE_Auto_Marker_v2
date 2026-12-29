@@ -688,6 +688,9 @@ class SessionMaintenanceService:
                 )
             current["status"] = SessionStatus.QUEUED
             current["error"] = None
+            # The job on record ran an earlier run. This one has none until it
+            # is attached, and must not be settled by that one's outcome.
+            current["job"] = None
             if reset is not None:
                 reset(current)
             return None
@@ -707,8 +710,8 @@ class SessionMaintenanceService:
 
         A failed enqueue must not strand the session ``queued`` with no job to
         move it — that reads as "already in flight" to every later start or
-        rerun request until a restart's ``reconcile_orphaned_sessions`` fails
-        it for an unrelated reason. On failure this compensates immediately:
+        rerun request until ``JobQueueService.reconcile_orphans`` fails it, a
+        good while later. On failure this compensates immediately:
         flips the session to ``failed`` itself, guarded on it still being the
         ``queued`` state this call's own admission put it in, so a concurrent
         legitimate writer that has since moved the session on is never
@@ -757,8 +760,8 @@ class SessionMaintenanceService:
         Guarded on the session still being ``queued`` — the state this call's
         own admission put it in — so a concurrent legitimate writer that has
         since moved it on is never overwritten. Best-effort itself: if this
-        write fails too, startup's ``reconcile_orphaned_sessions`` still fails
-        a queued session with no job, and the caller's own error is the one
+        write fails too, ``JobQueueService.reconcile_orphans`` still fails a
+        queued session with no job, and the caller's own error is the one
         worth surfacing.
         """
 
@@ -773,7 +776,7 @@ class SessionMaintenanceService:
             await self.sessions.update(session_id, fail_if_still_queued)
         except Exception:
             logger.error(
-                "Could not release the admission of session %s; startup reconciliation will fail it.",
+                "Could not release the admission of session %s; the orphan sweep will fail it.",
                 session_id,
                 exc_info=True,
                 extra=log_context(session_id, "session_admission"),
