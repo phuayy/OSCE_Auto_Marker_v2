@@ -135,7 +135,9 @@ OSCE-AI-FYP/
 │   │       ├── 0013_upload_admission_index.py   # index behind require_expensive_operation's admission query
 │   │       ├── 0017_communication_rubric_versions.py # the communication rubric's version history (one active row)
 │   │       ├── 0018_sessions_name_key.py        # sessions.name_key + unique index; dedupes legacy names (oldest keeps)
-│   │       └── 0019_fixed_width_job_timestamps.py # job timestamps rewritten as fixed-width text (data only)
+│   │       ├── 0019_fixed_width_job_timestamps.py # job timestamps rewritten as fixed-width text (data only)
+│   │       ├── 0020_assessment_student_index.py # index behind assessment_sessions.student_id (a delete's foreign-key check)
+│   │       └── 0021_video_size_bigint.py        # source_videos.size_bytes is BIGINT on PostgreSQL (a joined recording passes 2 GB)
 │   └── app/
 │       ├── main.py             # FastAPI app, middleware, startup/shutdown
 │       ├── core/
@@ -282,6 +284,7 @@ OSCE-AI-FYP/
 │   └── cloudflared/                       # Cloudflare Tunnel config example + the dashboard settings this app needs
 │   └── portable/                          # Install.cmd / Start.cmd / README.txt for the no-admin Windows bundle (scripts/build_portable.py)
 │   └── gcp/                               # On-demand GPU VM: README + gate/ (Cloud Run start page: Google sign-in, start with L4 -> T4 fallback, live boot stages; osce_gate.cli does the same start from a terminal); setup.sh / teardown.sh build or remove the whole deployment from Cloud Shell, including a daily snapshot schedule on the VM's disk (kept `OSCE_SNAPSHOT_DAYS`, then 3 more days in Google's recycle bin, so a purged video lives on for about 17 days; teardown deletes only backups of a disk that went with the VM and that Google, asked by name, says is gone (a list is not proof: gcloud can leave out a zone that does not answer and exit 0), matched by disk id, in this run or an earlier one that stopped half way, never deletes any other disk or backup, and ends by listing every disk still in the project) (setup/vm-startup.sh installs the app on the VM at every boot when the bundle changed; an update keeps the old code and takes a pre-update database backup until the new app is ready, rolls both back if it never is, and a boot watchdog plus a delayed power-off stop a failed start billing the GPU; `setup.sh --cohere` saves `ENGINES=cohere-transcribe` and the VM syncs that engine's environment at every boot, after the app is serving, so a failure there never touches the app), QUICKSTART.md is the non-technical walkthrough
+├── e2e/                             # Browser smoke tests: serve.py (real API + dist/ on an empty SQLite, one seeded session), smoke.test.mjs
 ├── engines/                         # One uv project per speech model that needs its own environment (README.md: install, add a model)
 ├── scripts/
 │   ├── run_api.py                   # Entry point: uvicorn launcher (API_HOST/API_PORT from config)
@@ -369,7 +372,7 @@ backend.
 
 The prefetch is the one startup step that is spawned rather than awaited: it downloads the selected engine's weights (several GB) so the first assessment does not pay for the fetch, and the API must serve requests while it runs. It is cancelled, not drained, on shutdown — the HuggingFace cache resumes a partial download on the next boot.
 
-Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. See [alembic/README.md](fastapi_backend/alembic/README.md).
+Alembic is the only schema writer. `OrmDatabase.initialize()` migrates through Alembic; `apply_additive_migrations()` is only its legacy-adoption wrapper. `DB_AUTO_MIGRATE=false` and worker startup validate head without DDL; Alembic is required and there is no `create_all` fallback. A pre-Alembic database is stamped at `0001` and then upgraded, never stamped straight at head. Runtime validates migration-owned change tracking and fails startup on missing counters/triggers; readiness repeats that check (`checks.changeTracking`). Revision `0010` repairs triggers lost to the jobs rebuild in `0007`. SQLite connections use WAL/NORMAL/FK enforcement; migrations temporarily disable FK enforcement around transactional batch rebuilds and check integrity before/after. Every connection's `stop()` acts once (`stop_sqlite_worker_once` in `orm.py`): a query cancelled again while its connection closes otherwise left that close waiting for ever. See [alembic/README.md](fastapi_backend/alembic/README.md).
 
 Database verification: `cd fastapi_backend && uv run --no-sync pytest tests/test_alembic_migrations.py tests/test_migrations.py tests/test_change_tracking.py tests/test_health_and_config.py tests/test_container_roles.py`. Account and queue races, webhook deliveries and clip names have PostgreSQL cases too; the list CI runs is the `postgres` job in `.github/workflows/ci.yml`. Set `OSCE_TEST_POSTGRES_URL` only to a disposable PostgreSQL database to include the `pg_catalog` schema-parity and disabled-trigger checks; the test creates unique schemas without touching existing ones.
 
@@ -490,7 +493,7 @@ Four further rules close what review found. A term saying "hypo" or "hyper" repl
 
 **The subtitle file is patched as cue text, whole words only.** `apply_replacements_to_file` replays the correction log (and the LLM preprocessor's) onto the SRT/VTT the player shows, skipping cue numbers, timing lines and the header, and matching an original only between non-word characters. A raw `str.replace` turned "investigations" into "investigationss", "never" into "nfever" and an SRT timing "00:00:01,000" into "00:00:01000".
 
-**The optional LLM preprocess may fix how a segment was transcribed, never what was said.** With `llmTranscriptPreprocess` on, `scripts/nemotron_transcript_preprocessor.py` asks a model to correct obvious ASR errors, and its reply replaces the transcript every scorer reads. The prompt is not a guarantee, so the API-side merge holds the rule: `judge_correction` in [llm_preprocess.py](fastapi_backend/app/pipeline/llm_preprocess.py) compares the two texts as casefolded words with punctuation dropped (case and punctuation changes always pass, except a decimal point, which is part of its number; "1,000" reads as "1000" and "10mg" as "10 mg") and refuses a segment whose text falls under `MIN_SEGMENT_SIMILARITY`, that adds or drops more than a couple of words which are not a respelling of the words beside them (a clause appended to a long segment stays above any similarity floor), that adds or removes a negation ("nope", "nah" and "without" included; polarity decides a yes/no criterion, so keeping the original is the safe side; a negative contraction reads as its two words, so "don't" -> "do not" passes), that changes which numbers it says (a dose, a duration, a count: "fifteen" -> "fifty" is one respelled word and clears every other floor; "twenty five" -> "25" is refused too), whose "hypo"s and "hyper"s come back in another order (read in order of occurrence, so two that trade places are caught; "hy per tension" and "high po glycaemia" count, "hip operation" and "high potassium" do not), or that says the same words in another order, articles aside ("I don't drink, I smoke" -> "I drink, I don't smoke"). The last also refuses a harmless fix of word order ("how you are" -> "how are you"), and an opposite swapped in place ("left" -> "right") is not caught. A refused segment keeps its original text and is recorded in `transcript.llmPreprocess.rejected` (`{segmentId, original, proposed, reason}`, `reason` a `PreprocessRejection`) beside `changes`; the step's metadata counts `rejectedSegments`. The step is recorded `running` in the write that records the transcript, so a retry that reuses the transcript finds a clean-up a crash or cancel cut short and finishes it before scoring (`_finish_interrupted_preprocess`); a transcript that already carries its `llmPreprocess` report is not sent to the model again, and a subtitle file whose digest no longer matches `llmPreprocess.subtitleDigests` is not patched again.
+**The optional LLM preprocess may fix how a segment was transcribed, never what was said.** With `llmTranscriptPreprocess` on, `scripts/nemotron_transcript_preprocessor.py` asks a model to correct obvious ASR errors, and its reply replaces the transcript every scorer reads. The prompt is not a guarantee, so the API-side merge holds the rule: `judge_correction` in [llm_preprocess.py](fastapi_backend/app/pipeline/llm_preprocess.py) compares the two texts as casefolded words with punctuation dropped (case and punctuation changes always pass, except a decimal point, which is part of its number; "1,000" reads as "1000" and "10mg" as "10 mg") and refuses a segment whose text falls under `MIN_SEGMENT_SIMILARITY`, that adds or drops more than a couple of words which are not a respelling of the words beside them (a clause appended to a long segment stays above any similarity floor), that adds or removes a negation ("nope", "nah" and "without" included; polarity decides a yes/no criterion, so keeping the original is the safe side; a negative contraction reads as its two words, so "don't" -> "do not" passes), that changes which numbers it says (a dose, a duration, a count: "fifteen" -> "fifty" is one respelled word and clears every other floor; "twenty five" -> "25" is refused too), that says the same words in another order, articles aside ("I don't drink, I smoke" -> "I drink, I don't smoke"; a harmless fix of word order, "how you are" -> "how are you", is refused with it), that puts a word's opposite in its place ("left" -> "right", "started" -> "stopped", "hypo" -> "hyper"), or that no longer says a medicine or clinical term the original spelled correctly ("amlodipine" -> "amitriptyline"). Opposites are the rows of `OPPOSITES` in [opposites.py](fastapi_backend/app/pipeline/opposites.py), one question per row, read in order of occurrence by `stated_sides`: one side may be gained or dropped (a filler "right", "write" -> "right"), a swap may not, and a prefix the transcriber split off still counts ("un well", "hy per tension"). A new pair is a new row. Terms are `MEDICINE_NAMES` and `CLINICAL_TERMS` through `stated_terms`, so UK and US spellings are one term; `COMMON_WORDS` is not included, because "inflation" may well be a misheard "inflammation". What no list can tell stays possible ("pain" -> "rain", "jaw" -> "arm"), and a misheard "un" ("an able" -> "unable") is refused, like an added negation. A refused segment keeps its original text and is recorded in `transcript.llmPreprocess.rejected` (`{segmentId, original, proposed, reason}`, `reason` a `PreprocessRejection`) beside `changes`; the step's metadata counts `rejectedSegments`. The step is recorded `running` in the write that records the transcript, so a retry that reuses the transcript finds a clean-up a crash or cancel cut short and finishes it before scoring (`_finish_interrupted_preprocess`); a transcript that already carries its `llmPreprocess` report is not sent to the model again, and a subtitle file whose digest no longer matches `llmPreprocess.subtitleDigests` is not patched again.
 
 ---
 
@@ -1178,10 +1181,12 @@ in one transaction, session row first. Storing marks locks that same row
 with `SessionDeletedError`, so a worker still scoring cannot bring the name
 back. A re-run or re-score drops only the assessment rows. Rows left by older
 builds are removed at API startup (`delete_orphaned_students`: no assessment and
-no session). It is a sweep, not a revision, because a new Alembic head would
-stop an older build from starting after a rollback. `assessment_sessions.student_id`
-has no index, so the sweep reads the assessed students once as a set; a lookup
-per student kept startup busy for 50 s at 8,000 students on SQLite.
+no session). `assessment_sessions.student_id` is indexed (revision `0020`)
+because the database looks it up for every student it deletes; without the index
+each deleted session read the whole table. On a delete the foreign key itself is
+the "unless another assessment names it" check: marks another process stores at
+that moment count too, which a condition in the `DELETE` would miss on
+PostgreSQL.
 
 **`JobRepository.write` is for rows nobody else can be writing.** It is a
 whole-row `merge()` of the caller's snapshot, so it is only used to create a
@@ -1509,10 +1514,11 @@ conservative ffmpeg profile (regenerated timestamps, first audio stream, stereo,
 a deeper muxing queue; the 2 s keyframes and `faststart` stay); cancellation is never retried, and is recorded: a cancelled run writes
 `failed` / "Conversion was cancelled." (shielded) before re-raising. Because
 `prepare_media` does not own `session.status`, the session reconciliation never
-sees it, so `JobQueueService.reconcile_orphaned_media()` (startup, API role,
-after `reconcile_orphaned_sessions`) fails any `queued`/`running` media record
-with no queued or running `prepare_media` job row ("Interrupted by a server
-restart."), and a job whose claim comes back `exhausted`, or one cancelled
+sees it, so `JobQueueService.reconcile_orphaned_media()` (part of
+`reconcile_orphans`, at startup and in the reaper loop) fails any `queued`/`running` media record
+with no queued or running `prepare_media` job row, with that job's outcome
+("Conversion was cancelled.", or its error) or, without one, "Interrupted by a
+server restart." ("Stopped before it finished." in the loop), and a job whose claim comes back `exhausted`, or one cancelled
 through `JobQueueService.cancel` before it ever ran, ends its record the same
 way — all through `JobTaskSpec.abandon` (`abandon_media`), which only acts while the
 record is still pending. The session-list projection carries
@@ -1528,7 +1534,12 @@ directories.
 
 "Queue owns session status" also governs failure: for an owned task, exhausted
 retries mark the session terminally failed. `export_clips` opts out because a
-failed export must not bury a session whose clip list is still perfectly good. It also decides what keeps a session in flight across a restart (see the startup reconciliation below).
+failed export must not bury a session whose clip list is still perfectly good. It also decides what keeps a session in flight (see the orphan sweep below).
+
+**A value the database refuses is not retried.** `is_retryable_failure` counts
+SQLAlchemy's `DataError` (a number too large for its column) as permanent: the
+next attempt sends the same value, after repeating all the work before it. A
+3.7 GB join was made three times to fail on one 32-bit size column.
 
 **A failure is announced once, by the queue, when no retry follows.** A
 handler never writes `failed` or emits `session.failed` itself: it raises, and
@@ -1548,9 +1559,10 @@ is announced; it used to stay `running`, leaving "Exporting 1/3…" up and the
 video unpurgeable. Both are handed the ending job's id and leave alone a record
 attached to another job: once the old job is terminal the session is
 unoccupied, so a newer export may already have written its plan before the old
-job's cancel or final failure is recorded. At startup
+job's cancel or final failure is recorded.
 `reconcile_orphaned_exports()` (beside the media one) ends a live record whose
-session has no queued or running `export_clips` row.
+session has no queued or running `export_clips` row, as the job it names ended:
+a failure is announced there if it never was, a cancel is not.
 
 **`GET /api/jobs` with no `sessionId` is keyset-paginated**, the same
 `limit`/`cursor` in, `nextCursor` back contract as `GET /api/sessions`
@@ -1637,22 +1649,32 @@ guarantees keep that true across restarts:
   (`_fail_session`, when the task type owns status). Returning `None` there
   used to read as "someone else has it", and the session stayed `processing`
   forever — un-openable, `/rerun` refused it as in-flight, only Delete worked.
-* `JobQueueService.reconcile_orphaned_sessions()` runs at startup, after
-  `recover_interrupted_jobs` (so requeued rows count) and before dispatch:
+* `JobQueueService.reconcile_orphans()` settles what no job will move any
+  more. A job's end is two writes, its row and then the session, so a database
+  error between them used to leave the session `processing` until a restart.
+  It runs at startup, after `recover_interrupted_jobs` (so requeued rows count)
+  and before dispatch, and from the reaper loop after every reap:
   any session in `JOB_DRIVEN_STATUSES` (`queued`, `processing`) with no
-  queued or running job of a task type that owns session status
-  (`process_session`, `auto_crop`) is failed with "interrupted by a server
-  restart". A side task (`prepare_media`, `export_clips`) never moves
+  queued or running job of a task type that owns session status takes the
+  outcome of the job `session.job` names (cancelled with its reason and
+  unannounced, or failed with its error and announced once). With no such job
+  it is failed with "interrupted by a server restart" at startup and "stopped
+  before it finished" in the loop. A side task (`prepare_media`, `export_clips`) never moves
   `status`, and a job still `waiting_for_upload` is never dispatched, so
   neither keeps a session in flight.
   It reads the sessions before the job rows: upload recovery resumes an
   interrupted assembly beside it, and the assembly's commit queues the run's
   job in the same transaction that moves the session to `queued`, so a session
   the sweep sees in flight has its job in the read that follows.
-  `reconcile_orphaned_media()` reads in the same order for the same reason.
-  It runs only in the process that owns recovery (API, local backend) — a
-  Hatchet worker booting beside a live API must not judge sessions whose jobs
-  run elsewhere. The list projection carries `error` so the card shows the
+  The startup sweep runs only in the process that owns recovery (API, local
+  backend), because it has no age limit. The loop's sweep runs wherever jobs
+  do, Hatchet workers included: it judges only a session that neither the
+  session row nor its jobs' rows were written for
+  `JOB_STALE_RUNNING_TIMEOUT_SECONDS` (an admission writes `queued` before its
+  job exists), and writes only over the exact version it judged, so a run
+  admitted meanwhile is never failed and two workers settle and announce once.
+  `mark_session_failed` announces only a failure it could write; the sweep
+  announces the rest. The list projection carries `error` so the card shows the
   reason, and a failed session's card offers **Re-run**
   (`POST /sessions/{id}/rerun`) right there.
 * A cancel ends the run it cancels. `JobQueueService.cancel` marks the row
@@ -1675,8 +1697,9 @@ guarantees keep that true across restarts:
   outputs. Anything that fails after admission and before a job exists — the
   enqueue itself, a re-run's assessment-row delete — releases the admission
   (`_release_admission`: `queued` → `failed`, guarded on it still being
-  `queued`), so the session is re-runnable at once instead of waiting for a
-  restart's reconciliation.
+  `queued`), so the session is re-runnable at once instead of waiting for the
+  orphan sweep. Admission also clears `session.job` until the new job is
+  attached, so the sweep never settles a run by the outcome of the one before.
 
 **A job that rewrites a session occupies it, whatever `status` says.**
 `process_session`, `auto_crop` and `export_clips` each rewrite the session
@@ -2740,8 +2763,8 @@ commit a filled-in sheet.
 | `MEDIA_JOB_CONCURRENCY` | `1` | Local backend: slots of the separate lane `prepare_media` runs in, so a transcode never waits behind scoring runs or takes their `JOB_WORKER_CONCURRENCY` slots. Below 1 reads as 1 |
 | `MEDIA_PROGRESS_WRITE_INTERVAL_SECONDS` | `5` | At most one `media.progress` session write per this many seconds during a transcode (and only when it moved by 0.01), since each write wakes the change feed |
 | `JOB_HEARTBEAT_INTERVAL_SECONDS` | `60` | How often a genuinely-running job refreshes `jobs.locked_at`, proving the worker executing it is still alive |
-| `JOB_STALE_RUNNING_TIMEOUT_SECONDS` | `900` | How long `running` with no heartbeat before the periodic reaper treats a job as orphaned and requeues it, and, on the local backend, how long `queued` with no write and no task here before it is started as stranded |
-| `JOB_REAPER_INTERVAL_SECONDS` | `300` | How often the reaper scans for stale-running jobs and, on the local backend, for queued jobs nothing is running; `0` disables both (startup-only recovery, as before) |
+| `JOB_STALE_RUNNING_TIMEOUT_SECONDS` | `900` | How long `running` with no heartbeat before the periodic reaper treats a job as orphaned and requeues it, and, on the local backend, how long `queued` with no write and no task here before it is started as stranded. Also how long a session in flight with no job left stays untouched before the reaper loop settles it |
+| `JOB_REAPER_INTERVAL_SECONDS` | `300` | How often the reaper scans for stale-running jobs, for sessions, conversions and exports whose job is over and, on the local backend, for queued jobs nothing is running; `0` disables all of it (startup-only recovery, as before) |
 | `SESSION_VIDEO_RETENTION_DAYS` | `365` | Delete a top-level session's stored video (not its transcript/scores) this many days after it was created. `0` disables the policy outright |
 | `SESSION_RETENTION_SWEEP_INTERVAL_SECONDS` | `21600` (6h) | How often the video-retention sweep runs after the one it always does at startup; `0` disables the periodic timer (startup-only sweep, as before) |
 | `IDLE_SHUTDOWN_MINUTES` | `0` | On-demand hosting ([deploy/gcp/README.md](deploy/gcp/README.md)): after this many minutes with no signed-in user acting and no job queued/running, upload assembling or upload still inside its transfer window (a direct-to-GCS transfer never touches the API), the API runs `IDLE_SHUTDOWN_COMMAND`. Work in flight restarts the window. `0` = always on. API role only (`services/idle_shutdown_service.py`) |
@@ -2810,6 +2833,7 @@ uv run python scripts/run_api.py --reload
 # Tests
 cd fastapi_backend && uv run pytest    # or: npm run test:api
 npm run test:ui                        # node --test over test/*.test.mjs
+npm run build && npm run test:e2e      # five flows in real Chrome (needs Chrome and ffmpeg)
 
 # Migrations (the app also applies these at startup unless DB_AUTO_MIGRATE=false)
 cd fastapi_backend && uv run alembic upgrade head
@@ -2923,6 +2947,14 @@ revision* — the next `alembic upgrade head` then finds an unstamped database a
 either fails or replays migrations over live tables. `npm run db:reset` clears
 the data and tells you to migrate; the API migrates at startup unless
 `DB_AUTO_MIGRATE=false`.
+
+**Smoke tests and Windows:** `e2e/` drives the built page and the real API
+through Chrome: sign-in, a finished session's marks and a rename, an upload up
+to `queued`, an invitation, and every lazily loaded page. `serve.py` never
+starts a queued job, so no model runs. CI runs it on every pull request. The
+backend suite also runs on Windows, the production platform, on pushes to main
+and on a manual run (`gh workflow run ci.yml --ref <branch>`); pull requests
+skip that job because it is slow. A release needs both.
 
 **Tests:** `test/` is the browser suite (`*.test.mjs`, run by `node --test`) and
 `fastapi_backend/tests/` the Python one. Anything that makes a live, billable

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
+import threading
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,7 @@ from tests.golden_correction_fixture import build_fixture
 from tests.test_pipeline_service import FakeEvents, FakeMedia, build_settings
 
 GOLDEN = Path(__file__).parent / "data" / "transcript_correction_golden.json"
+LOOP_ANSWER_TIMEOUT_SECONDS = 5.0
 
 
 def build_service(tmp_path: Path) -> PipelineService:
@@ -35,27 +37,28 @@ def build_service(tmp_path: Path) -> PipelineService:
     )
 
 
-async def max_loop_gap(work: Any) -> tuple[float, float]:
-    """Run ``work()`` while a 10 ms ticker runs; return (largest tick gap, work duration)."""
-    gaps: list[float] = []
-    stop = asyncio.Event()
+def loop_answers_during(work: Callable[[Callable[[], None]], Coroutine[Any, Any, None]]) -> bool:
+    """Run ``work(checkpoint)`` and tell whether the loop answered at the checkpoint.
 
-    async def ticker() -> None:
-        last = time.perf_counter()
-        while not stop.is_set():
-            await asyncio.sleep(0.01)
-            now = time.perf_counter()
-            gaps.append(now - last)
-            last = now
+    The step under test calls ``checkpoint`` from inside its CPU work, and it waits
+    there for the loop. A loop the step is blocking never answers, however fast the
+    machine; one that is only slow, on a busy machine, answers late.
+    """
+    answers: list[bool] = []
 
-    task = asyncio.create_task(ticker())
-    await asyncio.sleep(0.05)
-    started = time.perf_counter()
-    await work()
-    elapsed = time.perf_counter() - started
-    stop.set()
-    await task
-    return max(gaps), elapsed
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+
+        def checkpoint() -> None:
+            answered = threading.Event()
+            loop.call_soon_threadsafe(answered.set)
+            answers.append(answered.wait(timeout=LOOP_ANSWER_TIMEOUT_SECONDS))
+
+        await work(checkpoint)
+
+    asyncio.run(main())
+    assert answers, "the step never reached its CPU work"
+    return all(answers)
 
 
 def test_correction_output_is_identical_to_the_golden_capture() -> None:
@@ -83,39 +86,35 @@ def test_loop_stays_responsive_while_a_large_corpus_is_corrected(
     service = build_service(tmp_path)
     segments, terms = build_fixture(60, 40)
     real = transcript_correction.correct_segments
-
-    def at_least_600ms(*args: Any, **kwargs: Any) -> Any:
-        # The matcher is fast enough now that the real work alone may not span
-        # the ticker's resolution; pad it so a blocked loop is always visible.
-        result = real(*args, **kwargs)
-        time.sleep(0.6)
-        return result
-
-    monkeypatch.setattr(pipeline_service, "correct_segments", at_least_600ms)
     session = {"id": "s1", "corpus": {"name": "big", "terms": terms}}
     transcript = {"segments": segments}
 
-    gap, elapsed = asyncio.run(
-        max_loop_gap(lambda: service._apply_corpus_corrections(session, transcript, {}))
-    )
+    async def correct(checkpoint: Callable[[], None]) -> None:
+        def observed(*args: Any, **kwargs: Any) -> Any:
+            checkpoint()
+            return real(*args, **kwargs)
 
+        monkeypatch.setattr(pipeline_service, "correct_segments", observed)
+        await service._apply_corpus_corrections(session, transcript, {})
+
+    assert loop_answers_during(correct), "the correction ran on the event loop"
     assert transcript["corrections"], "fixture should exercise real corrections"
-    assert gap < 0.25, f"event loop stalled for {gap:.2f}s during a {elapsed:.2f}s correction"
 
 
 def test_loop_stays_responsive_while_screening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     service = build_service(tmp_path)
 
-    def slow_screen(segments: list[dict[str, Any]], **_: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        time.sleep(0.6)
-        return segments, []
-
-    monkeypatch.setattr(pipeline_service, "screen_segments", slow_screen)
     transcript = {"segments": [{"id": 1, "text": "hello there"}]}
 
-    gap, _ = asyncio.run(max_loop_gap(lambda: service._screen_hallucinations({"id": "s1"}, transcript)))
+    async def screen(checkpoint: Callable[[], None]) -> None:
+        def observed(segments: list[dict[str, Any]], **_: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+            checkpoint()
+            return segments, []
 
-    assert gap < 0.25
+        monkeypatch.setattr(pipeline_service, "screen_segments", observed)
+        await service._screen_hallucinations({"id": "s1"}, transcript)
+
+    assert loop_answers_during(screen), "the screening ran on the event loop"
     assert transcript["hallucinations"] == []
 
 

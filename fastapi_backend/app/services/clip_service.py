@@ -47,7 +47,7 @@ from app.pipeline.media import MediaPipeline
 from app.services.event_service import EventService
 from app.services.media_preparation import set_video_artifact
 from app.services.pipeline_service import PipelineService
-from app.services.session_service import UPDATE_MAX_ATTEMPTS, SessionMutator, SessionService
+from app.services.session_service import UPDATE_MAX_ATTEMPTS, SessionMutator, SessionPredicate, SessionService
 
 logger = logging.getLogger(__name__)
 
@@ -587,22 +587,31 @@ class ClipService:
             "job": self.jobs.public_job(job),
         }
 
-    async def fail_export(self, session_id: str, message: str, *, job_id: str | None = None) -> None:
+    async def fail_export(
+        self,
+        session_id: str,
+        message: str,
+        *,
+        job_id: str | None = None,
+        only_if: SessionPredicate | None = None,
+    ) -> None:
         """End an export whose job failed for good, and say so once.
 
         Terminal for the export only. The session keeps its status and its
         clip list: the drafts are still a valid segmentation, and whatever was
         already cut stays usable. Nothing is written or announced when the
         record is no longer live (a later export, or one that completed), or
-        is attached to a job other than ``job_id``.
+        is attached to a job other than ``job_id``, or ``only_if`` refuses the
+        session.
         """
         ended = False
 
         def fail(current: dict[str, Any]) -> Any:
             nonlocal ended
-            result = fail_clip_export(current, message, job_id=job_id)
-            ended = result is not False
-            return result
+            ended = (only_if is None or only_if(current)) and (
+                fail_clip_export(current, message, job_id=job_id) is not False
+            )
+            return ended
 
         failed = await self.sessions.update(session_id, fail)
         if not ended:

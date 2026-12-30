@@ -18,6 +18,7 @@ import pytest
 from app.core.config import Settings
 from app.core.exceptions import AppError, EmptyTranscriptError
 from sqlalchemy import select
+from sqlalchemy.exc import DataError, OperationalError
 
 from app.database.models import JobEventRecord
 from app.database.orm import OrmDatabase
@@ -131,6 +132,27 @@ def test_client_errors_are_permanent_and_server_errors_are_transient() -> None:
     assert is_retryable_failure(AppError("unsupported task", status_code=500)) is True
     assert is_retryable_failure(AppError("missing video", status_code=400)) is False
     assert is_retryable_failure(EmptyTranscriptError("no speech")) is False
+
+
+def _database_refused_the_value(_attempt: int = 1) -> DataError:
+    return DataError("INSERT INTO source_videos ...", {}, Exception("integer out of range"))
+
+
+def test_a_value_the_database_refuses_is_permanent_but_a_lost_connection_is_not() -> None:
+    assert is_retryable_failure(_database_refused_the_value()) is False
+    assert is_retryable_failure(OperationalError("SELECT 1", {}, Exception("connection reset"))) is True
+
+
+def test_a_value_the_database_refuses_fails_the_session_after_one_attempt(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("app.services.job_queue_service.compute_retry_backoff_seconds", lambda *_a, **_k: 0.0)
+    pipeline = ScriptedPipeline(failures=99, error_factory=_database_refused_the_value)
+    service = make_service(tmp_path, pipeline)
+
+    job = asyncio.run(run_until_settled(service, "session-refused-value"))
+
+    assert pipeline.attempts == 1
+    assert job["status"] == "failed"
+    assert pipeline.failed_sessions == ["session-refused-value"]
 
 
 # --- the retry loop ---------------------------------------------------------

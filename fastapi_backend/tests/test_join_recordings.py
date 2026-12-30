@@ -383,3 +383,22 @@ def test_silent_program_streams_join_without_an_audio_track(tmp_path: Path) -> N
     joined, _ = join(tmp_path, parts)
     assert joined.method is StitchMethod.COPY and kinds(probe(joined.path)) == ["video"]
     assert abs(float(probe(joined.path)["format"]["duration"]) - 2 * SECONDS) < 0.3
+
+
+@pytest.mark.parametrize("rates", [(48000, 44100), (16000, 48000)])
+@pytest.mark.parametrize("suffix", ["mp4", "mkv", "ts"])
+def test_parts_recorded_at_different_sound_rates_are_heard_in_full(
+    tmp_path: Path, suffix: str, rates: tuple[int, int]
+) -> None:
+    """Copied under the first part's header, the second part's sound is decoded
+    wrongly. The length check cannot see that: the picture is as long as it
+    should be."""
+    parts = [make_part(tmp_path / f"{rate}.{suffix}", extra=("-ar", str(rate))) for rate in rates]
+    joined, _ = join(tmp_path, parts)
+    heard = tmp_path / "heard.wav"
+    ffmpeg("-i", str(joined.path), "-vn", str(heard))
+
+    assert float(probe(heard)["format"]["duration"]) == pytest.approx(2 * SECONDS, abs=0.2)
+    for at in (1, SECONDS + 1, SECONDS + 2):
+        assert tone_at(heard, at) == pytest.approx(440, abs=5)
+    assert f"{rates[1]} Hz" in joined.reasons[0] and f"{rates[0]} Hz" in joined.reasons[0]

@@ -541,7 +541,8 @@ class Settings:
     # legitimate steps (WhisperX, an LLM call under retry/backoff) must never
     # be requeued out from under themselves.
     job_stale_running_timeout_seconds: int = read_int_env("JOB_STALE_RUNNING_TIMEOUT_SECONDS", 900)
-    # How often the periodic reaper scans for stale-running jobs. 0 disables
+    # How often the periodic reaper scans for stale-running jobs, stranded
+    # queued ones and sessions whose job ended without them. 0 disables
     # it (recovery then only happens at the next startup, as before this
     # existed) — same convention as hatchet_redispatch_interval_seconds.
     job_reaper_interval_seconds: int = read_int_env("JOB_REAPER_INTERVAL_SECONDS", 300)

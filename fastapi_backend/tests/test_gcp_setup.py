@@ -72,7 +72,7 @@ def sandbox(tmp_path: Path):
         driver.write_text(
             textwrap.dedent(
                 f"""\
-                export SANDBOX="{tmp_path}" OSCE_SETUP_SOURCE_ONLY=1 PATH="{bin_dir}:$PATH"
+                export SANDBOX="{tmp_path}" OSCE_SETUP_SOURCE_ONLY=1 PATH="$(cd "{bin_dir}" && pwd):$PATH"
                 source "{SCRIPT}"
                 PROJECT=p REGION=r-1 ZONE=r-1-a INSTANCE=osce
                 OSCE_L4_PROFILE=g2-standard-8+nvidia-l4; OSCE_T4_PROFILE=n1-standard-8+nvidia-tesla-t4
