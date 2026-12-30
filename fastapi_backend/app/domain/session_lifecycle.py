@@ -2,8 +2,8 @@ import math
 from typing import Any
 
 from app.core.utils import runtime_seconds, utc_now_iso
-from app.domain.enums import PipelineStep, StepStatus
-from app.domain.sessions import JOB_DRIVEN_STATUSES, SessionStatus
+from app.domain.enums import ClipExportStatus, PipelineStep, StepStatus
+from app.domain.sessions import JOB_DRIVEN_STATUSES, LIVE_CLIP_EXPORT_STATUSES, SessionStatus
 
 
 def fail_session(session: dict, message: str, *, expected_status: SessionStatus | None = None) -> bool | None:
@@ -23,6 +23,27 @@ def cancel_session(session: dict, message: str) -> bool | None:
     if session.get("status") not in JOB_DRIVEN_STATUSES:
         return False
     _end_run(session, SessionStatus.CANCELLED, message)
+    return None
+
+
+def fail_clip_export(session: dict, message: str, *, job_id: str | None = None) -> bool | None:
+    """End an export nobody will run any more: ``clipExport`` ``failed`` with
+    ``message``. Only a record still ``queued``/``running`` moves, so a result
+    that landed meanwhile is never overwritten. The session's own status and
+    its clip list are untouched: the drafts are still a valid split.
+
+    ``job_id`` names the job being ended. A record attached to another job is
+    a newer export's (once the old job is terminal the session is unoccupied,
+    so a new export may already have written its plan) and is left alone. A
+    record with no job attached yet is ended: if it is a newer request's, its
+    own job's start writes ``running`` again."""
+    export = session.get("clipExport")
+    if not isinstance(export, dict) or str(export.get("status")) not in LIVE_CLIP_EXPORT_STATUSES:
+        return False
+    attached = export.get("jobId")
+    if job_id is not None and attached and str(attached) != str(job_id):
+        return False
+    export.update({"status": ClipExportStatus.FAILED, "phase": None, "endedAt": utc_now_iso(), "error": message})
     return None
 
 

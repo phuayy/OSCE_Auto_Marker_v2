@@ -26,8 +26,10 @@ if str(BACKEND_DIR) not in sys.path:
 
 from app.core.env import read_bool_env, read_float_env, read_int_env  # noqa: E402
 from app.core.scorer_utils import (  # noqa: E402
+    SheetCheck,
     clip_text,
     enforce_expected_criteria_array,
+    evidence_timestamp_range_issue,
     extract_json_from_text,
     extract_primary_json_dict_from_model_output,
     format_response_content_for_log,
@@ -37,6 +39,8 @@ from app.core.scorer_utils import (  # noqa: E402
     read_generic_text,
     read_json_transcript_text,
     safe_extract_payload,
+    transcript_end_seconds,
+    unusable_sheet_reasons,
 )
 from app.core.utils import write_text_atomic  # noqa: E402
 from app.llm.panel import MIN_PANEL_MARKERS, TieBreak  # noqa: E402
@@ -54,6 +58,7 @@ from app.llm.router import LLMRouter  # noqa: E402
 from app.llm.runtime import (  # noqa: E402
     build_router_from_env,
     request_defaults_from_env,
+    request_timeout_from_env,
 )
 
 __all__ = [
@@ -72,6 +77,7 @@ __all__ = [
     "build_router_from_env",
     "describe_routing",
     "request_defaults_from_env",
+    "request_timeout_from_env",
     "validator_from",
     "create_completion",
     "read_bool_env",
@@ -89,6 +95,10 @@ __all__ = [
     "read_generic_text",
     "read_json_transcript_text",
     "safe_extract_payload",
+    "SheetCheck",
+    "evidence_timestamp_range_issue",
+    "transcript_end_seconds",
+    "unusable_sheet_reasons",
 ]
 
 

@@ -16,7 +16,7 @@ GATE_DIR = Path(__file__).resolve().parents[2] / "deploy" / "gcp" / "gate"
 sys.path.insert(0, str(GATE_DIR))
 
 from osce_gate.auth import COOKIE_NAME, Allowlist, SessionCookie  # noqa: E402
-from osce_gate.compute import InstanceState  # noqa: E402
+from osce_gate.compute import InstanceState, OperationResult  # noqa: E402
 from osce_gate.history import MemoryHistory  # noqa: E402
 from osce_gate.main import GateConfig, create_app  # noqa: E402
 from osce_gate.stages import Observation, BootValue, checklist, derive_stage, describe, parse_boot_value  # noqa: E402
@@ -44,8 +44,8 @@ class FakeCompute:
     def get_boot_attribute(self) -> str | None:
         return self.boot
 
-    def operation_error(self, operation: str) -> str | None:
-        return self.op_error
+    def get_operation(self, operation: str) -> OperationResult | None:
+        return OperationResult(name=operation, done=True, error_message=self.op_error)
 
 
 def _config(**overrides) -> GateConfig:
@@ -251,7 +251,6 @@ def test_the_page_is_served() -> None:
 
 # --- GPU fallback (GATE_MACHINE_PROFILES) -------------------------------------
 
-from osce_gate.compute import OperationResult  # noqa: E402
 from osce_gate.hardware import MachineProfile, gpu_label, parse_profiles, start_preferred  # noqa: E402
 
 L4_THEN_T4 = parse_profiles("g2-standard-8, n1-standard-8+nvidia-tesla-t4")

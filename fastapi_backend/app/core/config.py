@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from app.core.env import read_bool_env, read_csv_env, read_float_env, read_int_env
+from app.core.env import read_bool_env, read_csv_env, read_float_env, read_int_env, read_seconds_env
 from app.domain.enums import PlaybackEncoder
 from app.domain.session_names import SESSION_NAME_MAX_LENGTH
 from app.pipeline.audio_filters import validate_filter_chain
@@ -541,7 +541,8 @@ class Settings:
     # legitimate steps (WhisperX, an LLM call under retry/backoff) must never
     # be requeued out from under themselves.
     job_stale_running_timeout_seconds: int = read_int_env("JOB_STALE_RUNNING_TIMEOUT_SECONDS", 900)
-    # How often the periodic reaper scans for stale-running jobs. 0 disables
+    # How often the periodic reaper scans for stale-running jobs, stranded
+    # queued ones and sessions whose job ended without them. 0 disables
     # it (recovery then only happens at the next startup, as before this
     # existed) — same convention as hatchet_redispatch_interval_seconds.
     job_reaper_interval_seconds: int = read_int_env("JOB_REAPER_INTERVAL_SECONDS", 300)
@@ -1099,9 +1100,9 @@ class Settings:
                 f"PLAYBACK_ENCODER={self.playback_encoder!r} is not one of "
                 f"{', '.join(encoder.value for encoder in PlaybackEncoder)}; treated as auto."
             )
-        total_timeout = read_float_env("LLM_TOTAL_TIMEOUT_SECONDS", 0.0)
-        request_timeout = read_float_env(
-            "LLM_REQUEST_TIMEOUT_SECONDS", read_float_env("NVIDIA_REQUEST_TIMEOUT_SECONDS", 360.0)
+        total_timeout = read_seconds_env("LLM_TOTAL_TIMEOUT_SECONDS", default=0.0)
+        request_timeout = read_seconds_env(
+            "LLM_REQUEST_TIMEOUT_SECONDS", "NVIDIA_REQUEST_TIMEOUT_SECONDS", default=360.0
         )
         if 0 < total_timeout < request_timeout:
             warnings.append(

@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from sqlalchemy import func, select
 
+from app.core.utils import utc_iso
 from app.database.models import CorpusRecord, utc_now
 from app.database.orm import OrmDatabase
 
@@ -88,8 +89,8 @@ def _record_to_dict(record: CorpusRecord) -> dict[str, Any]:
         "id": record.id,
         "name": record.name,
         "terms": list(record.terms or []),
-        "createdAt": record.created_at.isoformat() if record.created_at else None,
-        "updatedAt": record.updated_at.isoformat() if record.updated_at else None,
+        "createdAt": utc_iso(record.created_at) if record.created_at else None,
+        "updatedAt": utc_iso(record.updated_at) if record.updated_at else None,
     }
 
 

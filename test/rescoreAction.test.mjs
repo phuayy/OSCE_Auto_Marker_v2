@@ -5,11 +5,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  RESCORE_KEPT_NOTE,
   describeRescoreResult,
   rescoreAvailability,
   rescoreEndpoint,
   rescorePayload,
   rescoreRequest,
+  rescoreRubricKeepLabel,
 } from '../src/lib/rescoreAction.js';
 
 const done = { status: 'completed' };
@@ -127,4 +129,29 @@ test('the request: one session, a clip batch, or several sessions in one bulk ca
   const bulk = rescoreRequest({ sessionIds: ids }, payload);
   assert.deepEqual(bulk, { url: '/api/sessions/bulk', json: { action: 'rescore', sessionIds: ['x', 'y'], options: payload } });
   assert.notEqual(bulk.json.sessionIds, ids, 'the caller\'s array is copied, not shared');
+});
+
+test('a chosen rubric version travels only with the communication branch (audit C3)', () => {
+  assert.deepEqual(rescorePayload({ communication: true }, { communicationRubricVersionId: 'v2' }), {
+    branches: ['communication'],
+    communicationRubricVersionId: 'v2',
+  });
+  // Blank means "keep what each session is pinned to" (a clip takes its recording's): nothing sent.
+  assert.deepEqual(rescorePayload({ communication: true }, { communicationRubricVersionId: '' }), {
+    branches: ['communication'],
+  });
+  // The server refuses a version without the communication branch, so it is never sent.
+  assert.deepEqual(rescorePayload({ content: true }, { communicationRubricVersionId: 'v2' }), { branches: ['content'] });
+  // The bulk request carries it in its options.
+  const payload = rescorePayload({ communication: true }, { communicationRubricVersionId: 'v2' });
+  assert.deepEqual(rescoreRequest({ sessionIds: ['a'] }, payload).json.options, payload);
+});
+
+test('the dialog does not promise a rubric the re-score will not use (audit C3)', () => {
+  assert.doesNotMatch(RESCORE_KEPT_NOTE, /current rubric/);
+  assert.match(rescoreRubricKeepLabel({ clips: true }), /recording/);
+  assert.match(rescoreRubricKeepLabel({}), /keep/i);
+  // One clip re-scored on its own takes its recording's version too: no "keep".
+  assert.match(rescoreRubricKeepLabel({ clipChild: true }), /recording/);
+  assert.doesNotMatch(rescoreRubricKeepLabel({ clipChild: true }), /keep/i);
 });

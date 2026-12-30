@@ -35,9 +35,13 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import json
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import Any
+from urllib.parse import quote
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -160,6 +164,35 @@ def mask_secret(value: str, *, visible: int = 4) -> str:
     return f"{'•' * 6}{text[-visible:]}"
 
 
+# The shortest value worth masking: anything shorter turns up in ordinary text.
+MIN_REDACTED_LENGTH = 8
+
+
+def credential_spellings(*given: Any) -> tuple[str, ...]:
+    """What ``redact_secrets`` has to look for so none of ``given`` survives.
+
+    Each item is a credential, or a dict or list whose every text may be one (a
+    custom provider's extra headers). A value is looked for whole and by its
+    last word ("Bearer <token>" is echoed without its scheme), as it is, as JSON
+    writes it and as a URL writes it. Longest first, so a value inside another
+    is not masked before it.
+    """
+    spelled: set[str] = set()
+
+    def collect(value: Any) -> None:
+        if isinstance(value, Mapping):
+            value = list(value.values())
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                collect(item)
+        elif isinstance(value, str):
+            for part in (value.strip(), *value.split()[-1:]):
+                spelled.update((part, json.dumps(part)[1:-1], quote(part, safe=""), quote(part)))
+
+    collect(given)
+    return tuple(sorted((form for form in spelled if len(form) >= MIN_REDACTED_LENGTH), key=len, reverse=True))
+
+
 def redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
     """Strip any literal key out of a message before it is returned or logged.
 
@@ -170,6 +203,6 @@ def redact_secrets(text: str, secrets: tuple[str, ...]) -> str:
     result = str(text or "")
     for secret in secrets:
         candidate = str(secret or "").strip()
-        if len(candidate) >= 8 and candidate in result:
+        if len(candidate) >= MIN_REDACTED_LENGTH and candidate in result:
             result = result.replace(candidate, mask_secret(candidate))
     return result

@@ -68,7 +68,7 @@ from app.mail import EmailDeliveryError, EmailSender, templates
 from app.mail.links import invite_link, password_reset_link
 from app.repositories.user_repository import UserRepository, as_utc
 from app.services.auth_service import AuthService
-from app.services.user_directory import UserDirectory
+from app.services.user_directory import UserDirectory, UserSnapshot
 
 
 logger = logging.getLogger(__name__)
@@ -387,8 +387,6 @@ class UserAdminService:
 
     async def resend_invite(self, user_id: str, *, actor_id: str | None = None, actor_name: str = "") -> InviteOutcome:
         record = await self._require(user_id)
-        if record.status != UserStatus.INVITED.value:
-            raise UserConflictError("Only an account that has not yet been activated can be re-invited.")
         delivery = await self._send_invitation(record, actor_id=actor_id, actor_name=actor_name)
         invite = await self.repository.pending_token(record.id, ActionTokenPurpose.INVITE)
         return InviteOutcome(user=self.repository.to_public(record, invite=invite), delivery=delivery)
@@ -396,14 +394,11 @@ class UserAdminService:
     async def _send_invitation(self, record: UserRecord, *, actor_id: str | None, actor_name: str) -> DeliveryOutcome:
         if not record.email:
             raise UserConflictError("This account has no email address to invite.")
-        raw = new_action_token()
-        expires_at = self._clock() + timedelta(hours=self.settings.invite_token_ttl_hours)
-        await self.repository.issue_token(
-            user_id=record.id,
-            purpose=ActionTokenPurpose.INVITE,
-            token_hash=hash_action_token(raw),
-            expires_at=expires_at,
-            created_by=actor_id,
+        raw = await self._record_link(
+            record.id,
+            ActionTokenPurpose.INVITE,
+            ttl=timedelta(hours=self.settings.invite_token_ttl_hours),
+            actor_id=actor_id,
         )
         link = invite_link(self.settings.app_public_url, raw)
         message = templates.invitation(
@@ -414,6 +409,32 @@ class UserAdminService:
             expires_hours=self.settings.invite_token_ttl_hours,
         )
         return await self._deliver(message, link=link)
+
+    async def _record_link(
+        self, user_id: str, purpose: ActionTokenPurpose, *, ttl: timedelta, actor_id: str | None
+    ) -> str:
+        """Mint a link the account may have now; answers its raw token.
+
+        Judged and recorded under the lock every account change holds: a
+        suspension voids the links on record, so one recorded just after it on
+        an earlier judgement would work again once the account is re-enabled.
+        The email goes out after the lock is released.
+        """
+        raw = new_action_token()
+        async with self.repository.active_admins_locked():
+            status = (await self._require(user_id)).status
+            if purpose is ActionTokenPurpose.INVITE and status != UserStatus.INVITED.value:
+                raise UserConflictError("Only an account that has not yet been activated can be re-invited.")
+            if purpose is ActionTokenPurpose.PASSWORD_RESET and status != UserStatus.ACTIVE.value:
+                raise UserConflictError("Only an active account can be sent a password reset.")
+            await self.repository.issue_token(
+                user_id=user_id,
+                purpose=purpose,
+                token_hash=hash_action_token(raw),
+                expires_at=self._clock() + ttl,
+                created_by=actor_id,
+            )
+        return raw
 
     async def _deliver(self, message: Any, *, link: str) -> DeliveryOutcome:
         visible_link = link if self.invite_link_visible() else None
@@ -514,8 +535,6 @@ class UserAdminService:
     async def send_password_reset(self, user_id: str, *, actor_id: str | None = None) -> DeliveryOutcome:
         """Admin-triggered: a reset link for an active account that has an address."""
         record = await self._require(user_id)
-        if record.status != UserStatus.ACTIVE.value:
-            raise UserConflictError("Only an active account can be sent a password reset.")
         if not record.email:
             raise UserConflictError("This account has no email address to send a reset to.")
         return await self._send_reset(record, actor_id=actor_id)
@@ -538,19 +557,20 @@ class UserAdminService:
         self._tasks.spawn(self._send_requested_reset(record), name="password-reset-request")
 
     async def _send_requested_reset(self, record: UserRecord) -> None:
-        outcome = await self._send_reset(record, actor_id=None)
+        try:
+            outcome = await self._send_reset(record, actor_id=None)
+        except UserAdminError as error:
+            logger.info("No password-reset email was sent: %s", error.message)  # disabled or deleted since the lookup
+            return
         if not outcome.sent and outcome.error:
             logger.warning("Password-reset email to %s failed: %s", record.email, outcome.error)
 
     async def _send_reset(self, record: UserRecord, *, actor_id: str | None) -> DeliveryOutcome:
-        raw = new_action_token()
-        expires_at = self._clock() + timedelta(minutes=self.settings.password_reset_token_ttl_minutes)
-        await self.repository.issue_token(
-            user_id=record.id,
-            purpose=ActionTokenPurpose.PASSWORD_RESET,
-            token_hash=hash_action_token(raw),
-            expires_at=expires_at,
-            created_by=actor_id,
+        raw = await self._record_link(
+            record.id,
+            ActionTokenPurpose.PASSWORD_RESET,
+            ttl=timedelta(minutes=self.settings.password_reset_token_ttl_minutes),
+            actor_id=actor_id,
         )
         link = password_reset_link(self.settings.app_public_url, raw)
         message = templates.password_reset(
@@ -597,42 +617,55 @@ class UserAdminService:
         return ""
 
     async def accept_invitation(self, raw_token: str, *, password: str, display_name: str | None = None) -> dict[str, Any]:
-        """Set the first password and activate the account. The policy is
-        checked *before* the token is consumed, so a weak first attempt does
-        not burn the link."""
-        token, user = await self._checked_token(raw_token, ActionTokenPurpose.INVITE)
-        self._check_password(password, user)
-        await self._consume(token, ActionTokenPurpose.INVITE)
-        password_hash = await asyncio.to_thread(hash_password, password, self.settings.auth_bcrypt_rounds)
+        """Set the first password and activate the account."""
         name = normalize_display_name(display_name) if display_name is not None else None
 
         def mutate(row: UserRecord) -> None:
-            row.password_hash = password_hash
             row.status = UserStatus.ACTIVE.value
-            row.token_version = int(row.token_version or 0) + 1
             if name is not None:
                 row.display_name = name
 
-        updated = await self.repository.update(user.id, mutate)
+        updated = await self._set_password_by_link(raw_token, ActionTokenPurpose.INVITE, password, mutate)
         self.directory.invalidate("invitation accepted")
-        assert updated is not None
         return self.repository.to_public(updated)
 
     async def reset_password(self, raw_token: str, *, password: str) -> dict[str, Any]:
-        token, user = await self._checked_token(raw_token, ActionTokenPurpose.PASSWORD_RESET)
-        self._check_password(password, user)
-        await self._consume(token, ActionTokenPurpose.PASSWORD_RESET)
-        password_hash = await asyncio.to_thread(hash_password, password, self.settings.auth_bcrypt_rounds)
-
-        def mutate(row: UserRecord) -> None:
-            row.password_hash = password_hash
-            row.token_version = int(row.token_version or 0) + 1
-
-        updated = await self.repository.update(user.id, mutate)
+        updated = await self._set_password_by_link(raw_token, ActionTokenPurpose.PASSWORD_RESET, password)
         self.directory.invalidate("password reset")
-        assert updated is not None
         self._tasks.spawn(self._notify_password_changed(updated), name="password-changed-notice")
         return self.repository.to_public(updated)
+
+    async def _set_password_by_link(
+        self,
+        raw_token: str,
+        purpose: ActionTokenPurpose,
+        password: str,
+        mutate: Callable[[UserRecord], None] = lambda _row: None,
+    ) -> UserRecord:
+        """Spend the link and write the password, as one change to the account.
+
+        The policy is checked *before* the token is consumed, so a weak first
+        attempt does not burn the link. The link is then judged twice: before
+        the hash, so a dead one costs no bcrypt, and again inside the write's
+        own transaction, because an admin can disable or delete the account
+        while the hash runs. ``active_admins_locked`` is what every such change
+        holds, so whichever commits first is what the other one judges.
+        """
+        _token, user = await self._checked_token(raw_token, purpose)
+        self._check_password(password, user)
+        password_hash = await asyncio.to_thread(hash_password, password, self.settings.auth_bcrypt_rounds)
+
+        def write(row: UserRecord) -> None:
+            row.password_hash = password_hash
+            row.token_version = int(row.token_version or 0) + 1
+            mutate(row)
+
+        async with self.repository.active_admins_locked():
+            token, user = await self._checked_token(raw_token, purpose)
+            await self._consume(token, purpose)
+            updated = await self.repository.update(user.id, write)
+        assert updated is not None
+        return updated
 
     async def change_own_password(self, user_id: str, *, current_password: str, new_password: str) -> dict[str, Any]:
         """Verify the current password, set the new one, end every other
@@ -649,12 +682,29 @@ class UserAdminService:
             row.password_hash = password_hash
             row.token_version = int(row.token_version or 0) + 1
 
-        await self.repository.update(record.id, mutate)
+        async with self.repository.active_admins_locked():
+            current = await self._require(record.id)
+            if current.token_version != record.token_version:
+                # A reset or a suspension landed while bcrypt ran: the password
+                # verified above no longer speaks for this account.
+                raise UserConflictError("This account changed while its password was being set. Sign in again.")
+            updated = await self.repository.update(record.id, mutate)
         self.directory.invalidate("password changed")
-        snapshot = await self.directory.get(record.id)
-        assert snapshot is not None
-        self._tasks.spawn(self._notify_password_changed(record), name="password-changed-notice")
-        return self.auth.issue_session_token(snapshot)
+        assert updated is not None
+        self._tasks.spawn(self._notify_password_changed(updated), name="password-changed-notice")
+        # From the row this call wrote, not a fresh read: a token minted from a
+        # later version would survive whatever moved the version on.
+        return self.auth.issue_session_token(
+            UserSnapshot(
+                id=updated.id,
+                username=updated.username,
+                role=UserRole(updated.role),
+                status=UserStatus(updated.status),
+                token_version=updated.token_version,
+                display_name=updated.display_name or "",
+                email=updated.email or "",
+            )
+        )
 
     async def _checked_token(self, raw_token: str, purpose: ActionTokenPurpose) -> tuple[UserActionTokenRecord, UserRecord]:
         found = await self.repository.peek_token(hash_action_token(raw_token), purpose)

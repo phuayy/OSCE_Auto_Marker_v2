@@ -38,12 +38,20 @@ function Test-CommandExists {
     return [bool](Get-Command $Name -ErrorAction SilentlyContinue)
 }
 
+# Under 'Stop', Windows PowerShell 5.1 turns any stderr line of a redirected
+# program into a terminating error: `docker info` warns there while healthy.
+function Invoke-Native {
+    param([Parameter(Mandatory)][scriptblock]$Command)
+    $ErrorActionPreference = 'Continue'
+    & $Command 2>&1
+}
+
 $config = Get-OsceHostConfig -Path $HostConfig
 
 # --- GPU driver -------------------------------------------------------------
 if (Test-CommandExists 'nvidia-smi') {
     try {
-        $null = & nvidia-smi 2>&1
+        $null = Invoke-Native { & nvidia-smi }
         if ($LASTEXITCODE -eq 0) {
             Add-Result 'nvidia-smi runs' 'PASS'
         } else {
@@ -101,7 +109,7 @@ if ($null -eq $cfSvc) {
 
 # --- AC sleep policy -------------------------------------------------------------
 try {
-    $powercfgOutput = & powercfg /q SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 2>&1
+    $powercfgOutput = Invoke-Native { & powercfg /q SCHEME_CURRENT SUB_SLEEP STANDBYIDLE }
     # "Current AC Power Setting Index: 0x00000000"  --  0 = never sleep on AC.
     $acLine = $powercfgOutput | Where-Object { $_ -match 'Current AC Power Setting Index' } | Select-Object -First 1
     if ($acLine -and $acLine -match '0x0+$') {
@@ -293,7 +301,7 @@ if ($config.dockerMode -eq 'wsl-engine') {
 
     # --- wsl.exe -l -q lists wslDistro -------------------------------------------------------------
     try {
-        $wslListRaw = & wsl.exe -l -q 2>&1
+        $wslListRaw = Invoke-Native { & wsl.exe -l -q }
         # wsl.exe's captured output is UTF-16 with embedded NUL bytes between
         # characters; strip them before splitting into lines.
         $wslListClean = ($wslListRaw -join "`n") -replace "`0", ''
@@ -311,14 +319,14 @@ if ($config.dockerMode -eq 'wsl-engine') {
 # --- Docker reachable per dockerMode -------------------------------------------------------------
 try {
     if ($config.dockerMode -eq 'wsl-engine') {
-        $wslCheck = & wsl.exe -d $config.wslDistro -- docker info 2>&1
+        $wslCheck = Invoke-Native { & wsl.exe -d $config.wslDistro -- docker info }
         if ($LASTEXITCODE -eq 0) {
             Add-Result 'Docker reachable (wsl-engine)' 'PASS' "distro '$($config.wslDistro)'"
         } else {
             Add-Result 'Docker reachable (wsl-engine)' 'FAIL' "docker info failed in distro '$($config.wslDistro)' (exit $LASTEXITCODE)  --  is Docker Engine running there? (wsl.exe -d $($config.wslDistro) -u root -- systemctl start docker)"
         }
     } elseif ($config.dockerMode -eq 'desktop') {
-        $dockerCheck = & docker info 2>&1
+        $dockerCheck = Invoke-Native { & docker info }
         if ($LASTEXITCODE -eq 0) {
             Add-Result 'Docker reachable (desktop)' 'PASS'
         } else {

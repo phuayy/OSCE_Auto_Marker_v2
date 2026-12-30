@@ -5,8 +5,10 @@ import contextlib
 import logging
 import random
 import socket
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any
 from uuid import uuid4
 
@@ -16,7 +18,7 @@ from app.core.logging_utils import log_context
 from app.core.pagination_cursor import decode_cursor as decode_page_cursor
 from app.core.pagination_cursor import encode_cursor as encode_page_cursor
 from app.core.utils import exception_message, parse_iso, utc_now_iso
-from app.domain.enums import JobLane, TaskType
+from app.domain.enums import JobLane, MediaPreparationStatus, TaskType
 from app.domain.jobs import (
     ACTIVE_JOB_STATUSES,
     FINISHED_JOB_STATUSES,
@@ -25,8 +27,9 @@ from app.domain.jobs import (
     JobStatus,
 )
 from app.domain.session_lifecycle import cancel_session, fail_session
-from app.domain.sessions import JOB_DRIVEN_STATUSES, PENDING_MEDIA_STATUSES, SessionStatus
+from app.domain.sessions import JOB_DRIVEN_STATUSES, LIVE_CLIP_EXPORT_STATUSES, PENDING_MEDIA_STATUSES, SessionStatus
 from app.repositories.job_repository import DISPATCH_PAYLOAD_KEY, LEGACY_DISPATCH_RUN_ID_KEY, JobRepository
+from app.repositories.session_repository import LOADED_VERSION_KEY
 from app.services.event_service import EventService
 from app.services.job_tasks import (
     JOB_TASK_TYPES,
@@ -38,12 +41,15 @@ from app.services.job_tasks import (
     queue_owns_session_status,
     session_busy_message,
     task_abandon,
+    task_cancelled_message,
+    task_final_failure,
     task_handed_on,
     task_lane,
 )
-from app.services.media_preparation import CANCELLED_MESSAGE, INTERRUPTED_MESSAGE
-from app.services.session_service import SessionService
+from app.services.media_preparation import INTERRUPTED_MESSAGE, STOPPED_MESSAGE
+from app.services.session_service import SessionPredicate, SessionService
 from app.storage import ObjectStorage
+from app.storage.base import source_is_purged
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +73,47 @@ def compute_retry_backoff_seconds(
     """
     if attempt <= 1:
         return 0.0
-    ceiling = min(cap, base * (2 ** (attempt - 2)))
+    # Bounded: a runner waiting out a database outage has no last attempt, and
+    # 2**1024 does not fit the float it is multiplied by.
+    ceiling = min(cap, base * (2 ** min(attempt - 2, 64)))
     half = ceiling / 2
     return round(half + random.uniform(0, half), 3)
+
+
+def _stored_object(file_meta: dict[str, Any]) -> dict[str, Any]:
+    """Which object a source record names: its storage ref, minus where a copy is."""
+    return {key: value for key, value in (file_meta.get("storageRef") or {}).items() if key != "localPath"}
+
+
+def adopt_source_paths(current: dict[str, Any], prepared: dict[str, Any]) -> Any:
+    """Session mutator: take over the local paths ``prepare_session_sources`` resolved.
+
+    Only the paths, on the row as it is now: preparing can be a long download,
+    and the snapshot in ``prepared`` predates whatever was written meanwhile
+    (a finished media preparation, a swapped case study). A source that now
+    names another object, or was purged, keeps its own record.
+    """
+    changed = False
+    for kind in ("video", "caseStudy"):
+        source = (prepared.get("files") or {}).get(kind) or {}
+        target = (current.get("files") or {}).get(kind) or {}
+        if not source.get("storageRef") or source_is_purged(target) or _stored_object(target) != _stored_object(source):
+            continue
+        for record, resolved, key in (
+            (target, source, "absolutePath"),
+            (target["storageRef"], source["storageRef"], "localPath"),
+        ):
+            if record.get(key) != resolved.get(key):
+                record[key] = resolved.get(key)
+                changed = True
+    return None if changed else False
+
+
+def _being_cancelled() -> bool:
+    """Whether the current task was asked to stop, even if an error took the
+    place of the ``CancelledError`` on its way here."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 class FinalJobFailure(RuntimeError):
@@ -97,6 +141,45 @@ class JobRunResult:
         return self.error is not None
 
 
+@dataclass(frozen=True)
+class _Orphan:
+    """A session that says a job is working on it, read when none was."""
+
+    session: dict[str, Any]
+    # Its jobs of the task types that would be, none queued or running.
+    jobs: list[dict[str, Any]]
+
+    def job(self, job_id: Any) -> dict[str, Any] | None:
+        return next((job for job in self.jobs if job["id"] == job_id), None)
+
+    def unchanged(self, current: dict[str, Any]) -> bool:
+        """Whether ``current`` is still the document that was judged. Any write
+        since may be a run admitted, a newer export's plan or another process
+        settling it, so the judgement no longer holds."""
+        return current.get(LOADED_VERSION_KEY) == self.session.get(LOADED_VERSION_KEY)
+
+
+def _run_job_of(orphan: _Orphan) -> dict[str, Any] | None:
+    """``session.job`` names the job of the current run (``_admit`` clears it)."""
+    return orphan.job((orphan.session.get("job") or {}).get("id"))
+
+
+def _export_job_of(orphan: _Orphan) -> dict[str, Any] | None:
+    return orphan.job((orphan.session.get("clipExport") or {}).get("jobId"))
+
+
+def _media_job_of(orphan: _Orphan) -> dict[str, Any] | None:
+    """The media record names no job, so the last one queued is its own,
+    unless the record was ``queued`` after it: that request never got a job."""
+    media = ((orphan.session.get("files") or {}).get("video") or {}).get("media") or {}
+    job = max(orphan.jobs, key=lambda job: job["queuedAt"] or "", default=None)
+    if job is not None and media.get("status") == MediaPreparationStatus.QUEUED:
+        requested, queued = parse_iso(media.get("updatedAt")), parse_iso(job["queuedAt"])
+        if requested is not None and queued is not None and queued < requested:
+            return None
+    return job
+
+
 class JobQueueService:
     def __init__(
         self,
@@ -115,6 +198,8 @@ class JobQueueService:
         self.clips: Any = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._worker_id = f"{socket.gethostname()}:{uuid4()}"
+        # Leases of the runs executing in this process right now.
+        self._live_leases: set[str] = set()
         self._lane_semaphores: dict[JobLane, asyncio.Semaphore] = {}
         # Serialises the find_active -> insert critical section so two concurrent
         # enqueue/create calls for the same session cannot both create a job.
@@ -128,117 +213,236 @@ class JobQueueService:
         await self.repository.initialize()
         if recover_interrupted:
             queued_jobs = await self.repository.recover_interrupted_jobs()
-            # Only the process that owns recovery may declare sessions orphaned:
-            # a Hatchet worker booting beside a live API would otherwise fail
-            # sessions whose jobs are running in the other process. Runs after
-            # recovery (so requeued rows count as in progress) and before dispatch
-            # (so a job that fails on claim finds its session already reconciled).
-            await self.reconcile_orphaned_sessions()
-            await self.reconcile_orphaned_media()
+            # Only the process that owns recovery may judge sessions however
+            # recently they were written: a Hatchet worker booting beside a live
+            # API would otherwise fail one the API is admitting right now. Runs
+            # after recovery (so requeued rows count as in progress) and before
+            # dispatch (so a job that fails on claim finds its session already
+            # reconciled).
+            await self.reconcile_orphans()
         else:
             queued_jobs = await self.repository.list_queued()
         if dispatch_queued:
             for job in queued_jobs:
                 await self._dispatch(job)
 
-    async def reconcile_orphaned_sessions(self) -> list[str]:
-        """Fail sessions that say a job is working on them when no job row is.
+    async def reconcile_orphans(self, *, untouched_for_seconds: int | None = None) -> None:
+        """Settle every session, video conversion and clip export that says a
+        job is working on it when none is.
 
-        A session reaches ``queued``/``processing`` in three ways: the queue
-        moved it there, an admission (``SessionMaintenanceService._admit``) set
-        ``queued`` and the process died before its job was queued, or a job
-        exhausted its retries in a way that never reached ``_fail_session``. In the last two cases nothing will ever
-        write the session again — it shows "Processing…" forever, cannot be
-        opened, and ``/rerun`` refuses it as in-flight. The job table is the
-        authority, and only a queued or running job of a task type that owns
-        session status can move such a session: a side task (``prepare_media``,
-        ``export_clips``) never writes ``status``, and a job still waiting for
-        its upload is never dispatched. A session claiming to be in flight
-        without such a row is terminal, and saying so is what hands it back to
-        the user.
+        A job's end is two writes, its row and then the session, and so is an
+        admission, the session and then the job. A database error or a crash
+        between the two leaves a session nothing will ever write again: it
+        shows "Processing…", cannot be opened, and a re-run is refused as
+        in-flight. The job rows are the authority. When the job the session was
+        waiting for has ended, its outcome is the session's; when there is no
+        such job, the session failed.
 
-        The sessions are read before the jobs: upload recovery resumes an
-        interrupted assembly beside this sweep, and its commit queues the run's
-        job in the same transaction that moves the session to ``queued``. A
-        session seen in flight therefore has its job in the read that follows;
-        the other order fails a run that is about to start.
+        ``untouched_for_seconds`` is for a sweep beside live requests
+        (``stale_job_reaper_loop``), where a recent write may be the first of
+        such a pair with the second on its way. At startup nothing is running
+        and it is ``None``: a restart is then also why a job is missing.
         """
-        in_flight = [
-            str(entry.get("id") or "")
-            for entry in await self.sessions.list_sessions()
-            if str(entry.get("status") or "") in JOB_DRIVEN_STATUSES and entry.get("id")
-        ]
-        driven = await self.repository.in_progress_session_ids(STATUS_OWNING_TASK_TYPES)
-        orphaned: list[str] = []
-        for session_id in in_flight:
-            if session_id in driven:
-                continue
-            orphaned.append(session_id)
-            await self._fail_session(
-                session_id,
-                AppError(
-                    "Processing was interrupted by a server restart and no job remains to resume it. "
-                    "Re-run the session to score it again.",
-                    status_code=503,
-                    retryable=False,
-                ),
-                "Processing was interrupted by a server restart.",
-            )
-        if orphaned:
-            logger.warning(
-                "Startup reconciliation: %d session(s) were in flight with no job able to move them and were marked failed: %s",
-                len(orphaned),
-                ", ".join(orphaned),
-            )
-        return orphaned
+        await self.reconcile_orphaned_sessions(untouched_for_seconds=untouched_for_seconds)
+        await self.reconcile_orphaned_media(untouched_for_seconds=untouched_for_seconds)
+        await self.reconcile_orphaned_exports(untouched_for_seconds=untouched_for_seconds)
 
-    async def reconcile_orphaned_media(self) -> list[str]:
+    async def reconcile_orphaned_sessions(self, *, untouched_for_seconds: int | None = None) -> list[str]:
+        """Settle sessions in flight that no job row can move.
+
+        Only a queued or running job of a task type that owns session status
+        can: a side task (``prepare_media``, ``export_clips``) never writes
+        ``status``, and a job still waiting for its upload is never dispatched.
+        """
+        reason = "was interrupted by a server restart" if untouched_for_seconds is None else "stopped before it finished"
+        lost = f"Processing {reason} and no job remains to resume it. Re-run the session to score it again."
+
+        async def settle(orphan: _Orphan) -> bool | None:
+            if orphan.session.get("status") not in JOB_DRIVEN_STATUSES:
+                return False
+            session_id = str(orphan.session["id"])
+            job = _run_job_of(orphan) or {}
+            if job.get("status") == JobStatus.CANCELLED:
+                message = str(job.get("error") or "Job cancelled.")
+                await self.sessions.update(
+                    session_id, lambda current: orphan.unchanged(current) and cancel_session(current, message)
+                )
+                return None
+            message = str(job.get("error") or "Job failed.") if job.get("status") == JobStatus.FAILED else lost
+            await self.pipeline.mark_session_failed(
+                session_id, AppError(message, status_code=503, retryable=False), only_if=orphan.unchanged
+            )
+            return None
+
+        return await self._settle_orphans(
+            "a run",
+            lambda entry: str(entry.get("status") or "") in JOB_DRIVEN_STATUSES,
+            STATUS_OWNING_TASK_TYPES,
+            settle,
+            untouched_for_seconds,
+        )
+
+    async def reconcile_orphaned_media(self, *, untouched_for_seconds: int | None = None) -> list[str]:
         """End the media preparation of sessions whose ``prepare_media`` job is gone.
 
-        ``prepare_media`` does not own ``session.status``, so the session
-        reconciliation above never sees it: a restart (or a job lost some other
-        way) would leave ``files.video.media`` at ``queued``/``running`` — a
-        spinner and a progress bar nothing will ever finish. The job table is
-        the authority: a session claiming a pending preparation with no active
-        ``prepare_media`` row is marked failed, which the workspace answers with
-        its "Try again" button. A purged video or a session with no ``media``
-        projects ``media: null`` and is skipped. Same gating as
-        ``reconcile_orphaned_sessions`` (only the process that owns recovery),
-        and the same read order for the same reason: sessions first, then jobs.
+        ``prepare_media`` does not own ``session.status``, so the session sweep
+        never sees it: ``files.video.media`` would stay ``queued``/``running``,
+        a spinner and a progress bar nothing will ever finish. Marked failed,
+        the workspace offers its "Try again" button. A purged video or a session
+        with no ``media`` projects ``media: null`` and is skipped.
         """
-        pending = [
-            str(entry.get("id") or "")
-            for entry in await self.sessions.list_sessions()
-            if entry.get("id") and (entry.get("media") or {}).get("status") in PENDING_MEDIA_STATUSES
-        ]
-        active = await self.repository.in_progress_session_ids({TaskType.PREPARE_MEDIA})
-        reset: list[str] = []
-        for session_id in pending:
-            if session_id in active:
-                continue
-            if await self._abandon_task_record(session_id, TaskType.PREPARE_MEDIA, INTERRUPTED_MESSAGE):
-                reset.append(session_id)
-        if reset:
-            logger.warning(
-                "Startup reconciliation: %d session(s) had a media preparation with no active job and were marked failed: %s",
-                len(reset),
-                ", ".join(reset),
-            )
-        return reset
+        return await self._settle_orphaned_records(
+            TaskType.PREPARE_MEDIA,
+            lambda entry: (entry.get("media") or {}).get("status") in PENDING_MEDIA_STATUSES,
+            _media_job_of,
+            untouched_for_seconds,
+        )
 
-    async def _abandon_task_record(self, session_id: str, task_type: str, message: str) -> bool:
+    async def reconcile_orphaned_exports(self, *, untouched_for_seconds: int | None = None) -> list[str]:
+        """End the ``clipExport`` record of a session whose export job is gone:
+        while it is live the editor's Export button stays disabled."""
+        return await self._settle_orphaned_records(
+            TaskType.EXPORT_CLIPS,
+            lambda entry: str(entry.get("clipExportStatus") or "") in LIVE_CLIP_EXPORT_STATUSES,
+            _export_job_of,
+            untouched_for_seconds,
+        )
+
+    async def _settle_orphaned_records(
+        self,
+        task_type: TaskType,
+        claims: Callable[[dict[str, Any]], bool],
+        job_of: Callable[[_Orphan], dict[str, Any] | None],
+        untouched_for_seconds: int | None,
+    ) -> list[str]:
+        """``reconcile_orphans`` for the record a self-reporting task keeps."""
+        lost = INTERRUPTED_MESSAGE if untouched_for_seconds is None else STOPPED_MESSAGE
+
+        async def settle(orphan: _Orphan) -> bool | None:
+            session_id = str(orphan.session["id"])
+            job = job_of(orphan) or {}
+            if job.get("status") == JobStatus.FAILED:
+                message = str(job.get("error") or "Job failed.")
+                return await self._end_failed_task_record(
+                    session_id, task_type, message, str(job["id"]), only_if=orphan.unchanged
+                )
+            message = task_cancelled_message(task_type) if job.get("status") == JobStatus.CANCELLED else lost
+            return await self._abandon_task_record(session_id, task_type, message, only_if=orphan.unchanged)
+
+        return await self._settle_orphans(
+            f"{task_type.value} work", claims, frozenset({task_type}), settle, untouched_for_seconds
+        )
+
+    async def _settle_orphans(
+        self,
+        claimed: str,
+        claims: Callable[[dict[str, Any]], bool],
+        task_types: Collection[str],
+        settle: Callable[[_Orphan], Awaitable[bool | None]],
+        untouched_for_seconds: int | None,
+    ) -> list[str]:
+        """Hand ``settle`` each listed session that ``claims`` work no job of
+        ``task_types`` is doing; the ids of those it did not refuse.
+
+        The sessions are read before the jobs: upload recovery resumes an
+        interrupted assembly beside the boot sweep, and its commit queues the
+        run's job in the same transaction that moves the session to ``queued``.
+        A session seen in flight therefore has its job in the read that
+        follows; the other order fails a run that is about to start.
+        """
+        claiming = [str(entry["id"]) for entry in await self.sessions.list_sessions() if entry.get("id") and claims(entry)]
+        worked_on = await self.repository.in_progress_session_ids(task_types)
+        settled: list[str] = []
+        for session_id in claiming:
+            if session_id in worked_on:
+                continue
+            try:
+                orphan = await self._judge(session_id, task_types, untouched_for_seconds)
+                if orphan is None or await settle(orphan) is False:
+                    continue
+            except FileNotFoundError:
+                continue
+            except Exception:
+                logger.warning("Could not settle session %s; the next sweep tries again.", session_id, exc_info=True)
+                continue
+            settled.append(session_id)
+        if settled:
+            logger.warning(
+                "%d session(s) claimed %s with no job left to do it and were settled: %s",
+                len(settled),
+                claimed,
+                ", ".join(settled),
+            )
+        return settled
+
+    async def _judge(
+        self, session_id: str, task_types: Collection[str], untouched_for_seconds: int | None
+    ) -> _Orphan | None:
+        """One suspect as it is now, or None when something may still move it.
+
+        A job's row counts as well as the session: a long step writes nothing
+        to the session, so one that ended a moment ago may have a session
+        nobody has written for an hour and a runner about to settle it.
+        """
+        session = await self.sessions.read(session_id)
+        jobs = [job for job in await self.repository.list_for_session(session_id) if job["taskType"] in task_types]
+        if any(job["status"] in IN_PROGRESS_JOB_STATUSES for job in jobs):
+            return None
+        if untouched_for_seconds is not None:
+            cutoff = datetime.now(timezone.utc) - timedelta(seconds=untouched_for_seconds)
+            for written in (session.get(LOADED_VERSION_KEY), *(job["updatedAt"] for job in jobs)):
+                moment = parse_iso(written)
+                if moment is None or moment >= cutoff:
+                    return None
+        return _Orphan(session, jobs)
+
+    async def _abandon_task_record(
+        self,
+        session_id: str,
+        task_type: str,
+        message: str,
+        *,
+        job_id: str | None = None,
+        only_if: SessionPredicate | None = None,
+    ) -> bool:
         """End a self-reporting task's record as failed (see ``JobTaskSpec.abandon``).
         Best effort: a session deleted meanwhile, or a write that keeps losing
         its race, is logged and must not stop startup or a job's own failure path."""
         abandon = task_abandon(task_type)
         if abandon is None:
             return False
+        end = abandon(message, job_id=job_id)
         try:
-            await self.sessions.update(session_id, abandon(message))
+            await self.sessions.update(
+                session_id, end if only_if is None else lambda current: only_if(current) and end(current)
+            )
         except Exception:
             logger.warning("Could not end the %s record of session %s.", task_type, session_id, exc_info=True)
             return False
         return True
+
+    async def _end_failed_task_record(
+        self,
+        session_id: str,
+        task_type: str,
+        message: str,
+        job_id: str,
+        *,
+        only_if: SessionPredicate | None = None,
+    ) -> None:
+        """A self-reporting task's job failed for good: end its record and, for
+        a task that announces its failures (``JobTaskSpec.on_final_failure``),
+        say so — once, here, because only the queue knows no retry follows.
+        Best effort, like ``_abandon_task_record``: the job's own failure path
+        must not be stopped by it."""
+        on_final_failure = task_final_failure(task_type)
+        if on_final_failure is None:
+            await self._abandon_task_record(session_id, task_type, message, job_id=job_id, only_if=only_if)
+            return
+        try:
+            await on_final_failure(self.pipeline, self.clips, session_id, message, job_id, only_if=only_if)
+        except Exception:
+            logger.warning("Could not record the failure of %s for session %s.", task_type, session_id, exc_info=True)
 
     async def shutdown(self) -> None:
         tasks = list(self._tasks.values())
@@ -422,7 +626,10 @@ class JobQueueService:
         await self.events.publish(str(job.get("sessionId")), "status", {"code": JobStatus.CANCELLED, "message": reason})
         await self._sync_session_job(job)
         if not queue_owns_session_status(str(job.get("taskType"))):
-            await self._abandon_task_record(str(job.get("sessionId")), str(job.get("taskType")), CANCELLED_MESSAGE)
+            task_type = str(job.get("taskType"))
+            await self._abandon_task_record(
+                str(job.get("sessionId")), task_type, task_cancelled_message(task_type), job_id=str(job_id)
+            )
         return job
 
     async def _cancel_hatchet_run(self, job: dict[str, Any]) -> None:
@@ -673,13 +880,17 @@ class JobQueueService:
             f"Unsupported JOB_QUEUE_BACKEND={backend}; job remains queued.",
         )
 
+    def _has_live_task(self, job_id: str) -> bool:
+        task = self._tasks.get(job_id)
+        return task is not None and not task.done()
+
     def _schedule_local(self, job: dict[str, Any]) -> None:
         if not self.settings.local_job_auto_start:
             return
         if str(job.get("status")) != JobStatus.QUEUED:
             return
         job_id = str(job["id"])
-        if job_id in self._tasks and not self._tasks[job_id].done():
+        if self._has_live_task(job_id):
             return
         upcoming_attempt = int(job.get("attempts") or 0) + 1
         try:
@@ -769,7 +980,9 @@ class JobQueueService:
         """
         try:
             current_attempt = attempt
-            while True:
+            # A cancellation is delivered once, and an error raised while the
+            # run unwinds can replace it, so the runner asks before every claim.
+            while not _being_cancelled():
                 backoff_seconds = compute_retry_backoff_seconds(current_attempt)
                 if backoff_seconds > 0:
                     logger.info(
@@ -785,22 +998,25 @@ class JobQueueService:
                     # _execute_job already turns every failure it recognises
                     # into a JobRunResult; reaching here means something raised
                     # from outside that path entirely (e.g. a DB error inside
-                    # claim_queued itself). Logged so this is not only visible
-                    # as asyncio's "Task exception was never retrieved" —
-                    # recovery still falls to the periodic stale-job reaper,
-                    # since a claimed-but-abandoned row's heartbeat has simply
-                    # stopped, the same signal a genuine worker death leaves.
+                    # claim_queued itself, or after the next attempt was
+                    # queued). The row may still be queued with only this task
+                    # to run it, so ask again: the claim ends the loop when the
+                    # row is not. One left running is the stale-job reaper's.
                     logger.exception(
-                        "Unhandled error running job %s; leaving it to the stale-job reaper.",
+                        "Unhandled error running job %s; trying to claim it again.",
                         job_id,
                         extra=log_context(job_id, "job_run_unhandled_error"),
                     )
-                    return
+                    current_attempt += 1
+                    continue
                 if not self._arm_local_retry(result):
                     return
                 current_attempt += 1
         finally:
-            self._tasks.pop(job_id, None)
+            # A cancelled task may still be ending when its job's rerun already
+            # has a task of its own under this id.
+            if self._tasks.get(job_id) is asyncio.current_task():
+                del self._tasks[job_id]
 
     def _local_retry_available(self, job: dict[str, Any], error: Exception) -> bool:
         """Whether the local runner will re-run this just-failed job.
@@ -916,7 +1132,7 @@ class JobQueueService:
             if queue_owns_session_status(exhausted_type):
                 await self._fail_session(exhausted_session, error, message, task_type=exhausted_type)
             else:
-                await self._abandon_task_record(exhausted_session, exhausted_type, message)
+                await self._end_failed_task_record(exhausted_session, exhausted_type, message, job_id)
             if raise_on_error:
                 raise FinalJobFailure(message) from error
             return JobRunResult(job=failed, error=error)
@@ -953,6 +1169,7 @@ class JobQueueService:
         # so the periodic reaper can tell "still working, just slow" apart
         # from "the task that claimed this died" (see _heartbeat_loop).
         heartbeat_task = asyncio.create_task(self._heartbeat_loop(job_id, lease))
+        self._live_leases.add(lease)
         try:
             if self.pipeline is None or self.clips is None:
                 raise RuntimeError("Job handlers are not bound.")
@@ -966,15 +1183,7 @@ class JobQueueService:
             # download on a bucket) is applied through ``update`` so the write
             # cannot clobber a rename or a status the API committed meanwhile.
             prepared = await self.storage.prepare_session_sources(await self.sessions.read(session_id))
-            prepared_files = prepared.get("files")
-
-            def adopt_sources(current: dict[str, Any]) -> Any:
-                if current.get("files") == prepared_files:
-                    return False
-                current["files"] = prepared_files
-                return None
-
-            await self.sessions.update(session_id, adopt_sources)
+            await self.sessions.update(session_id, lambda current: adopt_source_paths(current, prepared))
 
             spec = get_task_spec(task_type)
             payload = job.get("payload") if isinstance(job.get("payload"), dict) else {}
@@ -993,23 +1202,30 @@ class JobQueueService:
             await self.events.publish(session_id, "status", {"code": JobStatus.SUCCEEDED, "message": f"{task_type} succeeded"})
             return JobRunResult(job=finished)
         except asyncio.CancelledError:
-            requeued = await self.repository.requeue_interrupted_job(
-                job_id,
-                "Worker task was cancelled before completion.",
-                lease=lease,
-            )
-            if requeued.get("status") == JobStatus.QUEUED:
-                await self.repository.append_event(
+            try:
+                requeued = await self.repository.requeue_interrupted_job(
                     job_id,
-                    "interrupted",
-                    "Worker task was cancelled; job returned to queued state.",
-                    {"sessionId": session_id},
+                    "Worker task was cancelled before completion.",
+                    lease=lease,
                 )
-                await self._sync_session_job(requeued)
-                await self.events.publish(
-                    session_id,
-                    "status",
-                    {"code": JobStatus.QUEUED, "message": f"{task_type} was interrupted and requeued."},
+                if requeued.get("status") == JobStatus.QUEUED:
+                    await self.repository.append_event(
+                        job_id,
+                        "interrupted",
+                        "Worker task was cancelled; job returned to queued state.",
+                        {"sessionId": session_id},
+                    )
+                    await self._sync_session_job(requeued)
+                    await self.events.publish(
+                        session_id,
+                        "status",
+                        {"code": JobStatus.QUEUED, "message": f"{task_type} was interrupted and requeued."},
+                    )
+            except Exception:
+                # The caller must see the cancellation, not this error. A row
+                # left running is requeued by the next startup or the reaper.
+                logger.warning(
+                    "Could not record that job %s was interrupted.", job_id, exc_info=True, extra=job_context
                 )
             raise
         except Exception as error:
@@ -1049,10 +1265,13 @@ class JobQueueService:
             await self._sync_session_job(failed)
             if queue_owns_session_status(task_type):
                 await self._fail_session(session_id, error, message, task_type=task_type)
+            else:
+                await self._end_failed_task_record(session_id, task_type, message, job_id)
             if raise_on_error:
                 raise FinalJobFailure(message) from error
             return JobRunResult(job=failed, error=error)
         finally:
+            self._live_leases.discard(lease)
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat_task
@@ -1070,7 +1289,7 @@ class JobQueueService:
         backstop if the database stays unreachable long enough for the
         heartbeat to actually go stale.
         """
-        while True:
+        while not _being_cancelled():
             await asyncio.sleep(self.settings.job_heartbeat_interval_seconds)
             try:
                 await self.repository.touch_heartbeat(job_id, lease)
@@ -1094,6 +1313,11 @@ class JobQueueService:
         startup on the ``local`` backend, and nothing today revisits a
         Hatchet-backend job stuck this way at all.
 
+        A run this very process is executing is never reaped, however old its
+        heartbeat looks: it is late (the host slept, the database was away),
+        not dead, and requeueing it would run the job a second time while
+        fencing off the outcome of the first.
+
         Reuses ``requeue_interrupted_job`` — the same primitive startup
         recovery and a cancelled task both already use — then, regardless of
         backend, clears any stale Hatchet dispatch metadata and redispatches
@@ -1108,6 +1332,8 @@ class JobQueueService:
         stale = await self.repository.list_stale_running(self.settings.job_stale_running_timeout_seconds)
         reaped: list[str] = []
         for job in stale:
+            if job.get("lockedBy") in self._live_leases:
+                continue
             job_id = str(job["id"])
             session_id = str(job.get("sessionId"))
             task_type = str(job.get("taskType"))
@@ -1159,8 +1385,38 @@ class JobQueueService:
             reaped.append(job_id)
         return reaped
 
+    async def start_stranded_jobs(self) -> list[str]:
+        """Start ``queued`` jobs that nothing in this process is going to run.
+
+        Local backend only (Hatchet's rows are ``redispatch_stale_hatchet_jobs``'s).
+        A row loses its runner when an error lands between the write that queued
+        it and its dispatch, or when a join queued its successors and then
+        failed for good. Not stranded, and left alone: a job with a task here
+        (waiting for a slot, or sleeping out its backoff), one written too
+        recently to tell from an upload about to call ``start_job``, and the
+        successors of a join still in progress, which starts them itself.
+        Starting a row twice is harmless: the claim admits one run.
+        """
+        if self.settings.job_queue_backend != "local" or not self.settings.local_job_auto_start:
+            return []
+        queued = await self.repository.list_queued(
+            untouched_for_seconds=self.settings.job_stale_running_timeout_seconds
+        )
+        joining = await self.repository.in_progress_session_ids({TaskType.STITCH_RECORDING})
+        started: list[str] = []
+        for job in queued:
+            job_id = str(job["id"])
+            if self._has_live_task(job_id):
+                continue
+            if job["taskType"] != TaskType.STITCH_RECORDING and job["sessionId"] in joining:
+                continue
+            logger.warning("Job %s was queued with nothing to run it; starting it.", job_id)
+            self._schedule_local(job)
+            started.append(job_id)
+        return started
+
     async def stale_job_reaper_loop(self) -> None:
-        """Periodic companion to the startup-only recovery paths above.
+        """Periodic companion to the startup recovery above.
 
         Template: ``hatchet_worker._redispatch_loop`` — sleep first, catch
         and log per iteration rather than let one bad scan end the loop,
@@ -1168,12 +1424,16 @@ class JobQueueService:
         .cancel_all()``) cancels it cleanly out of ``asyncio.sleep``.
         """
         interval = self.settings.job_reaper_interval_seconds
-        while True:
+        settle_orphans = partial(
+            self.reconcile_orphans, untouched_for_seconds=self.settings.job_stale_running_timeout_seconds
+        )
+        while not _being_cancelled():
             await asyncio.sleep(interval)
-            try:
-                await self.reap_stale_jobs()
-            except Exception:
-                logger.exception("Stale-job reaper scan failed; will retry on the next interval.")
+            for scan in (self.reap_stale_jobs, self.start_stranded_jobs, settle_orphans):
+                try:
+                    await scan()
+                except Exception:
+                    logger.exception("Stale-job reaper scan failed; will retry on the next interval.")
 
     async def _fail_session(
         self, session_id: str, error: Exception, message: str, *, task_type: str | None = None

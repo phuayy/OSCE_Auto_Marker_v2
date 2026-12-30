@@ -11,9 +11,9 @@
 
 import { useEffect, useRef } from 'react';
 
-import { ensureStreamTicket, withStreamTicket, getStoredAuth } from './auth';
-import { apiJson } from './lib/apiFetch';
-import { reportReachable, reportUnreachable, resetConnectionStatus } from './lib/connectionStatus';
+import { ensureStreamTicket, withStreamTicket, getStoredAuth } from './auth.js';
+import { apiJson } from './lib/apiFetch.js';
+import { reportReachable, reportUnreachable, resetConnectionStatus } from './lib/connectionStatus.js';
 
 const STREAM_URL = '/api/events';
 
@@ -114,6 +114,12 @@ function scheduleReconnect() {
   reconnectDelay = Math.min(RECONNECT_MAX_MS, reconnectDelay * 2);
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
+    if (!getStoredAuth()?.token) {
+      // The server ended the stream because the sign-in ran out. Without it
+      // nothing else asks the server for anything, so say so here.
+      window.dispatchEvent(new CustomEvent('osce:auth:expired'));
+      return;
+    }
     connect();
   }, delay);
 }

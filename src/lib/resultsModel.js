@@ -156,7 +156,8 @@ export function buildCommunicationCsvRows({ sessionId, payload, criteria, summar
   const labelDistribution = ['All', 'Most', 'Some', 'None']
     .map((label) => labelCounts[label] ?? 0)
     .join(' / ');
-  const joinIndicators = (items) => (Array.isArray(items) && items.length ? `- ${items.join('\n- ')}` : '');
+  // Not "- ": csvCell escapes a cell that starts with a formula character.
+  const joinIndicators = (items) => (Array.isArray(items) && items.length ? `• ${items.join('\n• ')}` : '');
 
   const rows = [
     ['OSCE Rubric Score Sheet - Communication'],

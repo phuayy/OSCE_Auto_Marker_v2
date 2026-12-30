@@ -119,7 +119,11 @@ STREAM_TICKET_SCOPE = "stream"
 
 
 def build_stream_ticket_payload(
-    subject: TokenSubject, ttl_seconds: int, *, parent_token_id: str | None = None
+    subject: TokenSubject,
+    ttl_seconds: int,
+    *,
+    parent_token_id: str | None = None,
+    parent_expires_at: int | None = None,
 ) -> tuple[dict[str, Any], int]:
     """A ticket carries its own ``tokenId`` (so it can be listed/revoked on its
     own), but ``parentTokenId`` — the bearer token it was minted from, when
@@ -129,11 +133,17 @@ def build_stream_ticket_payload(
     ticket minted with no parent (there was no bearer to name, or it predates
     this field) is unaffected by any logout and simply lives out its TTL, the
     same as before.
+
+    ``parentExpiresAt`` is that bearer's own expiry. A logout is only on record
+    until then, so past it the revocation check alone would let the ticket, and
+    a stream it opened, live again.
     """
     payload, expires_at = _base_claims(subject, ttl_seconds)
     payload["scope"] = STREAM_TICKET_SCOPE
     if parent_token_id:
         payload["parentTokenId"] = parent_token_id
+    if parent_expires_at:
+        payload["parentExpiresAt"] = parent_expires_at
     return payload, expires_at
 
 

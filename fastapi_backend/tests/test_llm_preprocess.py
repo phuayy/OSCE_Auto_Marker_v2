@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from app.core.json_utils import read_json_file
-from app.pipeline.llm_preprocess import diff_replacements, merge_corrected_segments
+from app.pipeline.llm_preprocess import diff_replacements, judge_correction, merge_corrected_segments
 from app.services.pipeline_service import PipelineService
 from tests.fixtures.session_store import SessionUpdateMixin
 from tests.fixtures.events import RecordingEvents as _FakeEvents
@@ -197,3 +197,125 @@ def test_step_failure_is_recorded_but_does_not_raise(tmp_path: Path) -> None:
     assert "model exploded" in step["error"]
     # Scoring proceeds with the uncorrected transcript artifact.
     assert transcript_path.read_bytes() == original_bytes
+
+
+# --- "Obvious ASR errors only" is enforced by the merge, not by the prompt alone.
+
+REFUSAL = "I'm not going to ask about allergies, just take the tablets."
+REWRITE = "Before I give you this, do you have any allergies to medicines? Let me wash my hands first."
+
+
+def test_a_wholesale_rewrite_keeps_what_was_said_and_records_the_rejection() -> None:
+    transcript = {"segments": [{"id": 0, "start": 0.0, "end": 4.0, "speaker": "SPEAKER_00", "text": REFUSAL}]}
+    rejected: list[dict[str, Any]] = []
+
+    changes = merge_corrected_segments(transcript, [{"id": 0, "text": REWRITE}], rejected=rejected)
+
+    assert transcript["segments"][0]["text"] == REFUSAL
+    assert changes == []
+    assert rejected == [
+        {"segmentId": 0, "original": REFUSAL, "proposed": REWRITE, "reason": "too_different"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("original", "proposed"),
+    [
+        ("I have a block nurse today.", "I have a blocked nose today."),
+        ("Take parasympamol twice daily.", "Take paracetamol twice daily."),
+        ("Have you taken any para set a mole for it", "Have you taken any paracetamol for it"),
+        ("I have block nose since monday", "I have a blocked nose since Monday."),
+        ("um so uh how long have you had the cough", "Um, so, uh, how long have you had the cough?"),
+        # A negation spelled out or contracted keeps its polarity.
+        ("I can not walk very far", "I cannot walk very far"),
+        ("I don't smoke", "I do not smoke"),
+        ("The pain isn't there all the time is it", "The pain is not there all the time is it"),
+        ("I won't take it", "I will not take it"),
+        # A number left as it was does not stop a fix beside it.
+        ("I take two para set a mole", "I take two paracetamol"),
+        # The same number written another way is not a changed number.
+        ("I take 10mg at night", "I take 10 mg at night"),
+        ("I take 1,000 milligrams", "I take 1000 milligrams"),
+        ("my vitamin B 12 level", "my vitamin B12 level"),
+        ("about 0.5 milligrams of para set a mole", "about .5 milligrams of paracetamol"),
+    ],
+)
+def test_an_obvious_asr_correction_is_still_applied(original: str, proposed: str) -> None:
+    assert judge_correction(original, proposed) is None
+    transcript = {"segments": [{"id": 1, "text": original}]}
+    changes = merge_corrected_segments(transcript, [{"id": 1, "text": proposed}])
+    assert transcript["segments"][0]["text"] == proposed
+    assert len(changes) == 1
+
+
+LONG = (
+    "Okay so I can see you have had this cough for about three weeks now and it gets worse at night, "
+    "and you mentioned some chest tightness when you climb the stairs at home"
+)
+
+
+@pytest.mark.parametrize(
+    ("original", "proposed", "reason"),
+    [
+        # A clause appended to a long segment stays above any similarity floor.
+        (LONG, LONG + " and do you have any allergies to medicines", "words_added"),
+        # ...and so does a clause cut out of one.
+        ("I'm not going to ask about allergies, " + LONG, LONG, "words_removed"),
+        # A filler replaced by a question is not a respelling.
+        ("um " + LONG, "Do you have any allergies? " + LONG, "words_added"),
+        # Polarity decides a yes/no criterion; it is never an "obvious" fix.
+        ("I did ask about your allergies earlier", "I did not ask about your allergies earlier", "negation_changed"),
+        ("I don't smoke at all", "I do smoke at all", "negation_changed"),
+        ("yes", "no", "too_different"),
+        ("No I smoke", "I don't smoke", "negation_changed"),
+        # A dose, a duration or a count is never a respelling, whatever the
+        # letters say: one word swapped clears every other floor.
+        ("I take fifteen milligrams twice a day", "I take fifty milligrams twice a day", "number_changed"),
+        ("I take 15 milligrams twice a day", "I take 50 milligrams twice a day", "number_changed"),
+        ("it started about three days ago", "it started about thirty days ago", "number_changed"),
+        ("twenty five milligrams", "25 milligrams", "number_changed"),
+        # A decimal point is part of the number, not punctuation.
+        ("I take 3.5 milligrams", "I take 3-5 milligrams", "number_changed"),
+        ("I take 1.5 milligrams", "I take 1 5 milligrams", "number_changed"),
+        ("I take .5 milligrams", "I take 5 milligrams", "number_changed"),
+        # An informal "no", and "with" turned "without", flip an answer too.
+        ("Nope I smoke", "Yep I smoke", "negation_changed"),
+        ("Nah I drink most days", "Yeah I drink most days", "negation_changed"),
+        ("chest pain with breathing", "chest pain without breathing", "negation_changed"),
+    ],
+)
+def test_a_change_to_what_was_said_is_rejected(original: str, proposed: str, reason: str) -> None:
+    assert judge_correction(original, proposed) == reason
+    transcript = {"segments": [{"id": 7, "text": original}]}
+    rejected: list[dict[str, Any]] = []
+    assert merge_corrected_segments(transcript, [{"id": 7, "text": proposed}], rejected=rejected) == []
+    assert transcript["segments"][0]["text"] == original
+    assert [item["reason"] for item in rejected] == [reason]
+
+
+def test_the_step_records_rejections_beside_the_changes(tmp_path: Path) -> None:
+    transcript, transcript_path = write_transcript(tmp_path)
+    preprocessor = _FakePreprocessor(
+        payload={
+            "schema": "llm-preprocess-v1",
+            "model": "nvidia/nemotron-test",
+            "segments": [
+                {"id": 1, "text": "I have a blocked nose today."},
+                {"id": 2, "text": "Have you any allergies? Let me wash my hands first."},
+                {"id": 3, "text": "Thank you."},
+            ],
+        }
+    )
+    session = {"id": "sess-1", "pipeline": {}, "outputs": {}}
+    service = build_service(preprocessor, enabled=True, session=session)
+
+    asyncio.run(service._run_llm_preprocess(session, transcript, {}, transcript_path))
+
+    stored = read_json_file(transcript_path)
+    assert stored["segments"][1]["text"] == "Take parasympamol twice daily."
+    assert [change["segmentId"] for change in stored["llmPreprocess"]["changes"]] == [1]
+    assert [(item["segmentId"], item["reason"]) for item in stored["llmPreprocess"]["rejected"]] == [
+        (2, "too_different")
+    ]
+    metadata = session["pipeline"]["steps"]["llm_preprocess"]["metadata"]
+    assert metadata == {"changedSegments": 1, "rejectedSegments": 1}

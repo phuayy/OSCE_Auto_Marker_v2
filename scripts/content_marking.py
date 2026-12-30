@@ -19,20 +19,24 @@ from pathlib import Path
 from typing import Any
 
 from rubric_section import affirmed_flags
+from transcript_guard import TRANSCRIPT_GUARD, transcript_block
 from llm_bootstrap import (
+    SheetCheck,
+    evidence_timestamp_range_issue,
     match_criteria_answers,
     normalize_timestamp,
     read_generic_text,
     read_json_transcript_text,
+    unusable_sheet_reasons,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 
 # Bump on any change to build_system_prompt / build_user_prompt wording.
-PROMPT_VERSION = "content-marking-v3"
+PROMPT_VERSION = "content-marking-v4"
 # Bump on any change to the adjudication or feedback-merge wording. Recorded on
 # a panel's adjudication record, separately from the markers' prompt version.
-ADJUDICATION_PROMPT_VERSION = "content-adjudication-v2"
+ADJUDICATION_PROMPT_VERSION = "content-adjudication-v3"
 
 MAX_CASE_STUDY_CONTEXT_CHARS = 36_000
 MAX_RUBRIC_SECTION_CHARS = 48_000
@@ -284,6 +288,8 @@ def build_system_prompt(rubric_criteria: list[dict[str, Any]]) -> str:
     return f"""
 You are an OSCE assessment model evaluating a doctor/student interaction with an actor-patient.
 
+{TRANSCRIPT_GUARD}
+
 {TRANSCRIPT_RELIABILITY_CONTEXT}
 
 {LENIENCY_POLICY}
@@ -396,9 +402,7 @@ Rubric section from end of case study PDF:
 ---
 
 Transcript content (timestamps included):
----
-{transcript_text}
----
+{transcript_block(transcript_text)}
 """.strip()
 
 
@@ -471,16 +475,63 @@ def compute_scoring_summary(criteria: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+# The reason the validator writes for a criterion it had to fill in itself.
+PLACEHOLDER_REASON = "No explicit evidence provided."
+
+
 def validate_output(
     payload: dict[str, Any],
     rubric_criteria: list[dict[str, Any]],
+    *,
+    transcript_end: float | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
+    """The sheet and every issue the repair prompt lists; see ``check_output``."""
+    check = check_output(payload, rubric_criteria, transcript_end=transcript_end)
+    return check.payload, check.issues
+
+
+def check_output(
+    payload: dict[str, Any],
+    rubric_criteria: list[dict[str, Any]],
+    *,
+    transcript_end: float | None = None,
+) -> SheetCheck:
+    """Validate a content reply against the rubric.
+
+    Every problem is an issue for the repair loop. Only some of them stop the
+    sheet being written once the repairs are spent (``SheetCheck.fatal``): no
+    criteria at all, most criteria left to the validator, no evidence of the
+    model's own, a **critical** criterion with no usable verdict — the
+    validator's placeholder "No" there would fail the student on its own — or
+    placeholders that together decide the pass/fail. A
+    non-critical criterion still unanswered is written as "No" and the issue
+    goes to ``warnings``, as do feedback-style complaints, a missing reason,
+    and an evidence timestamp the recording never reached (``transcript_end``,
+    the transcript's last moment; the timestamp is replaced by the 00:00:00
+    placeholder).
+
+    A "No" the validator filled in carries ``"placeholder": True``; a model's
+    own answer never has the key. A panel reads it: that marker has no vote.
+    """
     issues: list[str] = []
+    fatal: list[str] = []
+    defaulted: list[str] = []
 
     criteria = payload.get("criteria")
     if not isinstance(criteria, list) or not criteria:
         issues.append("Field 'criteria' must be a non-empty array.")
         criteria = []
+
+    def checked_timestamp(index: int, source: dict[str, Any]) -> str:
+        normalized = normalize_timestamp(source.get("timestamp") or source.get("evidence_timestamp"))
+        if normalized is None:
+            issues.append(f"criteria[{index}] missing or invalid timestamp (expected HH:MM:SS).")
+            return "00:00:00"
+        range_issue = evidence_timestamp_range_issue(f"criteria[{index}] timestamp", normalized, transcript_end)
+        if range_issue:
+            issues.append(range_issue)
+            return "00:00:00"
+        return normalized
 
     normalized_criteria: list[dict[str, Any]] = []
     if rubric_criteria:
@@ -499,45 +550,44 @@ def validate_output(
         issues.extend(match_issues)
 
         for (index, label), expected_item, source_item in zip(expected, rubric_criteria, matched, strict=True):
-            if source_item is None:
-                # Unanswered or ambiguous: the issue above already says so and
+            is_critical = bool(expected_item.get("is_critical"))
+            normalized_value = None if source_item is None else normalize_yes_no(source_item.get("value"))
+            if source_item is not None and normalized_value is None:
+                issues.append(f"criteria[{index}] value must be exactly Yes or No.")
+            if normalized_value is None:
+                # Unanswered, ambiguous or no verdict: the issue says so and
                 # drives the repair; the placeholder credits nothing.
+                defaulted.append(label)
+                if is_critical:
+                    fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
+            if source_item is None:
                 normalized_criteria.append(
                     {
                         "id": index,
                         "label": label,
-                        "is_critical": bool(expected_item.get("is_critical")),
+                        "is_critical": is_critical,
                         "value": "No",
                         "timestamp": "00:00:00",
-                        "reason": "No explicit evidence provided.",
+                        "reason": PLACEHOLDER_REASON,
+                        "placeholder": True,
                     }
                 )
                 continue
 
-            normalized_value = normalize_yes_no(source_item.get("value"))
-            if normalized_value is None:
-                issues.append(f"criteria[{index}] value must be exactly Yes or No.")
-                normalized_value = "No"
-
             reason = str(source_item.get("reason", "")).strip()
             if not reason:
                 issues.append(f"criteria[{index}] missing reason.")
-                reason = "No explicit evidence provided."
-
-            timestamp_raw = source_item.get("timestamp") or source_item.get("evidence_timestamp")
-            normalized_timestamp = normalize_timestamp(timestamp_raw)
-            if normalized_timestamp is None:
-                issues.append(f"criteria[{index}] missing or invalid timestamp (expected HH:MM:SS).")
-                normalized_timestamp = "00:00:00"
+                reason = PLACEHOLDER_REASON
 
             normalized_criteria.append(
                 {
                     "id": index,
                     "label": label,
-                    "is_critical": bool(expected_item.get("is_critical")),
-                    "value": normalized_value,
-                    "timestamp": normalized_timestamp,
+                    "is_critical": is_critical,
+                    "value": normalized_value or "No",
+                    "timestamp": checked_timestamp(index, source_item),
                     "reason": reason,
+                    **({"placeholder": True} if normalized_value is None else {}),
                 }
             )
     else:
@@ -554,28 +604,25 @@ def validate_output(
             normalized_value = normalize_yes_no(item.get("value"))
             if normalized_value is None:
                 issues.append(f"criteria[{index}] value must be exactly Yes or No.")
-                normalized_value = "No"
+                defaulted.append(label)
 
             normalized_is_critical = normalize_is_critical(item.get("is_critical"))
+            if normalized_is_critical and normalized_value is None:
+                fatal.append(f"Critical criterion {index} ({label!r}) has no usable answer.")
 
             reason = str(item.get("reason", "")).strip()
             if not reason:
                 issues.append(f"criteria[{index}] missing reason.")
-                reason = "No explicit evidence provided."
-
-            timestamp_raw = item.get("timestamp") or item.get("evidence_timestamp")
-            normalized_timestamp = normalize_timestamp(timestamp_raw)
-            if normalized_timestamp is None:
-                issues.append(f"criteria[{index}] missing or invalid timestamp (expected HH:MM:SS).")
-                normalized_timestamp = "00:00:00"
+                reason = PLACEHOLDER_REASON
 
             normalized_criteria.append(
                 {
                     "label": label,
                     "is_critical": normalized_is_critical,
-                    "value": normalized_value,
-                    "timestamp": normalized_timestamp,
+                    "value": normalized_value or "No",
+                    "timestamp": checked_timestamp(index, item),
                     "reason": reason,
+                    **({"placeholder": True} if normalized_value is None else {}),
                 }
             )
 
@@ -610,7 +657,27 @@ def validate_output(
         issues.append("Field 'overall_summary' must be a non-empty string.")
         normalized_payload["overall_summary"] = "Summary unavailable."
 
-    return normalized_payload, issues
+    has_real_evidence = any(item["reason"] != PLACEHOLDER_REASON for item in normalized_criteria)
+    fatal = [
+        *unusable_sheet_reasons(
+            total=len(normalized_criteria), defaulted=defaulted, has_real_evidence=has_real_evidence
+        ),
+        *fatal,
+    ]
+    if not fatal and placeholders_decide_verdict(normalized_criteria):
+        fatal.append(f"The {len(defaulted)} criteria with no usable answer decide the pass/fail verdict.")
+    return SheetCheck(normalized_payload, issues, fatal)
+
+
+def placeholders_decide_verdict(criteria: list[dict[str, Any]]) -> bool:
+    """True when the validator's placeholder "No"s are what make the sheet fail.
+
+    The placeholder is written as a mark the examiner cannot tell from the
+    model's, so it may stand only where it changes nothing that matters: the
+    same sheet with every placeholder answered Yes must reach the same verdict.
+    """
+    favourable = [{**item, "value": "Yes"} if item.get("placeholder") else item for item in criteria]
+    return compute_scoring_summary(criteria)["pass_fail"] != compute_scoring_summary(favourable)["pass_fail"]
 
 
 # Extracted so the wording can only ever exist once (matches
@@ -667,6 +734,8 @@ You are the adjudicating examiner on an OSCE marking panel. Several examiners ma
 same student consultation independently against the same rubric. They agreed on most
 criteria; those are already settled. You decide ONLY the criteria listed in the request,
 where the examiners disagreed.
+
+{TRANSCRIPT_GUARD}
 
 {TRANSCRIPT_RELIABILITY_CONTEXT}
 
@@ -729,11 +798,12 @@ def build_adjudication_user_prompt(session_id: str, disputes: list[dict[str, Any
                     "",
                     f"Examiner {position['letter']} marked: {position['value']} "
                     f"(cited {position.get('timestamp') or 'no timestamp'})",
-                    f"Examiner {position['letter']} reason: {position.get('reason') or '(none given)'}",
+                    f"Examiner {position['letter']} reason:",
+                    transcript_block(position.get("reason") or "(none given)"),
                     f"Transcript around the moment Examiner {position['letter']} cited:",
-                    "---",
-                    evidence or "(no transcript within the window — the cited moment may be wrong)",
-                    "---",
+                    transcript_block(
+                        evidence or "(no transcript within the window — the cited moment may be wrong)"
+                    ),
                 ]
             )
         blocks.append("\n".join(lines))
@@ -755,6 +825,8 @@ def build_adjudication_messages(session_id: str, disputes: list[dict[str, Any]])
 def validate_adjudication_output(
     payload: dict[str, Any],
     disputes: list[dict[str, Any]],
+    *,
+    transcript_end: float | None = None,
 ) -> tuple[dict[int, dict[str, Any]], list[str]]:
     """Check the adjudicator's reply against the disputes it was asked about.
 
@@ -765,11 +837,6 @@ def validate_adjudication_output(
     """
     issues: list[str] = []
     expected = {int(item["index"]): item for item in disputes}
-    letters = {
-        str(position["letter"]).upper()
-        for item in disputes
-        for position in (item.get("positions") or [])
-    }
 
     raw = payload.get("resolutions")
     if not isinstance(raw, list) or not raw:
@@ -807,10 +874,21 @@ def validate_adjudication_output(
         if timestamp is None:
             issues.append(f"resolutions[{index}] missing or invalid timestamp (expected HH:MM:SS).")
             timestamp = "00:00:00"
+        else:
+            range_issue = evidence_timestamp_range_issue(
+                f"resolutions[{index}] timestamp", timestamp, transcript_end
+            )
+            if range_issue:
+                issues.append(range_issue)
+                timestamp = "00:00:00"
+        verdicts = {
+            str(position["letter"]).upper(): position.get("value")
+            for position in (expected[index].get("positions") or [])
+        }
+        # Provenance only: a letter that did not give this verdict names nobody,
+        # and is not worth a paid repair.
         sided_raw = str(item.get("sided_with") or "").strip().upper()
-        sided_with = sided_raw if sided_raw in letters else None
-        if sided_raw and sided_with is None and sided_raw.lower() != SIDED_WITH_NEITHER:
-            issues.append(f"resolutions[{index}] sided_with must be an examiner letter or '{SIDED_WITH_NEITHER}'.")
+        sided_with = sided_raw if verdicts.get(sided_raw) == value else None
         confidence: float | None
         try:
             confidence = float(item.get("confidence")) if item.get("confidence") is not None else None
@@ -862,10 +940,12 @@ def enforce_expected_resolutions_array(raw_content: str, expected_len: int | Non
 
 
 def build_feedback_merge_system_prompt() -> str:
-    return """
+    return f"""
 You are the adjudicating examiner on an OSCE marking panel, writing the student's final
 coaching feedback. Several examiners each wrote Keep/Start/Stop notes and a summary. The
 panel has since settled every rubric criterion; the final verdicts are given.
+
+{TRANSCRIPT_GUARD}
 
 Write ONE merged set of notes that:
 - reflects the FINAL verdicts (a criterion the panel awarded is not something to "start"),
@@ -881,14 +961,14 @@ Write ONE merged set of notes that:
 You must return ONLY valid JSON, with no markdown and no additional text.
 
 Required JSON shape:
-{
-  "keep_start_stop": {
+{{
+  "keep_start_stop": {{
     "keep": "1-3 coaching sentences for what the student should continue doing",
     "start": "1-3 coaching sentences for what the student should start doing",
     "stop": "1-3 coaching sentences for what the student should stop doing"
-  },
+  }},
   "overall_summary": "2-4 concise sentences"
-}
+}}
 """.strip()
 
 
@@ -925,7 +1005,7 @@ Final verdicts:
 {verdict_lines}
 
 Examiners' feedback:
-{body}
+{transcript_block(body)}
 """.strip()
 
 

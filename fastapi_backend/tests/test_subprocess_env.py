@@ -164,15 +164,16 @@ def test_command_runner_does_not_leak_a_secret_env_var_to_the_child(tmp_path: Pa
 
 def test_command_runner_still_honours_the_callers_own_env(tmp_path: Path) -> None:
     """A caller's explicit env= still reaches the child — the allowlist only
-    replaces blanket os.environ inheritance, not deliberate forwarding."""
+    replaces blanket os.environ inheritance, not deliberate forwarding. The
+    probe prints it backwards: the runner masks a credential printed as it is."""
     runner = CommandRunner(tmp_path)
-    script = "import os, sys; sys.stdout.write(os.environ.get('OSCE_LLM_KEY_DEEPSEEK', ''))"
+    script = "import os, sys; sys.stdout.write(os.environ.get('OSCE_LLM_KEY_DEEPSEEK', '')[::-1])"
 
     result = asyncio.run(
         runner.run(sys.executable, ["-c", script], "probe", env={"OSCE_LLM_KEY_DEEPSEEK": "sk-forwarded"})
     )
 
-    assert result.stdout == "sk-forwarded"
+    assert result.stdout[::-1] == "sk-forwarded"
 
 
 def test_command_runner_child_sees_the_hf_token_only_when_the_caller_forwards_it(
@@ -183,7 +184,7 @@ def test_command_runner_child_sees_the_hf_token_only_when_the_caller_forwards_it
     runner = CommandRunner(tmp_path)
     script = (
         "import json, os, sys; "
-        "sys.stdout.write(json.dumps({'token': os.environ.get('HF_TOKEN'), 'home': os.environ.get('HF_HOME')}))"
+        "sys.stdout.write(json.dumps({'nekot': os.environ.get('HF_TOKEN', '')[::-1], 'home': os.environ.get('HF_HOME')}))"
     )
 
     withheld = json.loads(asyncio.run(runner.run(sys.executable, ["-c", script], "probe")).stdout)
@@ -193,8 +194,8 @@ def test_command_runner_child_sees_the_hf_token_only_when_the_caller_forwards_it
         ).stdout
     )
 
-    assert withheld == {"token": None, "home": str(tmp_path / "hf")}
-    assert forwarded == {"token": "hf_resolved", "home": str(tmp_path / "hf")}
+    assert withheld == {"nekot": "", "home": str(tmp_path / "hf")}
+    assert forwarded == {"nekot": "hf_resolved"[::-1], "home": str(tmp_path / "hf")}
 
 
 def test_a_switch_named_after_the_token_it_turns_off_is_inherited(monkeypatch) -> None:

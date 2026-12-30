@@ -31,9 +31,11 @@ from llm_bootstrap import (
     describe_routing,
     read_float_env,
     read_int_env,
+    request_timeout_from_env,
     validator_from,
 )
 from scorer_env_allowlist import NEMOTRON_PREPROCESSOR_ENV_ALLOWLIST
+from transcript_guard import TRANSCRIPT_GUARD, transcript_block
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 load_env_file(ROOT_DIR, allowed_keys=NEMOTRON_PREPROCESSOR_ENV_ALLOWLIST)
@@ -42,7 +44,7 @@ load_env_file(ROOT_DIR, allowed_keys=NEMOTRON_PREPROCESSOR_ENV_ALLOWLIST)
 # the scorers use. See scripts/llm_bootstrap.py.
 
 
-REQUEST_TIMEOUT_SECONDS = read_int_env("NVIDIA_REQUEST_TIMEOUT_SECONDS", 360)
+REQUEST_TIMEOUT_SECONDS = request_timeout_from_env(360.0)
 # Retry count and backoff are the router's policy (LLM_MAX_ATTEMPTS_PER_MODE),
 # shared with the scorers so all three behave the same under a rate limit.
 
@@ -56,7 +58,7 @@ MAX_INPUT_CHARS = read_int_env("NVIDIA_PREPROCESS_MAX_INPUT_CHARS", 120_000)
 
 # Bump on any change to SYSTEM_PROMPT wording. Stamped on every preprocessed output,
 # same contract as content_marking.PROMPT_VERSION.
-PREPROCESSOR_PROMPT_VERSION = "transcript-preprocess-v1"
+PREPROCESSOR_PROMPT_VERSION = "transcript-preprocess-v2"
 
 SYSTEM_PROMPT = """You are a professional medical transcription editor. You will receive a JSON array of dialogue segments from a speaker-diarised automatic transcription of an OSCE (clinical examination roleplay) between a student clinician and an actor-patient. Each segment has an `id`, a `speaker` label, and `text`.
 
@@ -68,7 +70,9 @@ Strict rules:
 3. If a segment needs no correction, return its text unchanged.
 4. When a token cannot be resolved confidently — especially numbers, dosages, drug names, and named entities — leave it unchanged. A plausible guess is worse than a transcription artefact: a wrong dosage looks like a real one to everyone downstream.
 5. Speaker labels may be wrong. Do not alter text to fix speaker attribution — that is not your job and you cannot see who actually spoke. Never translate or normalise dialect; correct transcription errors only.
-6. Output ONLY a JSON object of the form {"segments": [{"id": <id>, "text": "<corrected text>"}]} — no explanations, no markdown fences."""
+6. Output ONLY a JSON object of the form {"segments": [{"id": <id>, "text": "<corrected text>"}]} — no explanations, no markdown fences.
+
+""" + TRANSCRIPT_GUARD
 
 
 def extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -124,7 +128,7 @@ def request_corrections(router: LLMRouter, items: list[dict[str, Any]]) -> ChatR
     """
     user_prompt = (
         "Correct the following transcription segments. Remember: return every id exactly once.\n\n"
-        + json.dumps({"segments": items}, ensure_ascii=False)
+        + transcript_block(json.dumps({"segments": items}, ensure_ascii=False))
     )
     expected_ids = [item["id"] for item in items]
 

@@ -164,14 +164,13 @@ class ScoringPipeline:
         than raised — the subprocess then falls back to its own environment
         variables, which is exactly the pre-router behaviour.
         """
-        env = self.python_env(extra_env)
-        if self.llm_settings is None:
-            return env
-        try:
-            env.update(await self.llm_settings.subprocess_env(owner_id))
-        except Exception:
-            logger.exception("Failed to resolve LLM routing; the scorer will use its environment defaults.")
-        return env
+        env = dict(extra_env or {})
+        if self.llm_settings is not None:
+            try:
+                env.update(await self.llm_settings.subprocess_env(owner_id))
+            except Exception:
+                logger.exception("Failed to resolve LLM routing; the scorer will use its environment defaults.")
+        return self.python_env(env)
 
     async def content_marking_plan(self, owner_id: str | None = None) -> MarkingPlan:
         """The marking plan for this run, resolved once for the session owner.

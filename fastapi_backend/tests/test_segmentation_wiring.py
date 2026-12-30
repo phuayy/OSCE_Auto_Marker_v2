@@ -421,7 +421,9 @@ def test_failed_auto_crop_leaves_no_stale_progress(tmp_path) -> None:
     except RuntimeError:
         pass
 
-    assert sessions.current["status"] == "failed"
+    # The session's status is the queue's to settle (it knows whether a retry
+    # follows); the handler only retires the step it was running.
+    assert sessions.current["status"] == "processing"
     assert sessions.current["pipeline"]["stepProgress"] is None
     assert sessions.current["pipeline"]["currentStep"] is None
 

@@ -12,6 +12,7 @@ export function createRenameState() {
 
 function patch(state, id, changes) {
   const next = { ...(state[id] || {}), ...changes };
+  if (next.draft === undefined) delete next.original;
   const rest = { ...state };
   if (next.draft === undefined && !next.saving && !next.error) {
     delete rest[id];
@@ -23,7 +24,8 @@ function patch(state, id, changes) {
 export function beginEdit(state, id, serverName) {
   const current = state[id];
   if (current?.draft !== undefined) return state;
-  return patch(state, id, { draft: String(serverName ?? '') });
+  const original = String(serverName ?? '');
+  return patch(state, id, { draft: original, original });
 }
 
 export function editDraft(state, id, text) {
@@ -35,18 +37,19 @@ export function cancelEdit(state, id) {
 }
 
 // What blur should do with the draft:
-//   none     nothing to send (not editing, or the name is unchanged)
+//   none     nothing to send (not editing, or the name is the server's or the
+//            one the edit began with, which may have been renamed elsewhere since)
 //   revert   blank: put the server's name back, no request
 //   invalid  the text breaks a rule: keep it, show `error`, no request
 //   save     send `name` (already normalised)
 export function commitPlan(state, id, serverName) {
-  const draft = state[id]?.draft;
+  const { draft, original } = state[id] || {};
   if (draft === undefined) return { action: 'none' };
   const verdict = validateSessionName(draft);
   if (!verdict.ok) {
     return normalizeSessionName(draft) ? { action: 'invalid', error: verdict.error } : { action: 'revert' };
   }
-  if (verdict.name === normalizeSessionName(serverName)) return { action: 'none' };
+  if ([serverName, original].some((name) => verdict.name === normalizeSessionName(name))) return { action: 'none' };
   return { action: 'save', name: verdict.name };
 }
 

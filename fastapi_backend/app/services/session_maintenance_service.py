@@ -11,6 +11,9 @@ from app.core.config import Settings
 from app.core.exceptions import AppError
 from app.core.logging_utils import log_context
 from app.core.utils import utc_now_iso
+from app.domain.case_study import case_study_for_child
+from app.domain.communication_rubric_choice import SESSION_KEY as COMMUNICATION_RUBRIC_KEY
+from app.domain.communication_rubric_choice import communication_rubric_for_child
 from app.domain.enums import ClipKind, OutputKey, PipelineStep, RescoreCode, ScoringBranch, TaskType
 from app.domain.outputs import OUTPUT_SPECS
 from app.domain.session_lifecycle import sync_current_step
@@ -30,6 +33,7 @@ from app.repositories.notification_repository import NotificationRepository
 from app.repositories.video_repository import VideoRepository
 from app.services.assessment_service import AssessmentService
 from app.services.job_queue_service import JobQueueService
+from app.services.rubric_service import RubricVersionNotFound
 from app.services.media_preparation import mark_media_queued, release_media_queued
 from app.services.session_service import SessionMutator, SessionService
 from app.services.session_artifacts import SessionArtifacts
@@ -120,6 +124,25 @@ class RescoreRefused(AppError):
         self.code = code
 
 
+def _inherit_marking_inputs(
+    child: dict[str, Any], recording: dict[str, Any] | None, *, case_study: bool, rubric: bool,
+) -> None:
+    """Copy the recording's current case study and/or communication rubric
+    choice onto its clip child, as a re-assessment of the clip does
+    (``ClipService._resume_clip_child``), so a swap or a "Change" on the
+    recording reaches the clip's next marking. Only the inputs of the branches
+    about to be marked are copied: a sheet that is kept stays beside the input it
+    was marked against. No recording (deleted meanwhile): the child keeps its copy."""
+    if recording is None or not child.get("parentSessionId"):
+        return
+    if case_study:
+        parent_case_study = (recording.get("files") or {}).get("caseStudy")
+        if isinstance(parent_case_study, dict) and parent_case_study:
+            child.setdefault("files", {})["caseStudy"] = case_study_for_child(parent_case_study)
+    if rubric:
+        child[COMMUNICATION_RUBRIC_KEY] = communication_rubric_for_child(recording)
+
+
 class SessionMaintenanceService:
     """Tear down a session (and its children) across every store, and re-run a
     session's scoring in place under the same id.
@@ -150,6 +173,7 @@ class SessionMaintenanceService:
         videos: VideoRepository,
         *,
         storage: Any | None = None,
+        rubrics: Any | None = None,
     ) -> None:
         self.settings = settings
         self.sessions = sessions
@@ -163,11 +187,17 @@ class SessionMaintenanceService:
         # skipped, the same way a caller with no storage backend configured
         # would see it.
         self.storage = storage
+        # The upload service, attached by the container (it is built later).
+        self.uploads: Any | None = None
+        # The communication rubric versions a re-score may re-pin a session to
+        # (``RubricService.version_choice``). Optional for the same reason.
+        self.rubrics = rubrics
 
     async def delete_session(self, session_id: str) -> dict[str, Any]:
         """Delete a session and every child clip-assessment session, wiping all
         associated database rows (sessions, assessments + results + criteria,
-        jobs, notifications, source videos) and on-disk artifacts."""
+        the student they name, jobs, notifications, source videos) and
+        on-disk artifacts."""
         target = await self.sessions.read(session_id)  # raises FileNotFoundError -> 404
         child_ids = await self.sessions.repository.list_child_ids(session_id)
         # Delete children first, parent last — after the children are gone the
@@ -197,18 +227,14 @@ class SessionMaintenanceService:
 
         # Every step here is required, in this order: jobs first (so a live
         # local worker stops writing the row before anything else moves), the
-        # session row last (so a crash after some rows are gone still leaves
-        # something for a retry to find and finish). The first failure raises
+        # session row with its marks last (so a crash after some rows are gone
+        # still leaves something for a retry to find and finish). The first failure raises
         # straight out of this method — see ``_required`` — before artifact
         # removal runs, so a DB failure never leaves a visible session whose
         # files are already gone.
         delete_failure_message = "Session deletion did not complete; nothing more was removed. Try again."
         await self._required(
             "purge jobs", session_id, self.jobs.purge_session(session_id),
-            failure_message=delete_failure_message, stage="session_delete",
-        )
-        await self._required(
-            "delete assessments", session_id, self.assessments.delete_session_results(session_id),
             failure_message=delete_failure_message, stage="session_delete",
         )
         await self._required(
@@ -219,14 +245,35 @@ class SessionMaintenanceService:
             "delete source video row", session_id, self.videos.delete_for_session(session_id),
             failure_message=delete_failure_message, stage="session_delete",
         )
+        # Read while the upload row still exists: it goes with the session row.
+        uploads = await self.uploads.uncommitted_uploads(session_id) if self.uploads else []
+        deleted: dict[str, Any] = {}
+
+        async def delete_row() -> None:
+            # One transaction, the session row first: a run storing its marks at
+            # this moment holds that row, so its marks are either deleted here
+            # with the student they name or refused.
+            async with self.assessments.repository.database.unit_of_work():
+                document = await self.sessions.repository.delete(session_id)
+                await self.assessments.delete_session_results(session_id)
+                await self.assessments.repository.delete_student_of(document or {"id": session_id})
+            if isinstance(document, dict):
+                deleted.update(document)
+
         await self._required(
-            "delete session row", session_id, self.sessions.repository.delete(session_id),
+            "delete session row", session_id, delete_row(),
             failure_message=delete_failure_message, stage="session_delete",
         )
 
+        # The document as the delete removed it: an upload assembling while
+        # this ran may have committed the session's video after ``session``
+        # was read, and only this copy names it.
+        session = deleted or session
         if session is not None:
             self._delete_artifacts(session)
             await self._best_effort_delete_committed_video(session)
+        for upload in uploads:
+            await self.uploads.discard_deleted_upload(upload)
 
     # ------------------------------------------------------------------
     # Video retention
@@ -641,6 +688,9 @@ class SessionMaintenanceService:
                 )
             current["status"] = SessionStatus.QUEUED
             current["error"] = None
+            # The job on record ran an earlier run. This one has none until it
+            # is attached, and must not be settled by that one's outcome.
+            current["job"] = None
             if reset is not None:
                 reset(current)
             return None
@@ -660,8 +710,8 @@ class SessionMaintenanceService:
 
         A failed enqueue must not strand the session ``queued`` with no job to
         move it — that reads as "already in flight" to every later start or
-        rerun request until a restart's ``reconcile_orphaned_sessions`` fails
-        it for an unrelated reason. On failure this compensates immediately:
+        rerun request until ``JobQueueService.reconcile_orphans`` fails it, a
+        good while later. On failure this compensates immediately:
         flips the session to ``failed`` itself, guarded on it still being the
         ``queued`` state this call's own admission put it in, so a concurrent
         legitimate writer that has since moved the session on is never
@@ -710,8 +760,8 @@ class SessionMaintenanceService:
         Guarded on the session still being ``queued`` — the state this call's
         own admission put it in — so a concurrent legitimate writer that has
         since moved it on is never overwritten. Best-effort itself: if this
-        write fails too, startup's ``reconcile_orphaned_sessions`` still fails
-        a queued session with no job, and the caller's own error is the one
+        write fails too, ``JobQueueService.reconcile_orphans`` still fails a
+        queued session with no job, and the caller's own error is the one
         worth surfacing.
         """
 
@@ -726,7 +776,7 @@ class SessionMaintenanceService:
             await self.sessions.update(session_id, fail_if_still_queued)
         except Exception:
             logger.error(
-                "Could not release the admission of session %s; startup reconciliation will fail it.",
+                "Could not release the admission of session %s; the orphan sweep will fail it.",
                 session_id,
                 exc_info=True,
                 extra=log_context(session_id, "session_admission"),
@@ -787,6 +837,9 @@ class SessionMaintenanceService:
         ``detection`` is the extra reset only a re-detect has."""
         session = await self._ready_to_start(session_id)
         task_type = self._task_type_for(session)
+        # A clip child is marked against its recording's case study and rubric
+        # choice as they are now, whichever door re-ran it.
+        recording = await self._recording_of(session)
         if detection is not None and task_type != TaskType.AUTO_CROP:  # a clip child is never AUTO_CROP
             raise AppError("Only a recording split into clips can be re-detected.", status_code=409)
 
@@ -817,6 +870,7 @@ class SessionMaintenanceService:
             current["pipeline"] = dict(reset_pipeline)
             if detection is not None:
                 current.update(detection)
+            _inherit_marking_inputs(current, recording, case_study=True, rubric=True)
             # status/error are set by ``_admit`` itself in the same write.
 
         await self._admit(session, reset=reset)
@@ -877,7 +931,49 @@ class SessionMaintenanceService:
             }
         return await self._enqueue_and_attach(session_id, task_type, payload, stage="session_rerun")
 
-    async def rescore_session(self, session_id: str, branches: frozenset[ScoringBranch]) -> dict[str, Any]:
+    async def _recording_of(self, session: dict[str, Any]) -> dict[str, Any] | None:
+        """The recording a clip child was cut from; None for any other session,
+        or when the recording is gone."""
+        parent_id = session.get("parentSessionId")
+        if not parent_id:
+            return None
+        try:
+            return await self.sessions.read(str(parent_id))
+        except FileNotFoundError:
+            return None
+
+    async def rubric_choice_for_rescore(
+        self, branches: frozenset[ScoringBranch], version_id: str | None,
+    ) -> dict[str, Any] | None:
+        """The communication rubric record a re-score re-pins its session(s)
+        to, or None to leave the pin alone (a clip child then takes its
+        recording's). 422 when a version is named but communication is not
+        being redone (the pin is what the communication sheet was marked
+        against); 404 for an unknown version."""
+        if not version_id:
+            return None
+        if ScoringBranch.COMMUNICATION not in branches:
+            raise AppError(
+                "A communication rubric version only applies when the communication marks are redone.",
+                status_code=422,
+                retryable=False,
+            )
+        if self.rubrics is None:
+            raise RuntimeError("Communication rubric versions are not configured; a re-score cannot re-pin one.")
+        try:
+            choice = await self.rubrics.version_choice(version_id)
+        except RubricVersionNotFound as error:
+            raise AppError(str(error), status_code=404, retryable=False) from error
+        return {**choice, "changedAt": utc_now_iso()}
+
+    async def rescore_session(
+        self,
+        session_id: str,
+        branches: frozenset[ScoringBranch],
+        *,
+        communication_rubric_version_id: str | None = None,
+        rubric_choice: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """Redo the chosen scoring branches of a session in place, keeping its
         transcript.
 
@@ -910,9 +1006,22 @@ class SessionMaintenanceService:
           session's references to the chosen outputs are gone);
         * a sheet survives deletion (verified, not assumed): rows gone, the
           sheets that could be removed are gone; the 500 says to try again.
+
+        What the redone branches are marked against is refreshed in the same
+        admission write. A clip child takes its recording's current case study
+        (content) and communication rubric choice (communication), as a
+        re-assessment of the clip would. ``communication_rubric_version_id``
+        (only with the communication branch) re-pins the session to that
+        version instead — the one way to re-mark a session that is already
+        marked against an edited rubric, since the pin cannot otherwise change
+        once communication marks exist; without it a standalone session keeps
+        its pin. ``rubric_choice`` is that version already resolved, for a
+        batch that resolves it once.
         """
         if not branches:
             raise AppError("Choose at least one part of the marking to redo.", status_code=422, retryable=False)
+        if rubric_choice is None:
+            rubric_choice = await self.rubric_choice_for_rescore(branches, communication_rubric_version_id)
         selected = sorted(branches)
         recorded_paths: dict[str, Any] = {}
 
@@ -935,8 +1044,20 @@ class SessionMaintenanceService:
             pipeline["endedAt"] = None
             pipeline["runtimeSeconds"] = None
             sync_current_step(pipeline)
+            redo_communication = ScoringBranch.COMMUNICATION in branches
+            # Whatever this run marks: the selected branches (popped above) and
+            # any branch with no sheet to keep, which the pipeline fills in too.
+            _inherit_marking_inputs(
+                current,
+                recording,
+                case_study=not outputs.get(OutputKey.SCORES),
+                rubric=rubric_choice is None and not outputs.get(OutputKey.COMMUNICATION_SCORES),
+            )
+            if redo_communication and rubric_choice is not None:
+                current[COMMUNICATION_RUBRIC_KEY] = dict(rubric_choice)
 
         judged = await self._ready_to_start(session_id, needs_video=False)
+        recording = await self._recording_of(judged)
         session = await self._admit(judged, reset=reset, needs_video=False)
         try:
             await self._required(
@@ -974,7 +1095,12 @@ class SessionMaintenanceService:
         )
 
     async def rescore_clips(
-        self, parent_id: str, branches: frozenset[ScoringBranch], clip_ids: list[str] | None = None,
+        self,
+        parent_id: str,
+        branches: frozenset[ScoringBranch],
+        clip_ids: list[str] | None = None,
+        *,
+        communication_rubric_version_id: str | None = None,
     ) -> dict[str, Any]:
         """Re-score the clip assessments of a long recording, answering each clip
         separately (``results[]``, in clip order, like ``ClipService.assess_clips``).
@@ -991,6 +1117,8 @@ class SessionMaintenanceService:
         parent = await self.sessions.read(parent_id)
         if self._task_type_for(parent) != TaskType.AUTO_CROP:
             raise AppError("Only a long recording has clip assessments to re-score.", status_code=409, retryable=False)
+        # Resolved once: an unknown version fails the request, not every clip.
+        rubric_choice = await self.rubric_choice_for_rescore(branches, communication_rubric_version_id)
         by_id = {str(clip.get("id")): clip for clip in session_clips(parent) if isinstance(clip, dict)}
         targets = (
             list(clip_ids)
@@ -1015,7 +1143,7 @@ class SessionMaintenanceService:
                 continue
             child_id = str(children[0]["id"])
             try:
-                outcome = await self.rescore_session(child_id, branches)
+                outcome = await self.rescore_session(child_id, branches, rubric_choice=rubric_choice)
             except RescoreRefused as error:
                 skipped(clip_id, error.code, error.message, error.status_code, child_id)
                 continue

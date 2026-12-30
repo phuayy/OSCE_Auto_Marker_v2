@@ -3,11 +3,12 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.core.snapshot_cache import SnapshotCache
 from app.database.models import UserSettingRecord, utc_now
 from app.database.orm import OrmDatabase
+from app.repositories.upsert import insert_for
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard
     from app.services.change_feed_service import ChangeFeedService
@@ -73,20 +74,28 @@ class UserSettingsRepository:
         """Merge ``values`` into this account's stored overrides and return the
         result. A key mapped to ``None`` is dropped — the way a caller clears
         one preference back to the deployment default without touching the
-        rest."""
+        rest.
+
+        The row is claimed before it is read: the upsert creates it when it is
+        missing, holds it until this transaction ends and answers its current
+        document, so two cards saved at the same moment merge one after the
+        other instead of the second writing back a document without the first."""
         async with self.database.transaction() as db:
-            record = await db.get(UserSettingRecord, user_id)
-            current = dict(record.values or {}) if record is not None else {}
+            claim = insert_for(self.database, UserSettingRecord).values(user_id=user_id, values={}, updated_at=utc_now())
+            stored = await db.scalar(
+                claim.on_conflict_do_update(
+                    index_elements=["user_id"], set_={"updated_at": claim.excluded.updated_at}
+                ).returning(UserSettingRecord.__table__.c["values"])
+            )
+            current = dict(stored or {})
             for key, value in values.items():
                 if value is None:
                     current.pop(key, None)
                 else:
                     current[key] = value
-            if record is None:
-                db.add(UserSettingRecord(user_id=user_id, values=current))
-            else:
-                record.values = current
-                record.updated_at = utc_now()
+            await db.execute(
+                update(UserSettingRecord).where(UserSettingRecord.user_id == user_id).values(values=current)
+            )
         # Evicted here rather than left to the trigger's announcement — see
         # AppSettingsRepository.set_values for why: the response to this very
         # call must be built from the snapshot it just wrote, not the one it

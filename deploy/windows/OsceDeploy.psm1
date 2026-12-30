@@ -185,7 +185,8 @@ function Invoke-OscePython {
     <#
     .SYNOPSIS
         Runs RepoDir\.venv\Scripts\python.exe <args...> directly (no `uv`
-        involved) and returns stdout. `uv` is a per-user install
+        involved) and returns stdout (Output) and stderr (ErrorOutput)
+        separately. `uv` is a per-user install
         (LocalAppData) whose cache is also per-user, so a Scheduled Task or a
         different account running these helpers may not have it on PATH at
         all; the venv the interactive `uv sync` step created is what every
@@ -208,15 +209,26 @@ function Invoke-OscePython {
     $cwd = if ($WorkingDirectory) { $WorkingDirectory } else { $RepoDir }
     Push-Location $cwd
     try {
-        $output = & $pythonExe @Arguments 2>&1
+        # Under 'Stop', Windows PowerShell 5.1 turns the first line a program
+        # writes to a redirected stderr into a terminating error, whatever its
+        # exit code. The exit code decides below.
+        $ErrorActionPreference = 'Continue'
+        $lines = @(& $pythonExe @Arguments 2>&1)
         $exitCode = $LASTEXITCODE
+    } catch {
+        # A program that cannot start; 'Continue' would run on without an exit code.
+        throw
     } finally {
         Pop-Location
     }
     if ($exitCode -ne 0 -and -not $AllowNonZeroExit) {
-        throw "Command failed (exit $exitCode): $pythonExe $($Arguments -join ' ')`n$output"
+        throw "Command failed (exit $exitCode): $pythonExe $($Arguments -join ' ')`n$($lines -join "`n")"
     }
-    return [pscustomobject]@{ Output = ($output -join "`n"); ExitCode = $exitCode }
+    return [pscustomobject]@{
+        Output      = (@($lines | Where-Object { $_ -isnot [System.Management.Automation.ErrorRecord] }) -join "`n")
+        ErrorOutput = (@($lines | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] }) -join "`n")
+        ExitCode    = $exitCode
+    }
 }
 
 function Invoke-OsceDeployCheck {
@@ -240,7 +252,7 @@ function Invoke-OsceDeployCheck {
     try {
         $json = $result.Output | ConvertFrom-Json
     } catch {
-        Write-OsceLog "deploy_check.py did not print valid JSON: $($result.Output)" -Level 'ERROR'
+        Write-OsceLog "deploy_check.py did not print valid JSON: $($result.Output)`n$($result.ErrorOutput)" -Level 'ERROR'
     }
     return [pscustomobject]@{ Report = $json; ExitCode = $result.ExitCode }
 }
@@ -250,15 +262,21 @@ function Invoke-OsceBackupDatabase {
     .SYNOPSIS
         Runs scripts/backup_database.py --dest <dir> and returns the parsed
         JSON result line (schema, backend, path, sizeBytes, revision, createdAt).
+    .PARAMETER PruneDays
+        Also deletes backups in Dest older than this many days. The result then
+        carries pruneErrors, the files that could not be deleted.
     #>
     param(
         [Parameter(Mandatory)][string]$RepoDir,
-        [Parameter(Mandatory)][string]$Dest
+        [Parameter(Mandatory)][string]$Dest,
+        [string]$PruneDays
     )
     if (-not (Test-Path -LiteralPath $Dest)) {
         New-Item -ItemType Directory -Path $Dest -Force | Out-Null
     }
-    $result = Invoke-OscePython -RepoDir $RepoDir -Arguments @('scripts/backup_database.py', '--dest', $Dest)
+    $pyArgs = @('scripts/backup_database.py', '--dest', $Dest)
+    if ($PruneDays) { $pyArgs += @('--prune-days', $PruneDays) }
+    $result = Invoke-OscePython -RepoDir $RepoDir -Arguments $pyArgs
     # The contract is "prints one JSON line"  --  take the last non-blank line in
     # case earlier log lines share stdout.
     $lastLine = ($result.Output -split "`n" | Where-Object { $_.Trim() -ne '' } | Select-Object -Last 1)
@@ -272,8 +290,8 @@ function Invoke-OsceRestoreDatabase {
         exit, with the script's own output in the exception message.
     .DESCRIPTION
         backup_database.py's restore exit codes (0 success; 1 restored but
-        failed integrity_check; 2 usage error, or a backup
-        refused because it failed validation (nothing changed); 5 refused because the API port
+        failed integrity_check; 2 usage error, or a restore that was refused
+        or rolled back (nothing changed); 5 refused because the API port
         is currently serving  --  use -Force) are all, from this caller's
         point of view, one bit: did the database end up restored or not. A
         prior version of this function passed -AllowNonZeroExit and returned
@@ -294,9 +312,108 @@ function Invoke-OsceRestoreDatabase {
     if ($Force) { $pyArgs += '--force' }
     $result = Invoke-OscePython -RepoDir $RepoDir -Arguments $pyArgs -AllowNonZeroExit
     if ($result.ExitCode -ne 0) {
-        throw "Database restore failed (exit $($result.ExitCode)) for backup '$BackupFile':`n$($result.Output)"
+        throw "Database restore failed (exit $($result.ExitCode)) for backup '$BackupFile':`n$($result.Output)`n$($result.ErrorOutput)"
     }
     return $result
+}
+
+function ConvertTo-OsceLongPath {
+    # The \\?\ form is what lets .NET and the file cmdlets of Windows
+    # PowerShell 5.1 reach a path longer than 260 characters.
+    param([Parameter(Mandatory)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    if ($full.StartsWith('\\')) { return '\\?\UNC\' + $full.Substring(2) }
+    return '\\?\' + $full
+}
+
+function Test-OsceEntry {
+    # Is there a file (or, with -Folder, a folder) at this path? Throws when that
+    # cannot be told: File.Exists answers "no" for what it may not read.
+    param([Parameter(Mandatory)][string]$Path, [switch]$Folder)
+    try {
+        $attributes = [System.IO.File]::GetAttributes($Path)
+    } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
+        return $false
+    }
+    return [bool]($attributes -band [System.IO.FileAttributes]::Directory) -eq [bool]$Folder
+}
+
+function Move-OsceRemovedFiles {
+    <#
+    .SYNOPSIS
+        Moves every mirrored file that no longer exists in storageRoot into
+        RemovedDir\<yyyy-MM-dd_HHmmss>\<same relative path>, deletes the
+        mirrored folders that leaves empty, and returns what it could not move
+        or judge as error messages.
+    .DESCRIPTION
+        A folder per run, not per day, so a file removed twice in one day is
+        never overwritten. The caller mirrors without /PURGE: a file this
+        could not move stays in the mirror and is tried again the next night.
+        A leftover empty folder would block a new file of the same name.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$StorageRoot,
+        [Parameter(Mandatory)][string]$MirrorDir,
+        [Parameter(Mandatory)][string]$RemovedDir
+    )
+    $source = ConvertTo-OsceLongPath $StorageRoot
+    $mirror = ConvertTo-OsceLongPath $MirrorDir
+    # Invariant: the region's own calendar would give a year the prune misreads.
+    $target = ConvertTo-OsceLongPath (Join-Path $RemovedDir (Get-Date).ToString('yyyy-MM-dd_HHmmss', [cultureinfo]::InvariantCulture))
+    $moved = 0
+    try {
+        $files = [System.IO.Directory]::GetFiles($mirror, '*', 'AllDirectories')
+        $folders = [System.IO.Directory]::GetDirectories($mirror, '*', 'AllDirectories')
+    } catch {
+        return "$($MirrorDir): $($_.Exception.Message)"
+    }
+    foreach ($file in $files) {
+        $relative = $file.Substring($mirror.Length)
+        try {
+            if (Test-OsceEntry ($source + $relative)) { continue }
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($target + $relative))
+            [System.IO.File]::Move($file, $target + $relative)
+            $moved++
+        } catch {
+            "$($file): $($_.Exception.Message)"
+        }
+    }
+    foreach ($folder in ($folders | Sort-Object Length -Descending)) {
+        try {
+            if ([System.IO.Directory]::GetFileSystemEntries($folder)) { continue }
+            if (Test-OsceEntry ($source + $folder.Substring($mirror.Length)) -Folder) { continue }
+            [System.IO.File]::SetAttributes($folder, 'Normal')
+            [System.IO.Directory]::Delete($folder)
+        } catch {
+            "$($folder): $($_.Exception.Message)"
+        }
+    }
+    if ($moved) { Write-OsceLog "Moved $moved file(s) that are gone from storageRoot to $RemovedDir." }
+}
+
+function Remove-OsceExpiredFolders {
+    <#
+    .SYNOPSIS
+        Deletes the folders Move-OsceRemovedFiles made more than Days ago, and
+        returns the ones that could not be deleted as error messages.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$RemovedDir,
+        [Parameter(Mandatory)][ValidateRange(1, 36500)][int]$Days
+    )
+    if (-not (Test-Path -LiteralPath $RemovedDir)) { return }
+    $cutoff = (Get-Date).AddDays(-$Days)
+    foreach ($folder in Get-ChildItem -LiteralPath $RemovedDir -Directory) {
+        $made = [datetime]::MinValue
+        $isOurs = [datetime]::TryParseExact($folder.Name, 'yyyy-MM-dd_HHmmss', [cultureinfo]::InvariantCulture, 'None', [ref]$made)
+        if (-not $isOurs -or $made -ge $cutoff) { continue }
+        try {
+            Remove-Item -LiteralPath (ConvertTo-OsceLongPath $folder.FullName) -Recurse -Force
+            Write-OsceLog "Pruned $($folder.FullName)"
+        } catch {
+            "$($folder.FullName): $($_.Exception.Message)"
+        }
+    }
 }
 
 function Set-OsceDistJunction {
@@ -469,7 +586,7 @@ function Invoke-OsceDockerCommand {
         # Translate the Windows working directory to a WSL path and cd there,
         # so a relative compose file path (hatchetComposeFile) resolves the
         # same way it would run natively.
-        $wslPath = (& wsl.exe -d $Config.wslDistro -- wslpath -a ($cwd -replace '\\', '/')) 2>&1
+        $wslPath = (& wsl.exe -d $Config.wslDistro -- wslpath -a ($cwd -replace '\\', '/'))
         $joined = ($Arguments | ForEach-Object { "'$_'" }) -join ' '
         $cmd = "cd '$wslPath' && docker $joined"
         & wsl.exe -d $Config.wslDistro -- bash -lc $cmd
@@ -605,6 +722,7 @@ Export-ModuleMember -Function `
     Read-OsceState, Write-OsceState, Get-OsceVenvPython, Get-OsceUvCommand, `
     Sync-OsceEngineEnvironments, Invoke-OscePython, `
     Invoke-OsceDeployCheck, Invoke-OsceBackupDatabase, Invoke-OsceRestoreDatabase, `
+    Move-OsceRemovedFiles, Remove-OsceExpiredFolders, `
     Set-OsceDistJunction, Wait-OsceHealth, Test-OsceGitTreeClean, `
     Wait-OsceServiceStatus, Test-OsceServiceStableRunning, Test-OscePortListening, `
     Wait-OscePort, Invoke-OsceDockerCommand, Start-OsceDockerEngine, Start-OsceHatchetStack, `

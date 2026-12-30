@@ -14,11 +14,11 @@ Two properties this strategy keeps:
   a degraded panel. Only every marker failing fails the step.
 * **Nothing is paid for twice, and nothing is reused across inputs.** A marker
   sheet already on disk that passes the reuse predicate — well-formed, written
-  by the model this marker names, and marked from the very transcript and case
-  study this run is handing over — is adopted rather than re-marked, so a retry
-  after one marker's failure re-runs that marker alone, and a restart mid-panel
-  loses at most the call in flight (the assessor's own checkpoint covers the
-  rest).
+  by the model this marker names, and marked from the very transcript, case
+  study and criteria list this run is handing over — is adopted rather than
+  re-marked, so a retry after one marker's failure re-runs that marker alone,
+  and a restart mid-panel loses at most the call in flight (the assessor's own
+  checkpoint covers the rest).
 """
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ from app.pipeline.marking.base import (
 )
 from app.pipeline.marking.fingerprint import input_signature
 from app.pipeline.marking.reconciliation import MarkerSheet, degraded_panel_sheet
-from app.pipeline.marking.sheets import marker_sheet_needs_refresh
+from app.pipeline.marking.sheets import marker_sheet_needs_refresh, sheet_matches_criteria
 from app.services.event_service import EventService
 
 logger = logging.getLogger(__name__)
@@ -150,7 +150,8 @@ class PanelAdjudicatorRunner:
             self.settings.scorer_python_bin,
             args,
             "Panel adjudication",
-            env=self.marker.python_env(llm_env),
+            # It calls no model without an adjudicator, so it gets no key either.
+            env=self.settings.subprocess_env() if without_adjudicator else self.marker.python_env(llm_env),
             on_output=self.events.log_sink(session_id, log_source),
         )
         if not output_path.exists():
@@ -212,6 +213,11 @@ class PanelMarking:
         inputs = await asyncio.to_thread(
             input_signature, transcript_path=transcript_path, case_study_path=case_study_path
         )
+        on_disk = {
+            assignment.key: sheet
+            for assignment in plan.markers
+            if (sheet := await self._reusable_sheet(session_id, assignment, inputs)) is not None
+        }
 
         completed = 0
         progress_lock = asyncio.Lock()
@@ -235,11 +241,52 @@ class PanelMarking:
             finally:
                 await marker_done()
 
-        results = await asyncio.gather(*(mark(assignment) for assignment in plan.markers), return_exceptions=True)
+        async def mark_all(assignments: Sequence[MarkerAssignment]) -> dict[str, MarkerOutcome | BaseException]:
+            found = await asyncio.gather(*(mark(item) for item in assignments), return_exceptions=True)
+            return {item.key: result for item, result in zip(assignments, found, strict=True)}
+
+        # Markers without a sheet go first: if the criteria have to be extracted
+        # again, that is part of their run, and the sheets on disk are then
+        # judged against the list everybody will be aligned to.
+        results = await mark_all([item for item in plan.markers if item.key not in on_disk])
+        fresh = sum(isinstance(result, MarkerOutcome) for result in results.values())
+        labels: list[str] | None = None
+        # A lone sheet is aligned to nothing.
+        if on_disk and fresh + len(on_disk) >= MIN_PANEL_MARKERS:
+            labels = await self._criteria_labels(session_id, case_study_path, plan)
+        # A panel is marked from one prompt wording, the newest: an upgrade
+        # between two markers' runs leaves an older sheet beside a newer one.
+        newest = [result.payload for result in results.values() if isinstance(result, MarkerOutcome)] or [
+            on_disk[key]
+            for key in sorted(on_disk, key=lambda key: self.marker_output_path(session_id, key).stat().st_mtime_ns)
+        ][-1:]
+        stale = []
+        for assignment in plan.markers:
+            sheet = on_disk.get(assignment.key)
+            if sheet is None:
+                continue
+            if sheet.get("prompt_version") != newest[0].get("prompt_version") or (
+                labels is not None and not sheet_matches_criteria(sheet, labels)
+            ):
+                stale.append(assignment)
+                continue
+            path = self.marker_output_path(session_id, assignment.key)
+            await self.events.publish(
+                session_id,
+                "log",
+                {
+                    "source": f"scorer-{assignment.key}",
+                    "message": f"Reusing the existing sheet from {assignment.target.key} at {path.name}.",
+                },
+            )
+            results[assignment.key] = MarkerOutcome(assignment=assignment, path=path, payload=sheet, reused=True)
+            await marker_done()
+        results.update(await mark_all(stale))
 
         outcomes: list[MarkerOutcome] = []
         failures: list[tuple[MarkerAssignment, BaseException]] = []
-        for assignment, result in zip(plan.markers, results, strict=True):
+        for assignment in plan.markers:
+            result = results[assignment.key]
             if isinstance(result, BaseException):
                 if isinstance(result, asyncio.CancelledError):
                     raise result
@@ -303,18 +350,6 @@ class PanelMarking:
         inputs: Mapping[str, Any],
     ) -> MarkerOutcome:
         path = self.marker_output_path(session_id, assignment.key)
-        existing = await self._read_sheet(path)
-        if existing is not None and not marker_sheet_needs_refresh(existing, assignment, inputs):
-            await self.events.publish(
-                session_id,
-                "log",
-                {
-                    "source": f"scorer-{assignment.key}",
-                    "message": f"Reusing the existing sheet from {assignment.target.key} at {path.name}.",
-                },
-            )
-            return MarkerOutcome(assignment=assignment, path=path, payload=existing, reused=True)
-
         await self.marker.run(
             session_id,
             transcript_path=transcript_path,
@@ -335,6 +370,45 @@ class PanelMarking:
                 f"Marker {assignment.target.key} did not produce a usable sheet attributable to it."
             )
         return MarkerOutcome(assignment=assignment, path=path, payload=payload, reused=False)
+
+    async def _reusable_sheet(
+        self, session_id: str, assignment: MarkerAssignment, inputs: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        sheet = await self._read_sheet(self.marker_output_path(session_id, assignment.key))
+        return None if marker_sheet_needs_refresh(sheet, assignment, inputs) else sheet
+
+    async def _criteria_labels(self, session_id: str, case_study_path: Path, plan: MarkingPlan) -> list[str]:
+        """The criteria a marker started now would mark against.
+
+        Asked of the script the markers and the adjudicator load them through,
+        so which cache entry counts is decided there and nowhere else. With no
+        usable entry it extracts one, on the first marker's model that manages
+        it; when none does, the adjudicator could not align the sheets either
+        and that extraction's error is the run's.
+        """
+        script = self.settings.scorer_script_path.with_name("case_study_rubric.py")
+        args = [
+            str(script),
+            "--case-study",
+            str(case_study_path),
+            "--rubric-cache",
+            str(self.settings.paths.output_case_study_rubrics_dir),
+        ]
+        failure: Exception | None = None
+        for assignment in plan.markers:
+            try:
+                result = await self.marker.runner.run(
+                    self.settings.scorer_python_bin,
+                    args,
+                    "Case-study criteria",
+                    env=self.marker.python_env(assignment.llm_env),
+                    on_output=self.events.log_sink(session_id, "criteria"),
+                )
+                return json.loads(result.stdout.strip().splitlines()[-1])
+            except Exception as error:  # noqa: BLE001 - re-raised once no marker's model is left
+                logger.warning("Criteria for session %s with %s: %s", session_id, assignment.key, error)
+                failure = error
+        raise failure or RuntimeError("The panel has no markers.")
 
     async def _write_degraded_sheet(
         self,

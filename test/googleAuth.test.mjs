@@ -73,3 +73,55 @@ test('the Picker answer becomes Drive ids, keeping only well-formed ones', () =>
   assert.deepEqual(pickedDocsToIds({ action: 'cancel' }), []);
   assert.deepEqual(pickedDocsToIds(null), []);
 });
+
+test('reset forgets the token and the consent, and revokes the token', async () => {
+  const prompts = [];
+  const revoked = [];
+  const source = createDriveTokenSource({
+    now: () => 0,
+    revoke: (token) => revoked.push(token),
+    request: async ({ prompt }) => {
+      prompts.push(prompt);
+      return { accessToken: `t${prompts.length}`, expiresInSeconds: 3600 };
+    },
+  });
+
+  assert.equal(await source.getAccessToken(), 't1');
+  source.reset();
+  assert.deepEqual(revoked, ['t1']);
+  // The next person gets the consent screen (and Google's account chooser).
+  assert.equal(await source.getAccessToken(), 't2');
+  assert.deepEqual(prompts, ['consent', 'consent']);
+});
+
+test('an ask that lands after reset is neither cached nor handed on', async () => {
+  let answer;
+  const revoked = [];
+  let calls = 0;
+  const source = createDriveTokenSource({
+    now: () => 0,
+    revoke: (token) => revoked.push(token),
+    request: ({ prompt }) => {
+      calls += 1;
+      if (calls === 1) return new Promise((resolve) => { answer = resolve; });
+      return Promise.resolve({ accessToken: `fresh-${prompt}`, expiresInSeconds: 3600 });
+    },
+  });
+
+  const stale = source.getAccessToken();
+  source.reset();
+  answer({ accessToken: 'previous-person', expiresInSeconds: 3600 });
+  await assert.rejects(stale);
+  assert.deepEqual(revoked, ['previous-person']);
+  assert.equal(await source.getAccessToken(), 'fresh-consent');
+});
+
+test('a revoke that throws does not break reset', async () => {
+  const source = createDriveTokenSource({
+    now: () => 0,
+    revoke: () => { throw new Error('gis not loaded'); },
+    request: async () => ({ accessToken: 't', expiresInSeconds: 3600 }),
+  });
+  await source.getAccessToken();
+  assert.doesNotThrow(() => source.reset());
+});

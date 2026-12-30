@@ -4,6 +4,7 @@ import {
   PREPARING_SOURCE_HINT,
   exportBannerParts,
   exportButtonLabel,
+  exportFailureText,
   isPreparingSource,
 } from '../src/lib/clipExportLabel.js';
 import { ClipExportPhase } from '../src/lib/enums.js';
@@ -29,4 +30,13 @@ test('no phase (older record, or just requested) falls back to the counter', () 
   assert.equal(isPreparingSource(null), false);
   assert.equal(exportButtonLabel(undefined), 'Exporting 0/0…');
   assert.equal(exportButtonLabel({ completed: 2, total: 5 }), 'Exporting 2/5…');
+});
+
+test('a failure reason that ends in a full stop is not given a second one', () => {
+  const record = { completed: 1, total: 3, error: 'Export was cancelled.' };
+  assert.equal(
+    exportFailureText(record),
+    'Clip export failed after 1/3 clips: Export was cancelled. Export again to resume — finished clips are reused.',
+  );
+  assert.match(exportFailureText({}), /0\/0 clips: unknown error\. Export again/);
 });

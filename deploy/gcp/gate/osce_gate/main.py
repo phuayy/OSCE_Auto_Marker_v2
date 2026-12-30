@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -40,14 +43,18 @@ from osce_gate.auth import (
     email_from_claims,
     google_token_verifier,
 )
-from osce_gate.compute import ComputeClient, InstanceRef, RestComputeClient
-from osce_gate.hardware import MachineProfile, gpu_label, parse_profiles, start_preferred
+from osce_gate.compute import ComputeClient, InstanceRef, OperationResult, RestComputeClient, describe_start_error
+from osce_gate.hardware import MachineProfile, StartOutcome, gpu_label, parse_profiles, start_preferred
 from osce_gate.history import GcsHistory, MemoryHistory, StartHistory
 from osce_gate.stages import Observation, describe, parse_boot_value, parse_timestamp
 
 logger = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+# What Compute Engine names an operation. /api/status is open to anyone and
+# puts the caller's value in a URL fetched with the service account's token.
+_OPERATION_NAME = re.compile(r"[a-z0-9_-]{1,63}")
 
 @dataclass(frozen=True)
 class GateConfig:
@@ -116,8 +123,47 @@ def create_app(
     verify_token = verify_token or google_token_verifier(config.google_client_id)
     history = history or (GcsHistory(config.history_bucket) if config.history_bucket else MemoryHistory())
     cookies = SessionCookie(config.session_secret)
+    # One start at a time (the gate runs as one instance, --max-instances 1):
+    # while a start re-shapes the VM it still reads as stopped, and Compute
+    # would refuse a second one half way.
+    start_lock = threading.Lock()
+    running_start: Future[StartOutcome] | None = None
+
+    def start_or_join() -> StartOutcome:
+        """Start the VM, or wait for the start that is running and take its
+        answer: with every GPU sold out, a second search only takes as long again."""
+        nonlocal running_start
+        with start_lock:
+            theirs = running_start
+            if theirs is None:
+                running_start = mine = Future()
+        if theirs is not None:
+            return replace(theirs.result(), started=False)
+        try:
+            outcome, error = start_preferred(compute, config.machine_profiles, zone=config.zone), None
+        except BaseException as caught:
+            outcome, error = None, caught
+        with start_lock:
+            running_start = None   # from here on a press searches again
+        if error is not None:
+            mine.set_exception(error)
+        else:
+            mine.set_result(outcome)
+        return mine.result()
 
     app = FastAPI(title="OSCE marker start gate", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def read_operation(operation: str) -> OperationResult | None:
+        """The start a page remembers, or None when there is nothing to
+        remember. The page forgets it on None, so an error that will pass
+        answers "still running". Neither costs the page the VM's own state."""
+        if not _OPERATION_NAME.fullmatch(operation):
+            return None
+        try:
+            return compute.get_operation(operation)
+        except Exception:
+            logger.warning("Could not read operation %s.", operation, exc_info=True)
+            return OperationResult(name=operation, done=False)
 
     def signed_in(request: Request) -> str | None:
         return cookies.read(request.cookies.get(COOKIE_NAME), config.allowlist)
@@ -146,8 +192,10 @@ def create_app(
     @app.get("/api/status")
     def status(request: Request, operation: str = "") -> dict[str, Any]:
         try:
+            # The operation before the instance: one that is already done has
+            # moved the VM, so the state read after it is the outcome.
+            requested = read_operation(operation)
             instance = compute.get_instance()
-            start_error = compute.operation_error(operation) if operation else None
             boot_raw = compute.get_boot_attribute() if instance.status.upper() == "RUNNING" else None
         except Exception as error:
             logger.exception("Could not read the instance state.")
@@ -160,8 +208,8 @@ def create_app(
             last_start=last_start,
             boot=boot,
             app_ready=ready,
-            start_requested=bool(operation),
-            start_error=start_error,
+            start_requested=requested is not None and not requested.done,
+            start_error=describe_start_error(requested) if requested else None,
         )
         if ready and boot is not None and boot.stage == "ready" and last_start is not None and boot.at >= last_start:
             history.record(instance.last_start_timestamp or "", boot.at - last_start)
@@ -213,7 +261,7 @@ def create_app(
         try:
             # Already starting, running or stopping: pressing Start twice, or
             # two people pressing it at once, is not an error (started: False).
-            outcome = start_preferred(compute, config.machine_profiles, zone=config.zone)
+            outcome = start_or_join()
         except Exception as error:
             logger.exception("Could not start the instance.")
             raise HTTPException(status_code=502, detail="The machine could not be started. Try again shortly.") from error

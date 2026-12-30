@@ -185,3 +185,54 @@ def test_security_headers_are_present_on_an_unauthenticated_401(tmp_path) -> Non
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-frame-options"] == "DENY"
     assert "content-security-policy" in {key.lower() for key in response.headers.keys()}
+
+
+def _directive(policy: str, name: str) -> list[str]:
+    for part in policy.split(";"):
+        bits = part.split()
+        if bits and bits[0] == name:
+            return bits[1:]
+    return []
+
+
+def test_gcs_backend_admits_the_bucket_host_for_upload_and_playback() -> None:
+    """On GCS the browser PUTs the bytes to the resumable session URI and plays
+    (and shows posters from) V4 signed URLs, all on storage.googleapis.com."""
+    settings = Settings(
+        ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", scorer_python_bin="python",
+        storage_backend="gcs", gcs_bucket="bucket",
+    )
+    policy = build_content_security_policy(settings)
+    for name in ("connect-src", "media-src", "img-src"):
+        assert "https://storage.googleapis.com" in _directive(policy, name), (name, policy)
+    # Nothing else opens up: scripts stay same-origin.
+    assert "https://storage.googleapis.com" not in _directive(policy, "script-src")
+
+
+def test_local_backend_keeps_the_bucket_host_out() -> None:
+    policy = build_content_security_policy(_headers_settings())
+    assert "storage.googleapis.com" not in policy
+
+
+def test_gcs_and_drive_import_together_keep_both_source_sets() -> None:
+    settings = Settings(
+        ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", scorer_python_bin="python",
+        storage_backend="gcs", gcs_bucket="bucket", google_drive_import_enabled=True,
+    )
+    policy = build_content_security_policy(settings)
+    connect = _directive(policy, "connect-src")
+    assert "https://storage.googleapis.com" in connect
+    assert "https://www.googleapis.com" in connect
+    assert "https://apis.google.com" in _directive(policy, "script-src")
+
+
+def test_drive_import_admits_the_token_revocation_endpoint() -> None:
+    """Signing out of the app revokes the tab's Drive token with
+    ``google.accounts.oauth2.revoke``, which Google Identity Services sends as
+    an XHR to oauth2.googleapis.com/revoke. Without the host in connect-src the
+    browser blocks it and the token stays live for the rest of its hour."""
+    settings = Settings(
+        ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe", scorer_python_bin="python",
+        google_drive_import_enabled=True,
+    )
+    assert "https://oauth2.googleapis.com" in _directive(build_content_security_policy(settings), "connect-src")

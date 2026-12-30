@@ -2,13 +2,17 @@ import React, { useRef, useState } from 'react';
 import { Loader2, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/dialog';
+import CommunicationRubricVersionSelect from '@/components/CommunicationRubricVersionSelect.jsx';
 import { apiJson } from '@/lib/apiFetch';
+import { ScoringBranch } from '@/lib/enums';
 import {
   RESCORE_BRANCH_OPTIONS,
   RESCORE_KEPT_NOTE,
   rescorePayload,
   rescoreRequest,
+  rescoreRubricKeepLabel,
 } from '@/lib/rescoreAction';
+import { useCommunicationRubricVersions } from '@/lib/useCommunicationRubricVersions';
 
 // Ask which marking to redo, send it, and hand the answer back.
 //
@@ -19,14 +23,22 @@ import {
 // the three places that offer Re-score stay a button and a callback);
 // `onDone(response)` runs after the server accepted it, and the caller words
 // the notice and refreshes whatever it shows.
-export function RescoreDialog({ sessionId, sessionIds, clips = false, onClose, onDone }) {
+//
+// With Communication ticked the dialog offers the rubric version to re-mark
+// against: blank (the default) keeps each session's pin — a clip takes its
+// recording's — and a version re-pins every session the request covers.
+// `clipChild` is one clip re-scored on its own, which takes its recording's
+// version rather than keeping its own, so the blank option says so.
+export function RescoreDialog({ sessionId, sessionIds, clips = false, clipChild = false, onClose, onDone }) {
   const [choice, setChoice] = useState(() =>
     Object.fromEntries(RESCORE_BRANCH_OPTIONS.map(({ branch }) => [branch, true])),
   );
+  const [rubricVersionId, setRubricVersionId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const firstOptionRef = useRef(null);
-  const payload = rescorePayload(choice);
+  const rubricVersions = useCommunicationRubricVersions();
+  const payload = rescorePayload(choice, { communicationRubricVersionId: rubricVersionId });
   let subject = clips ? 'all clips' : 'this session';
   if (Array.isArray(sessionIds)) subject = sessionIds.length === 1 ? '1 session' : `${sessionIds.length} sessions`;
 
@@ -77,6 +89,22 @@ export function RescoreDialog({ sessionId, sessionIds, clips = false, onClose, o
           ))}
           {!payload ? <p className="text-xs text-slate-500">Choose at least one.</p> : null}
         </fieldset>
+        {choice[ScoringBranch.COMMUNICATION] ? (
+          <div>
+            <label htmlFor="rescore-rubric-version" className="text-xs font-semibold text-slate-500">
+              Communication rubric version
+            </label>
+            <CommunicationRubricVersionSelect
+              id="rescore-rubric-version"
+              value={rubricVersionId}
+              onChange={setRubricVersionId}
+              versions={rubricVersions.versions}
+              isLoading={rubricVersions.isLoading}
+              disabled={busy}
+              emptyLabel={rescoreRubricKeepLabel({ clips, clipChild })}
+            />
+          </div>
+        ) : null}
         {error ? (
           <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700" role="alert">
             {error}

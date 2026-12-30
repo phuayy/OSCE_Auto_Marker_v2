@@ -17,31 +17,69 @@ const RENEW_MARGIN_MS = 60 * 1000;
  * One cached token per tab. `request({prompt})` asks Google for a token and
  * resolves `{accessToken, expiresInSeconds}`; the first ask may show the
  * consent screen, later ones renew silently.
+ *
+ * `reset()` is for the app's sign-out: the token, the consent and any ask
+ * still in flight belong to whoever was signed in, so the next ask starts
+ * over with the consent screen (where Google lets the next person choose
+ * their own account), and the old token is handed to `revoke` (best effort).
+ * `close()` is `reset()` for good: the source is being discarded, and work
+ * that still holds it (a running batch of imports) must not ask Google again.
  */
-export function createDriveTokenSource({ request, now = () => Date.now() }) {
+export function createDriveTokenSource({ request, revoke = () => {}, now = () => Date.now() }) {
   let cached = null;
   let pending = null;
   let consented = false;
+  // Bumped by reset(): an ask that lands afterwards answered the previous
+  // person, so it must not be cached for the next one.
+  let generation = 0;
+  let closed = false;
   return {
     async getAccessToken() {
+      if (closed) throw new Error('Google Drive access ended when you signed out.');
       if (cached && cached.expiresAt - RENEW_MARGIN_MS > now()) return cached.accessToken;
       if (!pending) {
-        pending = request({ prompt: consented ? '' : 'consent' })
+        const askedIn = generation;
+        const ask = request({ prompt: consented ? '' : 'consent' })
           .then(({ accessToken, expiresInSeconds }) => {
+            if (askedIn !== generation) {
+              revokeQuietly(revoke, accessToken);
+              throw new Error('Google sign-in was cancelled by signing out.');
+            }
             consented = true;
             cached = { accessToken, expiresAt: now() + Number(expiresInSeconds || 0) * 1000 };
             return accessToken;
           })
           .finally(() => {
-            pending = null;
+            if (pending === ask) pending = null;
           });
+        pending = ask;
       }
       return pending;
     },
     forget() {
       cached = null;
     },
+    reset() {
+      const token = cached?.accessToken;
+      generation += 1;
+      cached = null;
+      pending = null;
+      consented = false;
+      if (token) revokeQuietly(revoke, token);
+    },
+    close() {
+      closed = true;
+      this.reset();
+    },
   };
+}
+
+function revokeQuietly(revoke, token) {
+  try {
+    Promise.resolve(revoke(token)).catch(() => {});
+  } catch {
+    /* best effort: the token expires within the hour regardless */
+  }
 }
 
 /** The Drive ids the user picked, from the Picker's callback payload. */
@@ -78,12 +116,43 @@ function loadScript(src) {
 
 let tokenSource = null;
 let tokenSourceClientId = null;
+let listeningForSignOut = false;
+
+/**
+ * Drop the tab's Drive access: forget the token and the consent, revoke the
+ * token with Google (best effort), and discard the token source. Called on
+ * the app's sign-out (and an expired session), so a shared exam-room PC never
+ * hands the next marker the previous one's Drive.
+ */
+export function forgetDriveAccess() {
+  const source = tokenSource;
+  tokenSource = null;
+  tokenSourceClientId = null;
+  source?.close();
+}
+
+// Auth transitions arrive as window events (as in changeStream.js), which
+// keeps this module free of an import of auth.js. Registered with the first
+// token source: nothing needs forgetting before one exists.
+function listenForSignOut() {
+  if (listeningForSignOut || typeof window === 'undefined' || !window.addEventListener) return;
+  listeningForSignOut = true;
+  window.addEventListener('osce:auth:expired', forgetDriveAccess);
+  window.addEventListener('osce:auth:required', forgetDriveAccess);
+}
+
+function revokeWithGoogle(token) {
+  window.google?.accounts?.oauth2?.revoke?.(token, () => {});
+}
 
 /** The tab's token source for this OAuth client (Google Identity Services token model). */
 export function driveTokenSource(config) {
   if (tokenSource && tokenSourceClientId === config.clientId) return tokenSource;
+  listenForSignOut();
+  tokenSource?.close();
   tokenSourceClientId = config.clientId;
   tokenSource = createDriveTokenSource({
+    revoke: revokeWithGoogle,
     request: async ({ prompt }) => {
       await loadScript(GIS_SRC);
       return new Promise((resolve, reject) => {

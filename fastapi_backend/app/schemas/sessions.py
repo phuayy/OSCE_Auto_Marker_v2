@@ -90,9 +90,32 @@ class AssessClipsRequest(BaseModel):
 
 
 class RescoreRequest(BaseModel):
-    """``POST /sessions/{id}/rescore`` — which scoring branches to redo."""
+    """``POST /sessions/{id}/rescore`` — which scoring branches to redo, and
+    optionally the communication rubric version to re-mark against (only with
+    the communication branch; None keeps the session's pin, or for a clip child
+    takes its recording's)."""
 
     branches: list[ScoringBranch] = Field(min_length=1)
+    communication_rubric_version_id: str | None = Field(
+        None, alias="communicationRubricVersionId", max_length=64,
+    )
+
+    model_config = {"populate_by_name": True}
+
+    @field_validator("communication_rubric_version_id", mode="before")
+    @classmethod
+    def blank_is_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def version_needs_communication(self) -> "RescoreRequest":
+        if self.communication_rubric_version_id and ScoringBranch.COMMUNICATION not in self.branches:
+            raise ValueError(
+                "`communicationRubricVersionId` only applies when the communication marks are redone.",
+            )
+        return self
 
     @field_validator("branches", mode="after")
     @classmethod

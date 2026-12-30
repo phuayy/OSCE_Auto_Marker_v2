@@ -247,6 +247,14 @@ class AppContainer:
                 await self.sessions.backfill_missing_names()
             except Exception:
                 logger.warning("Could not backfill missing session names.", exc_info=True)
+            try:
+                # After the legacy sessions are in the table: a student whose
+                # session is not there counts as left behind.
+                removed = await self.assessments.repository.delete_orphaned_students()
+                if removed:
+                    logger.info("Removed %d student row(s) left behind by deleted sessions.", removed)
+            except Exception:
+                logger.warning("Could not remove students left behind by deleted sessions.", exc_info=True)
             await self.async_uploads.repository.migrate_legacy()
             await self.corpora.seed_defaults()
             await self.rubrics.ensure_parsed()
@@ -285,7 +293,8 @@ class AppContainer:
                 name="transcription-model-prefetch",
             )
             # Recovers a job an unhandled exception left claimed but
-            # abandoned (see JobQueueService.reap_stale_jobs) — every
+            # abandoned (see JobQueueService.reap_stale_jobs), and a session
+            # whose job ended without it (reconcile_orphans) — every
             # process that could have claimed one runs this, not only the
             # API: a Hatchet worker's own claimed jobs need it too, and
             # startup-only recovery never covers that backend at all.
@@ -394,7 +403,12 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
     rubric_assets = RubricAssetService(RubricAssetRepository(orm_database))
     assessments = AssessmentService(AssessmentRepository(orm_database))
     rubrics = RubricService(
-        active_settings, runner, artifacts, rubric_assets, CommunicationRubricVersionRepository(orm_database)
+        active_settings,
+        runner,
+        artifacts,
+        rubric_assets,
+        CommunicationRubricVersionRepository(orm_database),
+        auth=auth,
     )
     # One lease per process: transcription (any engine) and person detection
     # both load a model into the same card and must take turns on it.
@@ -488,6 +502,7 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         notifications,
         videos,
         storage=storage,
+        rubrics=rubrics,
     )
     clips = ClipService(sessions, events, media, pipeline, jobs, notifications, maintenance=session_maintenance)
     jobs.bind_handlers(pipeline=pipeline, clips=clips)
@@ -523,6 +538,8 @@ def create_container(settings: Settings | None = None, *, mailer: EmailSender | 
         ),
         rubrics=rubrics,
     )
+    # A deleted session's unfinished upload is this service's to discard.
+    session_maintenance.uploads = async_uploads
     activity = ActivityTracker()
     boot_stage = BootStageReporter(active_settings.boot_stage_reporting)
     idle_shutdown = IdleShutdownService(

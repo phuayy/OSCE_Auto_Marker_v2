@@ -37,6 +37,13 @@ class UploadStatus(StrEnum):
     EXPIRED = "expired"
 
 
+class WebhookDeliveryStatus(StrEnum):
+    """How one attempt to deliver a webhook went (``webhook_deliveries.status``)."""
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+
+
 class DriveImportStatus(StrEnum):
     """Where a server-side fetch of one upload file from Google Drive stands
     (``files[].import.status`` on an upload record)."""

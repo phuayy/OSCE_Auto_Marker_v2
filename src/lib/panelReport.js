@@ -7,11 +7,14 @@
 // block (single-model marking, or one written before panels existed) yields
 // null, and the view renders exactly as it always has.
 
+import { describeSheetWarnings } from './sheetWarnings.js';
+
 export const RESOLUTION = Object.freeze({
   AGREED: 'agreed',
   ADJUDICATED: 'adjudicated',
   SOLE_MARKER: 'sole_marker',
   MAJORITY: 'majority',
+  UNANSWERED: 'unanswered',
   TIE_BREAK_PREFIX: 'tie_break:',
 });
 
@@ -38,6 +41,7 @@ export function describeResolution(resolution) {
   if (value === RESOLUTION.AGREED) return { label: 'Markers agreed', tone: 'neutral' };
   if (value === RESOLUTION.ADJUDICATED) return { label: 'Adjudicated', tone: 'attention' };
   if (value === RESOLUTION.SOLE_MARKER) return { label: 'Single marker', tone: 'warning' };
+  if (value === RESOLUTION.UNANSWERED) return { label: 'No marker answered', tone: 'warning' };
   if (value === RESOLUTION.MAJORITY) return { label: 'Majority of markers', tone: 'warning' };
   if (value.startsWith(RESOLUTION.TIE_BREAK_PREFIX)) {
     const policy = value.slice(RESOLUTION.TIE_BREAK_PREFIX.length).replace(/_/g, ' ');
@@ -57,6 +61,24 @@ export function describeAgreement(agreement) {
   if (typeof kappa === 'number' && Number.isFinite(kappa)) parts.push(`κ ${kappa.toFixed(2)}`);
   if (agreement.pass_fail_agreed === false) parts.push('markers split on pass/fail');
   return parts.join(' · ');
+}
+
+// The markers' own warnings that the panel's notes (`panelWarnings`) do not
+// already give: `Criterion 4 (...)` there explains a missing answer. One every
+// marker carries, as the only marker's all are, needs no letter.
+function markerNotes(markers, criteria, panelWarnings) {
+  const covered = new Set(
+    panelWarnings.map((warning) => /^Criterion (\d+) \(/.exec(warning)).filter(Boolean).map((match) => Number(match[1]) - 1),
+  );
+  const perMarker = markers.map(({ warnings }) => describeSheetWarnings({ criteria, warnings }, { covered }));
+  const notes = perMarker.flatMap((own, position) =>
+    own
+      .filter((note) => !panelWarnings.includes(note))
+      .map((note) =>
+        perMarker.every((other) => other.includes(note)) ? note : `Marker ${markers[position].initial}: ${note}`,
+      ),
+  );
+  return [...new Set(notes)];
 }
 
 // The report the score tab renders, or null when the sheet is not a panel's.
@@ -94,7 +116,9 @@ export function panelReport(scoreReport) {
       timestamps: Array.isArray(item.timestamps) ? item.timestamps.map((ts) => String(ts || '')) : [],
       resolution,
       ...describeResolution(resolution),
-      disputed: resolution !== RESOLUTION.AGREED && resolution !== RESOLUTION.SOLE_MARKER,
+      // A one-marker sheet knows nothing of what the other markers answered.
+      ...(resolution === RESOLUTION.UNANSWERED && markers.length === 1 ? { label: 'This marker did not answer' } : {}),
+      disputed: ![RESOLUTION.AGREED, RESOLUTION.SOLE_MARKER, RESOLUTION.UNANSWERED].includes(resolution),
       sidedWith: Number.isInteger(item.sided_with) ? item.sided_with : null,
       confidence: typeof item.confidence === 'number' ? item.confidence : null,
       reason: String(item.reason || ''),
@@ -102,6 +126,7 @@ export function panelReport(scoreReport) {
   });
 
   const degraded = panel.degraded && typeof panel.degraded === 'object' ? panel.degraded : null;
+  const warnings = Array.isArray(panel.warnings) ? panel.warnings.map(String) : [];
 
   return {
     markers,
@@ -110,7 +135,9 @@ export function panelReport(scoreReport) {
     agreementLabel: describeAgreement(panel.agreement),
     tieBreak: String(panel.tie_break || ''),
     degraded: degraded ? { reason: String(degraded.reason || ''), marker: String(degraded.marker || '') } : null,
-    warnings: Array.isArray(panel.warnings) ? panel.warnings.map((warning) => String(warning)) : [],
+    // What the degraded reason already says is not repeated under it.
+    warnings: warnings.filter((warning) => !String(degraded?.reason || '').includes(warning)),
+    markerNotes: markerNotes(markers, scoreReport.criteria, warnings),
     criteria,
     disputedCount: Array.from(criteria.values()).filter((item) => item.disputed).length,
     majorityCount: Array.from(criteria.values()).filter((item) => item.resolution === RESOLUTION.MAJORITY).length,
@@ -124,4 +151,18 @@ export function panelCsvColumns(report, index) {
   if (!detail) return ['', ''];
   const votes = detail.votes.map((vote, position) => `${report.markers[position]?.initial || markerInitial(position)}: ${vote}`);
   return [votes.join(' / '), detail.label];
+}
+
+// The rows a panel adds under the criteria in the CSV score sheet.
+export function panelCsvRows(report) {
+  if (!report) return [];
+  return [
+    [],
+    ['Panel'],
+    ['Markers', report.markers.map((marker) => `${marker.initial}: ${marker.label}`).join(' / ')],
+    ['Adjudicator', report.adjudicator.label || 'none'],
+    ['Agreement', report.agreementLabel],
+    ['Degraded', report.degraded ? report.degraded.reason : 'No'],
+    ...[...report.warnings, ...report.markerNotes].map((note) => ['Note', note]),
+  ];
 }

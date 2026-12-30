@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import sys
 from pathlib import Path
 
@@ -20,7 +21,8 @@ from app.domain.communication_rubric import (
     validate_edited_rubric,
 )
 
-SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
+REPO = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
@@ -177,6 +179,40 @@ def test_parity_section_and_whitespace(name):
 
 def test_canonicalize_blank_is_uncategorized():
     assert cr.canonicalize_section_name("   ") == "Uncategorized"
+
+
+def test_a_section_keeps_the_authors_spelling():
+    for name in ("OSCE Skills", "Interview with ICE", "Rapport with Mrs Tan"):
+        assert cr.canonicalize_section_name(f" {name} ") == name
+
+
+def test_sections_differing_only_in_case_are_one_under_the_first_spelling():
+    sections = ["OSCE Skills", "osce skills", None, "uncategorized"]
+    payload = build_rubric_payload(title="T", criteria=make_criteria(4, sections), notes="")
+    assert payload["sections"] == [
+        {"name": "OSCE Skills", "criteria_ids": [1, 2]},
+        {"name": "Uncategorized", "criteria_ids": [3, 4]},
+    ]
+    assert [c["section"] for c in payload["criteria"]] == [
+        "OSCE Skills", "OSCE Skills", None, "Uncategorized",
+    ]
+
+
+@pytest.mark.parametrize("section", ["Osce skills", "OSCE Skills", "Communicative effectiveness", None])
+def test_an_unchanged_save_keeps_the_revision(section):
+    """Whichever build stored it: before sections kept their spelling, every
+    stored name had only its first letter in upper case."""
+    stored = build_rubric_payload(title="T", criteria=make_criteria(3, [section] * 3), notes="n")
+    assert rubric_fingerprint(validate_edited_rubric(stored)) == rubric_fingerprint(stored)
+
+
+def test_the_browser_enforces_the_same_limits():
+    source = (REPO / "src" / "lib" / "rubricEditor.js").read_text(encoding="utf-8")
+    limits = dict(re.findall(r"^export const ((?:MAX|MIN)_\w+) = (\d+);", source, re.MULTILINE))
+    assert limits == {
+        name: str(value) for name, value in vars(cr).items()
+        if name.startswith(("MAX_", "MIN_")) and isinstance(value, int)
+    }
 
 
 def test_normalize_whitespace_none():
@@ -346,9 +382,9 @@ def test_validate_label_problems():
     raw = edited(3)
     raw["criteria"][1]["label"] = "  "
     assert "Criterion 2: the label is empty." in issues_of(raw)
-    raw["criteria"][1]["label"] = "x" * 301
-    assert any(i.startswith("Criterion 2:") and "longer than 300" in i for i in issues_of(raw))
-    raw["criteria"][1]["label"] = "x" * 300
+    raw["criteria"][1]["label"] = "x" * (cr.MAX_LABEL_CHARS + 1)
+    assert any(i.startswith("Criterion 2:") and f"longer than {cr.MAX_LABEL_CHARS}" in i for i in issues_of(raw))
+    raw["criteria"][1]["label"] = "x" * cr.MAX_LABEL_CHARS
     assert validate_edited_rubric(raw)
 
 
@@ -365,8 +401,8 @@ def test_validate_indicator_limits():
     assert any("31 indicators" in i for i in issues_of(raw))
     raw["criteria"][0]["indicators"] = [f"i{n}" for n in range(30)]
     assert validate_edited_rubric(raw)
-    raw["criteria"][0]["indicators"] = ["x" * 501]
-    assert any("indicator 1 is longer than 500" in i for i in issues_of(raw))
+    raw["criteria"][0]["indicators"] = ["x" * (cr.MAX_INDICATOR_CHARS + 1)]
+    assert any(f"indicator 1 is longer than {cr.MAX_INDICATOR_CHARS}" in i for i in issues_of(raw))
 
 
 def test_validate_blank_indicators_do_not_count_toward_limit():

@@ -44,7 +44,7 @@ APP_DIR="${OSCE_APP_DIR:-/opt/osce-marker}"
 DATA_DIR="${OSCE_DATA_DIR:-/var/lib/osce-marker}"
 STATE_FILE="$DATA_DIR/installed-bundle"
 SECRETS_FILE="$DATA_DIR/secrets.env"      # generated once, never replaced
-EXTRA_ENV="$DATA_DIR/extra.env"            # operator overrides, appended last
+EXTRA_ENV="$DATA_DIR/extra.env"            # operator overrides, written first
 SYSTEMD_DIR="${OSCE_SYSTEMD_DIR:-/etc/systemd/system}"
 SBIN_DIR="${OSCE_SBIN_DIR:-/usr/local/sbin}"
 BACKUPS_DIR="$DATA_DIR/backups"            # pre-update database backups
@@ -482,7 +482,7 @@ if nvidia-smi >/dev/null 2>&1; then
   nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
   GPU_DEVICE=cuda
 else
-  echo "WARNING: no working NVIDIA driver after 15 minutes; the marker will run on the CPU (slow)."
+  echo "WARNING: no working NVIDIA driver after 15 minutes; the marker runs on the CPU (slow) until there is one."
   GPU_DEVICE=cpu
 fi
 
@@ -532,10 +532,22 @@ rm -f /tmp/osce-bundle.tar.gz
 replace_app_code
 
 stage "configuration"
+# The app reads a number it does not understand as 0, "never switch off", and
+# sudo refuses any other shutdown command: either leaves the GPU billing.
+IDLE_LINE="^[[:space:]]*(export[[:space:]]+)?IDLE_SHUTDOWN_"
+IDLE_OK="${IDLE_LINE}MINUTES[[:space:]]*=[[:space:]]*([0-9]+|\"[0-9]+\"|'[0-9]+')[[:space:]]*\$"
+if [[ -f "$EXTRA_ENV" ]]; then
+  grep -E "$IDLE_LINE" "$EXTRA_ENV" | grep -vE "$IDLE_OK" | sed "s|^|IGNORED line in $EXTRA_ENV (only IDLE_SHUTDOWN_MINUTES=<number> works): |" || true
+fi
 umask 077
 {
   echo "# Written by deploy/gcp/setup/vm-startup.sh on every update."
-  echo "# Put your own overrides in $EXTRA_ENV: they are appended last and win."
+  echo "# Put your own overrides in $EXTRA_ENV: they come first, and the first value of a name wins."
+  if [[ -f "$EXTRA_ENV" ]]; then
+    sed -E "/$IDLE_LINE/{/$IDLE_OK/!d}" "$EXTRA_ENV"
+    echo   # the file may not end in a newline
+  fi
+  echo "# --- generated"
   echo "ENVIRONMENT=production"
   echo "API_HOST=127.0.0.1"
   echo "API_PORT=8787"
@@ -549,17 +561,13 @@ umask 077
   echo "IDLE_SHUTDOWN_MINUTES=$IDLE_MINUTES"
   echo "IDLE_SHUTDOWN_COMMAND=sudo -n /usr/sbin/shutdown -h now"
   echo "BOOT_STAGE_REPORTING=true"
-  echo "WHISPERX_DEVICE=$GPU_DEVICE"
+  echo "WHISPERX_DEVICE=cuda"  # not $GPU_DEVICE: the driver may work from the next boot on; without it each run falls back to the CPU
   echo "DEFAULT_ADMIN_USERNAME=admin"
   echo "DEFAULT_ADMIN_PASSWORD=$ADMIN_PASSWORD"
   echo "DEFAULT_ADMIN_EMAIL=$ADMIN_EMAIL"
   echo "AUTH_SECRET=$AUTH_SECRET"
   echo "CREDENTIAL_ENCRYPTION_KEY=$CREDENTIAL_ENCRYPTION_KEY"
   echo "WHISPERX_HF_TOKEN=$HF_TOKEN"
-  if [[ -f "$EXTRA_ENV" ]]; then
-    echo "# --- $EXTRA_ENV"
-    cat "$EXTRA_ENV"
-  fi
 } >"$APP_DIR/.env"
 umask 022
 chown "$SERVICE_USER:$SERVICE_USER" "$APP_DIR/.env"

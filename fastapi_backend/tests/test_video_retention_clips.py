@@ -216,9 +216,9 @@ def test_a_clip_assessment_created_while_the_recording_is_purged_is_never_queued
         await _seed_long_recording(container, tmp_path)
         create_named = container.sessions.create_named
 
-        async def create_after_the_sweep(session: dict) -> None:
+        async def create_after_the_sweep(session: dict, **options) -> None:
             await container.session_maintenance.run_video_retention_sweep()
-            await create_named(session)
+            await create_named(session, **options)
 
         container.sessions.create_named = create_after_the_sweep  # type: ignore[method-assign]
 

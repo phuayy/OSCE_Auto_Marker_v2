@@ -4,6 +4,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import { canManageUsers, canMutateSession, isAdminRole, roleLabel } from '../src/lib/authz.js';
 
 const ADMIN = { userId: 'u-admin', role: 'admin' };
@@ -42,4 +43,21 @@ test('isAdminRole/roleLabel/canManageUsers are unaffected', () => {
   assert.equal(roleLabel('marker'), 'Marker');
   assert.equal(canManageUsers(ADMIN), true);
   assert.equal(canManageUsers(OWNER), false);
+});
+
+test('a marker can read the corpora from the dashboard but is offered no write', () => {
+  // The API refuses a marker's corpus write, so an editor would only lose what they typed.
+  const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  const dashboard = read('../src/OSCEAiMarkerMockup.jsx');
+  assert.match(dashboard, /const isAdmin = isAdminRole\(authUser\?\.role\);/);
+  assert.match(dashboard, /\{isAdmin \? 'Manage corpora' : 'View corpora'\}/);
+  assert.match(dashboard, /<CorporaManager\n\s+readOnly=\{!isAdmin\}/);
+  const manager = read('../src/CorporaManager.jsx');
+  // Every control that writes sits behind the flag.
+  for (const control of ['onClick={saveEditor}', 'onClick={() => removeCorpus(corpus)}', 'onClick={() => openEditor()}']) {
+    const before = manager.slice(0, manager.indexOf(control));
+    assert.ok(manager.includes(control));
+    assert.ok(before.lastIndexOf('{!readOnly && (') > before.lastIndexOf(')}\n'), control);
+  }
+  assert.equal(manager.match(/readOnly=\{readOnly\}/g).length, 2);
 });

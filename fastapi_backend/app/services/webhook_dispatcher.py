@@ -11,6 +11,8 @@ from typing import Any
 from app.core.config import Settings
 from app.core.logging_utils import log_context
 from app.core.webhook_url import WebhookUrlError, validate_webhook_url
+from app.domain.enums import WebhookDeliveryStatus
+from app.domain.notifications import NotificationType, event_types_match
 from app.repositories.webhook_repository import WebhookRepository
 
 
@@ -181,6 +183,12 @@ class WebhookDispatcher:
         Every attempt is logged to the delivery table whether it succeeds or
         fails, so an operator can see exactly what happened without server
         access. Returns True once the endpoint answers 2xx.
+
+        A retry goes to the subscription as it is then, not as it was handed in:
+        a secret rotated, an address moved, an event type unticked, or an endpoint
+        switched off or deleted during the backoff applies to the attempts still
+        to come. The Test button is retried whatever is ticked, and on an endpoint
+        that was already inactive.
         """
         subscription_id = str(subscription.get("id") or "")
         secret = str(subscription.get("secret") or "")
@@ -192,6 +200,23 @@ class WebhookDispatcher:
         max_attempts = max(1, self.settings.webhook_max_attempts)
 
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                await asyncio.sleep(self._backoff_seconds(attempt - 1))
+                try:
+                    current = await self.repository.get_with_secret(subscription_id)
+                except Exception:
+                    # Unknown whether it still stands, so nothing is sent on this attempt.
+                    logger.warning("Could not re-read a webhook before retrying it.", exc_info=True, extra=context)
+                    continue
+                if (
+                    current is None
+                    or (subscription.get("active") and not current["active"])
+                    or (event_type != NotificationType.WEBHOOK_TEST and not event_types_match(current["eventTypes"], event_type))
+                ):
+                    logger.info("Webhook to %s no longer wants this event; not retrying.", url, extra=context)
+                    return False
+                secret, url = current["secret"], current["url"]
+
             # Re-validate before *every* attempt, not just once before the
             # loop: the safety of a URL is a property of what it resolves to
             # right now, and retries are exactly where that can change under
@@ -211,7 +236,7 @@ class WebhookDispatcher:
                     notification_id=notification.get("id"),
                     event_type=event_type,
                     attempt=attempt,
-                    status="failed",
+                    status=WebhookDeliveryStatus.FAILED,
                     error=str(error)[:_MAX_ERROR_CHARS],
                 )
                 logger.warning("Refusing webhook delivery to unsafe URL: %s", error, extra=context)
@@ -249,7 +274,7 @@ class WebhookDispatcher:
                 notification_id=notification.get("id"),
                 event_type=event_type,
                 attempt=attempt,
-                status="succeeded" if succeeded else "failed",
+                status=WebhookDeliveryStatus.SUCCEEDED if succeeded else WebhookDeliveryStatus.FAILED,
                 status_code=status_code,
                 error=None if succeeded else error,
                 duration_ms=duration_ms,
@@ -280,8 +305,6 @@ class WebhookDispatcher:
                     "Webhook to %s failed after %d attempt(s): %s", url, attempt, error, extra=context
                 )
                 return False
-
-            await asyncio.sleep(self._backoff_seconds(attempt))
 
         return False
 

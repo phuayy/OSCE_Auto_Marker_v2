@@ -53,7 +53,9 @@ def test_deadline_shared_by_targets_and_request_is_not_mutated() -> None:
     )
     request = ChatRequest(messages=[], timeout_seconds=8, total_timeout_seconds=10)
     assert router.complete(request).content == "valid"
-    assert primary.timeouts == [8]
+    # The primary is capped at its share: the fallback keeps half of the
+    # 10 s deadline for one attempt of its own (the timeout, 8 s, is more).
+    assert primary.timeouts == [5]
     assert fallback.timeouts == [4]
     assert request.timeout_seconds == 8
 

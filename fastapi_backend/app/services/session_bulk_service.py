@@ -67,7 +67,11 @@ async def _rerun(service: SessionBulkService, session_id: str, _options: BaseMod
 async def _rescore(service: SessionBulkService, session_id: str, options: BaseModel | None) -> object:
     assert isinstance(options, RescoreRequest)  # `prepare` validated it against the action's options model
     try:
-        return await service.maintenance.rescore_session(session_id, frozenset(options.branches))
+        return await service.maintenance.rescore_session(
+            session_id,
+            frozenset(options.branches),
+            communication_rubric_version_id=options.communication_rubric_version_id,
+        )
     except SessionInFlightError as error:
         # The same code the clip batch reports, so one summary reads both.
         raise RescoreRefused(error.message, RescoreCode.IN_FLIGHT, error.status_code) from error

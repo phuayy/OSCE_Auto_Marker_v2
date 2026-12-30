@@ -18,6 +18,41 @@ const USERNAME_STORAGE_KEY = 'osce-ai-marker:auth-username';
 // account row on every request); the rest is for the header and Account page.
 const IDENTITY_STORAGE_KEY = 'osce-ai-marker:auth-identity';
 
+// How long a sign-out holds the token's revocation for work still letting go.
+const SIGN_OUT_GRACE_MS = 5000;
+
+// How long a refusal waits for the answer of a password change under way.
+const PASSWORD_ANSWER_WAIT_MS = 5000;
+
+let signIn = new AbortController();
+let latestLogin = null;
+// Settles, never rejects, when the password change under way is over or its sign-in is.
+let passwordChange = null;
+
+/**
+ * Aborted when the current sign-in ends. Work that goes on sending requests by
+ * itself (an upload) takes it when it starts, because the fetch shim would send
+ * its next request as whoever signs in after. A password change ends nothing.
+ *
+ * On a sign-out the abort reason is `{ headers, pending }`: what was signed out
+ * may still clean up after itself with those headers, and pushes the promise of
+ * it so the token is revoked after that. After an expiry there is neither.
+ */
+export function signInSignal() {
+  return signIn.signal;
+}
+
+function endSignIn(reason) {
+  const ended = signIn;
+  signIn = new AbortController();
+  ended.abort(reason);
+}
+
+function announceSignInEnded(eventName) {
+  endSignIn(eventName);
+  window.dispatchEvent(new CustomEvent(eventName));
+}
+
 function safeSessionStorage() {
   try {
     return window.sessionStorage;
@@ -267,15 +302,26 @@ export function installFetchAuthShim() {
       headers.set('Authorization', `Bearer ${stored.token}`);
     }
     const authorization = headers.get('Authorization');
+    const sentUnder = signIn;
 
     const response = await originalFetch(input, { ...init, headers });
     if (response.status === 401) {
+      if (passwordChange && signIn === sentUnder && path !== '/api/auth/password') {
+        // The server refuses the old token before this tab has the new one.
+        await Promise.race([passwordChange, new Promise((resolve) => { setTimeout(resolve, PASSWORD_ANSWER_WAIT_MS); })]);
+      }
       const current = getStoredAuth();
+      if (signIn === sentUnder && stored?.userId && current?.userId === stored.userId && current.token !== stored.token && authorization === `Bearer ${stored.token}`) {
+        // A password change replaced the token while this request was under way:
+        // the refusal, made before any handler ran, is of the old one. Never
+        // across a sign-in: what was asked for in the last one ended with it.
+        return window.fetch(input, init);
+      }
       if (stored?.token && current?.token === stored.token && authorization === `Bearer ${stored.token}`) {
         clearStoredAuth();
-        window.dispatchEvent(new CustomEvent('osce:auth:expired'));
+        announceSignInEnded('osce:auth:expired');
       } else if (!stored && !current && !authorization) {
-        window.dispatchEvent(new CustomEvent('osce:auth:required'));
+        announceSignInEnded('osce:auth:required');
       }
     }
     return response;
@@ -283,7 +329,20 @@ export function installFetchAuthShim() {
   window.__osceFetchPatched = true;
 }
 
+function revokeToken(token) {
+  const headers = { Authorization: `Bearer ${token}` };
+  apiJson('/api/auth/logout', { method: 'POST', headers, keepalive: true, reportConnection: false }).catch(() => {});
+}
+
+/** A token whose answer came after the tab moved on is nobody's sign-in: never stored, only revoked. */
+function dropLateToken({ token }) {
+  revokeToken(token);
+  throw new ApiError('This sign-in has ended.', { kind: ERROR_KIND.ABORT });
+}
+
 export async function loginRequest(username, password) {
+  const thisLogin = {};
+  latestLogin = thisLogin;
   // Never retried: `apiJson` retries only safe methods and explicit opt-ins,
   // and repeating a rejected login would burn the endpoint's rate-limit budget
   // to re-earn the same refusal. The thrown `ApiError` carries `.status`, which
@@ -294,6 +353,7 @@ export async function loginRequest(username, password) {
     fallbackMessage: 'Login failed.',
   });
 
+  if (latestLogin !== thisLogin) dropLateToken(body);
   setStoredAuth(body);
   // Warm a stream ticket so media/SSE URLs avoid the long-lived token.
   fetchStreamTicket().catch(() => {});
@@ -331,35 +391,54 @@ export async function refreshIdentity() {
 /**
  * Change the signed-in account's password. The server ends every other
  * session and answers with a fresh token for this one, which is stored so
- * the tab stays signed in.
+ * the tab stays signed in. If the sign-in ended before the answer came, this
+ * throws an aborted `ApiError` and the token is not kept.
  */
 export async function changePasswordRequest(currentPassword, newPassword) {
-  const body = await apiJson('/api/auth/password', {
-    method: 'POST',
-    json: { currentPassword, newPassword },
-    fallbackMessage: 'The password could not be changed.',
-  });
-  setStoredAuth(body);
-  clearStreamTicket();
-  fetchStreamTicket().catch(() => {});
-  return body;
+  const askedUnder = signIn;
+  let settle;
+  const settled = new Promise((resolve) => { settle = resolve; });
+  passwordChange = settled;
+  askedUnder.signal.addEventListener('abort', settle, { once: true });
+  try {
+    const body = await apiJson('/api/auth/password', {
+      method: 'POST',
+      json: { currentPassword, newPassword },
+      fallbackMessage: 'The password could not be changed.',
+    });
+    if (signIn !== askedUnder) dropLateToken(body);
+    setStoredAuth(body);
+    clearStreamTicket();
+    fetchStreamTicket().catch(() => {});
+    return body;
+  } finally {
+    settle();
+    if (passwordChange === settled) passwordChange = null;
+  }
 }
 
 // ---------------------------------------------------------------------------
 // The emailed-link flows. No session exists yet on these screens, so nothing
-// here attaches a token; the token in the URL is the credential.
+// here attaches a token; the link's token is the credential. It travels in the
+// JSON body, never the path: a path is written verbatim to the server's access
+// log and to any reverse proxy's. The emailed link keeps it in the URL
+// fragment, which the browser never sends.
 // ---------------------------------------------------------------------------
 
 export function fetchInvitation(token) {
-  return apiJson(`/api/auth/invitations/${encodeURIComponent(token)}`, {
+  return apiJson('/api/auth/invitations/describe', {
+    method: 'POST',
+    json: { token },
+    // Reading a link's state changes nothing, so a lost answer is re-asked.
+    idempotent: true,
     fallbackMessage: 'The invitation could not be checked.',
   });
 }
 
 export function acceptInvitationRequest(token, { password, displayName }) {
-  return apiJson(`/api/auth/invitations/${encodeURIComponent(token)}/accept`, {
+  return apiJson('/api/auth/invitations/accept', {
     method: 'POST',
-    json: { password, displayName },
+    json: { token, password, displayName },
     fallbackMessage: 'The account could not be activated.',
   });
 }
@@ -373,28 +452,47 @@ export function requestPasswordReset(identifier) {
 }
 
 export function fetchPasswordReset(token) {
-  return apiJson(`/api/auth/password-reset/${encodeURIComponent(token)}`, {
+  return apiJson('/api/auth/password-reset/describe', {
+    method: 'POST',
+    json: { token },
+    // Describing a link changes nothing, so a lost answer is re-asked.
+    idempotent: true,
     fallbackMessage: 'The reset link could not be checked.',
   });
 }
 
 export function confirmPasswordReset(token, password) {
-  return apiJson(`/api/auth/password-reset/${encodeURIComponent(token)}/confirm`, {
+  return apiJson('/api/auth/password-reset/confirm', {
     method: 'POST',
-    json: { password },
+    json: { token, password },
     fallbackMessage: 'The password could not be reset.',
   });
 }
 
+/**
+ * Sign this tab out at once. The token goes on existing only in `headers`, never
+ * in storage: work under way lets go with it (see `signInSignal`), then it is
+ * revoked on the server, at the latest after the grace or when the page closes.
+ */
 export function logout() {
-  // Best-effort server-side revocation so the token cannot be reused.
-  try {
-    apiJson('/api/auth/logout', { method: 'POST', reportConnection: false }).catch(() => {});
-  } catch (_error) {
-    /* ignore */
-  }
+  const stored = getStoredAuth();
+  const headers = { Authorization: `Bearer ${stored?.token}` };
+  const pending = [];
+  endSignIn({ headers, pending });
   clearStoredAuth();
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('osce:auth:expired'));
+    announceSignInEnded('osce:auth:expired');
   }
+  if (!stored) return;
+
+  const revoke = () => revokeToken(stored.token);
+  if (pending.length === 0) {
+    revoke();
+    return;
+  }
+  const grace = new Promise((resolve) => {
+    setTimeout(resolve, SIGN_OUT_GRACE_MS);
+    window.addEventListener('pagehide', resolve, { once: true });
+  });
+  Promise.race([Promise.all(pending), grace]).then(revoke);
 }

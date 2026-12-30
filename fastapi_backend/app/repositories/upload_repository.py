@@ -5,10 +5,12 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from copy import deepcopy
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy.exc import StatementError
 
 from app.core.exceptions import AppError
 from app.core.json_utils import read_json_file
@@ -84,6 +86,14 @@ class UploadRepository:
 
     async def write(self, upload: dict[str, Any]) -> None:
         now = utc_now()
+        loaded = parse_iso(upload.get(_VERSION))
+        if loaded is not None:
+            # ``updated_at`` is this row's concurrency token, so it must move
+            # on every write, whatever the clock's resolution (CPython 3.12 on
+            # Windows ticks every 15.6 ms): two writes in one tick would
+            # otherwise stamp one instant and a stale writer would still match.
+            # Same rule as ``SessionRepository``'s ``_next_updated_at``.
+            now = max(now, loaded + timedelta(microseconds=1))
         expires = parse_iso(upload.get("expiresAt"))
         if expires is None:
             raise ValueError("An upload must have a valid expiry timestamp.")
@@ -94,6 +104,16 @@ class UploadRepository:
                           if key not in {"id", "sessionId", "status", "files", _VERSION}},
             created_at=parse_iso(upload.get("createdAt")) or now, expires_at=expires, updated_at=now,
         )
+        try:
+            await self._write_row(upload, values)
+        except StatementError as error:
+            # Its text would quote the files, upload session URIs included, and
+            # an assembly's error text is shown on the session.
+            error.hide_parameters = True
+            raise
+        upload[_VERSION] = now.isoformat()
+
+    async def _write_row(self, upload: dict[str, Any], values: dict[str, Any]) -> None:
         async with self.database.transaction() as db:
             if upload.get(_VERSION):
                 result = await db.execute(update(UploadRecord).where(
@@ -105,7 +125,11 @@ class UploadRepository:
                 db.expire_all()
             else:
                 db.add(UploadRecord(id=str(upload["id"]), **values))
-        upload[_VERSION] = now.isoformat()
+
+    async def read_for_session(self, session_id: str) -> list[dict[str, Any]]:
+        async with self.database.session() as db:
+            statement = select(UploadRecord).where(UploadRecord.session_id == session_id)
+            return [_payload(row) for row in await db.scalars(statement)]
 
     async def read_all(self, *, expired: bool = False) -> list[dict[str, Any]]:
         statement = select(UploadRecord)
@@ -118,8 +142,10 @@ class UploadRepository:
         async with self.database.transaction() as db:
             await db.execute(delete(UploadRecord).where(
                 UploadRecord.id == upload_id, UploadRecord.expires_at < utc_now(),
-                UploadRecord.status.in_(["expired", "aborted", "committed"]),
-            ))
+                UploadRecord.status.in_([UploadStatus.EXPIRED, UploadStatus.ABORTED, UploadStatus.COMMITTED]),
+                # Not matched in Python against the row the sweep just read: SQLite
+                # hands back naive datetimes, which cannot be compared with now.
+            ).execution_options(synchronize_session=False))
 
     async def migrate_legacy(self) -> int:
         if self.uploads_dir is None or not self.uploads_dir.is_dir():

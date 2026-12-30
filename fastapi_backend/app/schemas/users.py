@@ -88,7 +88,20 @@ class UpdateUserRequest(BaseModel):
         return UserRole(self.role) if self.role else None
 
 
-class AcceptInvitationRequest(BaseModel):
+# An emailed capability is 256 bits, URL-safe base64: 43 characters. The bound
+# only stops an absurd body from being hashed; a wrong token of any length is
+# an answer ("invalid"), not a validation error.
+ACTION_TOKEN_MAX_LENGTH = 512
+
+
+class ActionTokenRequest(BaseModel):
+    """An invitation or reset link's token, in the body rather than the path:
+    a path is what an access log (and any reverse proxy's) writes verbatim."""
+
+    token: str = Field(min_length=1, max_length=ACTION_TOKEN_MAX_LENGTH)
+
+
+class AcceptInvitationRequest(ActionTokenRequest):
     password: str
     displayName: str | None = Field(default=None, max_length=DISPLAY_NAME_MAX_LENGTH)
 
@@ -112,7 +125,7 @@ class PasswordResetRequest(BaseModel):
         return cleaned
 
 
-class PasswordResetConfirmRequest(BaseModel):
+class PasswordResetConfirmRequest(ActionTokenRequest):
     password: str
 
     @field_validator("password", mode="before")

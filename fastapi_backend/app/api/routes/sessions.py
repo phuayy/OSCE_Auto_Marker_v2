@@ -7,6 +7,7 @@ from app.api.dependencies import (
     EXPENSIVE_OPERATION,
     charge_expensive_operation,
     current_actor,
+    get_auth_payload,
     get_container,
     require_session_owner,
 )
@@ -161,7 +162,11 @@ async def rescore_session(
     session already ``queued`` and its job.
     """
     try:
-        return await container.session_maintenance.rescore_session(session_id, frozenset(payload.branches))
+        return await container.session_maintenance.rescore_session(
+            session_id,
+            frozenset(payload.branches),
+            communication_rubric_version_id=payload.communication_rubric_version_id,
+        )
     except Exception as error:
         raise http_error(error, fallback_message="Failed to re-score session.", not_found_message="Session not found.") from error
 
@@ -183,7 +188,10 @@ async def rescore_clips(
     which every clip was refused queued nothing and gives its unit back."""
     try:
         result = await container.session_maintenance.rescore_clips(
-            session_id, frozenset(payload.branches), payload.clip_ids,
+            session_id,
+            frozenset(payload.branches),
+            payload.clip_ids,
+            communication_rubric_version_id=payload.communication_rubric_version_id,
         )
     except Exception as error:
         raise http_error(error, fallback_message="Clips could not be re-scored.", not_found_message="Session not found.") from error
@@ -274,7 +282,9 @@ async def get_video_duration(session_id: str, container: AppContainer = Depends(
 
 
 @router.get("/{session_id}/events")
-async def session_events(session_id: str, container: AppContainer = Depends(get_container)) -> StreamingResponse:
+async def session_events(
+    session_id: str, request: Request, container: AppContainer = Depends(get_container)
+) -> StreamingResponse:
     if not container.settings.session_sse_enabled:
         raise HTTPException(
             status_code=410,
@@ -286,7 +296,7 @@ async def session_events(session_id: str, container: AppContainer = Depends(get_
         raise HTTPException(status_code=404, detail="Session not found.") from error
     stream = await container.events.connect(session_id)
     return StreamingResponse(
-        stream,
+        container.auth.guard_stream(get_auth_payload(request) or {}, stream),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",

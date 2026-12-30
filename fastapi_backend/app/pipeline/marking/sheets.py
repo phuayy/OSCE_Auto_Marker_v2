@@ -12,7 +12,7 @@ predicate.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from app.llm.panel import MarkingMode
@@ -21,8 +21,24 @@ from app.pipeline.marking.fingerprint import sheet_marked_from
 from app.pipeline.marking.reconciliation import (
     MARKING_MODE_PANEL,
     MARKING_MODE_SINGLE,
+    SheetAlignmentError,
+    check_sheet_labels,
     is_tie_break_resolution,
 )
+
+
+def _summary_count(summary: Mapping[str, Any], key: str) -> int | None:
+    """A count the scoring summary records, or ``None`` when it records none.
+
+    Zero is a count: a rubric with no critical criterion has
+    ``critical_total == 0``, and reading that as "absent" (``value or -1``) made
+    every such sheet look malformed, so panel marking failed and single mode
+    never reused a sheet. A bool is not a count, though ``int`` would take one.
+    """
+    value = summary.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value) if float(value).is_integer() else None
 
 
 def sheet_needs_refresh(payload: Any) -> bool:
@@ -51,9 +67,9 @@ def sheet_needs_refresh(payload: Any) -> bool:
     if not isinstance(summary, dict) or not summary.get("pass_fail"):
         return True
     critical_count = len([item for item in criteria if item.get("is_critical") is True])
-    if int(summary.get("total_criteria") or -1) != len(criteria):
+    if _summary_count(summary, "total_criteria") != len(criteria):
         return True
-    if int(summary.get("critical_total") or -1) != critical_count:
+    if _summary_count(summary, "critical_total") != critical_count:
         return True
     if str(payload.get("rubric_file") or "") != "embedded_in_case_study_pdf":
         return True
@@ -107,6 +123,16 @@ def marker_sheet_needs_refresh(
     if sheet_needs_refresh(payload) or not sheet_matches_marker(payload, assignment):
         return True
     return not sheet_marked_from(payload, inputs)
+
+
+def sheet_matches_criteria(payload: Mapping[str, Any], labels: Sequence[str]) -> bool:
+    """Was this marker sheet marked against the criteria the case study has now?
+    The adjudicator asks the same question, and fails the run on a "no"."""
+    try:
+        check_sheet_labels("", labels, [str(item.get("label") or "") for item in payload["criteria"]])
+    except SheetAlignmentError:
+        return False
+    return True
 
 
 def _panel_marker_keys(payload: Mapping[str, Any]) -> set[str]:
@@ -175,6 +201,7 @@ __all__ = [
     "final_sheet_needs_refresh",
     "marker_sheet_needs_refresh",
     "sheet_marking_mode",
+    "sheet_matches_criteria",
     "sheet_matches_marker",
     "sheet_needs_refresh",
 ]

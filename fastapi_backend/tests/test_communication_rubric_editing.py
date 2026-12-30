@@ -352,7 +352,7 @@ def _marker_headers(client, admin: dict[str, str]) -> dict[str, str]:
     r = client.post("/api/admin/users", json={"email": "m@example.edu", "role": "marker"}, headers=admin)
     assert r.status_code == 201, r.text
     token = client.app.state.container.mailer.last_token()
-    ok = client.post(f"/api/auth/invitations/{token}/accept", json={"password": "correct-horse-battery"})
+    ok = client.post("/api/auth/invitations/accept", json={"token": token, "password": "correct-horse-battery"})
     assert ok.status_code == 200, ok.text
     return _login(client, "m@example.edu", "correct-horse-battery")
 
@@ -389,7 +389,7 @@ def test_route_draft_save_flow(tmp_path: Path) -> None:
         json={"rubric": EDIT, "draftId": draft_id, "baseVersionId": _route_base(client, admin)},
         headers=admin,
     )
-    assert again.status_code == 404 and "expired" in again.json()["detail"]
+    assert again.status_code == 404 and "expired" in again.json()["error"]
 
 
 def test_route_auto_mode_and_bad_mode(tmp_path: Path) -> None:
@@ -405,7 +405,7 @@ def test_route_parse_failure_422_and_non_pdf_400(tmp_path: Path) -> None:
     client, svc = _client(tmp_path, FakeRunner(error="AI extraction is not available: off"))
     admin = _login(client)
     r = _post_draft(client, admin)
-    assert r.status_code == 422 and "not available" in r.json()["detail"]
+    assert r.status_code == 422 and "not available" in r.json()["error"]
     assert not svc.drafts_dir.exists() or list(svc.drafts_dir.glob("*")) == []
     assert _post_draft(client, admin, name="a.txt", ctype="text/plain").status_code == 400
     missing = client.post("/api/admin/communication-rubric/drafts", headers=admin)
@@ -434,8 +434,8 @@ def test_route_validation_error_lists_issues_and_keeps_active(tmp_path: Path) ->
         headers=admin,
     )
     assert r.status_code == 422
-    detail = r.json()["detail"]
-    assert detail["message"].startswith("The rubric has problems") and detail["issues"]
+    body = r.json()
+    assert body["error"].startswith("The rubric has problems") and body["issues"]
     assert _active(svc) == before
 
 
@@ -453,8 +453,8 @@ def test_route_stale_base_is_409_naming_the_current_version(tmp_path: Path) -> N
         headers=admin,
     )
     assert r.status_code == 409
-    detail = r.json()["detail"]
-    assert "changed by someone else" in detail["message"] and detail["currentVersion"]["versionNumber"] == 2
+    body = r.json()
+    assert "changed by someone else" in body["error"] and body["currentVersion"]["versionNumber"] == 2
     assert _active(svc) == before
 
 
@@ -473,7 +473,7 @@ def test_route_in_place_save_without_rubric_is_422(tmp_path: Path) -> None:
     client, _ = _client(tmp_path)
     admin = _login(client)
     r = client.put("/api/admin/communication-rubric", json={"rubric": EDIT, "baseVersionId": "x"}, headers=admin)
-    assert r.status_code == 422 and "no active" in r.json()["detail"]
+    assert r.status_code == 422 and "no active" in r.json()["error"]
 
 
 def test_routes_forbidden_for_marker_and_unauthenticated(tmp_path: Path) -> None:

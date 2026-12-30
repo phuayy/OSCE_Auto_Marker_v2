@@ -19,6 +19,10 @@ OSCE_NETWORK_TAG="osce-marker"
 OSCE_SECRET_ADMIN="osce-admin-password"
 OSCE_SECRET_GATE="osce-gate-session"
 OSCE_SECRET_HF="osce-hf-token"
+OSCE_SNAPSHOT_SCHEDULE="osce-marker-daily"
+OSCE_SNAPSHOT_DAYS=14                # how long each daily disk backup is kept
+OSCE_SNAPSHOT_TIME="18:00"           # UTC, on the hour
+OSCE_SNAPSHOT_LABEL="osce_backup=daily"   # on every snapshot the schedule makes; teardown finds them by it
 OSCE_L4_PROFILE="g2-standard-8"
 OSCE_T4_PROFILE="n1-standard-8+nvidia-tesla-t4"
 
@@ -28,6 +32,7 @@ OSCE_CONFIG_KEYS=(
   PROJECT REGION ZONE INSTANCE DOMAIN DATABASE IDLE_MINUTES DISK_SIZE_GB
   ALLOWED_EMAILS ALLOWED_DOMAINS OAUTH_CLIENT_ID MACHINE_PROFILES
   IMAGE_PROJECT IMAGE_FAMILY ADMIN_EMAIL ENGINES
+  TEARDOWN_DISKS   # ids of the disks teardown.sh deleted, whose backups it may delete
 )
 
 # ---------------------------------------------------------------------------
@@ -97,6 +102,10 @@ require_gcloud() {
   fi
   ACTIVE_ACCOUNT="$account"
 }
+
+# When a zone does not answer, a list otherwise leaves it out and exits 0, and
+# "not listed" would be read as "gone". A gcloud too old to know this ignores it.
+export CLOUDSDK_COMPUTE_ALLOW_PARTIAL_ERROR=false
 
 gc() { gcloud --project "$PROJECT" --quiet "$@"; }
 

@@ -28,6 +28,10 @@ def load_env_file(
     debug tool, never spawned by the API — that have no such curated
     environment to protect in the first place.
 
+    An API key is never taken from ``.env`` by a script ``CommandRunner``
+    started (it sets ``OSCE_SUBPROCESS``): that script was handed the keys of the
+    providers its routing names, and a missing one is missing on purpose.
+
     Never overwrites a value already present (from the real environment, or
     from a curated parent): ``.env`` only fills gaps.
     """
@@ -54,6 +58,8 @@ def load_env_file(
         if not all(character.isalnum() or character == "_" for character in key):
             continue
         if allowed_upper is not None and key.upper() not in allowed_upper:
+            continue
+        if os.getenv("OSCE_SUBPROCESS") and key.upper().endswith("_API_KEY"):
             continue
 
         if (value.startswith('"') and value.endswith('"')) or (

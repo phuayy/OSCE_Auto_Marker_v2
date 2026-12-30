@@ -4,13 +4,13 @@ import asyncio
 import hashlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from app.core.utils import sanitize_file_name
+from app.core.utils import sanitize_file_name, utc_iso
 from app.database.models import RubricAsset, utc_now
 from app.database.orm import OrmDatabase
 
@@ -86,6 +86,17 @@ class RubricAssetRepository:
                 digest=digest,
             )
 
+    async def registered_storage_keys(self, keys: Iterable[str]) -> set[str]:
+        """Which of ``keys`` an asset row stores its file under. Such an
+        object is shared (later uploads of the same PDF are deduplicated onto
+        it), so it is no longer the upload that first sent it to delete."""
+        wanted = {str(key) for key in keys if key}
+        if not wanted:
+            return set()
+        async with self.database.session() as session:
+            rows = await session.scalars(select(RubricAsset.storage_key).where(RubricAsset.storage_key.in_(wanted)))
+            return {str(key) for key in rows if key}
+
     async def read(self, asset_id: str) -> dict[str, Any] | None:
         async with self.database.session() as session:
             asset = await session.get(RubricAsset, asset_id)
@@ -155,6 +166,6 @@ class RubricAssetRepository:
             "publicUrl": asset.public_url,
             "storageRef": asset.storage_ref_json or {},
             "timesUsed": asset.times_used,
-            "createdAt": asset.created_at.isoformat() if asset.created_at else None,
-            "lastUsedAt": asset.last_used_at.isoformat() if asset.last_used_at else None,
+            "createdAt": utc_iso(asset.created_at) if asset.created_at else None,
+            "lastUsedAt": utc_iso(asset.last_used_at) if asset.last_used_at else None,
         }

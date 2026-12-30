@@ -141,18 +141,50 @@ export function describeSessionSelection(filter, catalog) {
   return `${filter.sessionIds.length} selected`;
 }
 
+// Local midnight at the start of a `YYYY-MM-DD` from a date input, in the
+// browser's own time zone. A date-only string handed to `new Date` alone is read
+// as UTC midnight (a date-time string is read as local), so the two ends of a
+// range used to sit in different zones. Anything else is an invalid Date, which
+// the callers treat as "no bound typed yet". Where midnight does not exist (a
+// zone springing forward at 00:00) the engine answers the first instant of the
+// day.
+const DAY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function localDayStart(day) {
+  return DAY_PATTERN.test(day) ? new Date(`${day}T00:00:00`) : new Date(Number.NaN);
+}
+
+// The last millisecond of a typed day: one before the next day's local
+// midnight, not 23:59:59.999 of the day itself, which a zone falling back at
+// midnight passes twice -- its repeated hour would be in neither day's range.
+function localDayEnd(day) {
+  const match = DAY_PATTERN.exec(day);
+  if (!match) return new Date(Number.NaN);
+  const next = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + 1));
+  return new Date(localDayStart(next.toISOString().slice(0, 10)).getTime() - 1);
+}
+
+/** The zone a custom range's days are read in, for the label beside the inputs. */
+export function rangeTimeZoneLabel() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'local time';
+  } catch (_error) {
+    return 'local time';
+  }
+}
+
 /**
  * The time window a filter keeps, as instants: `from` (inclusive) and `to`
  * (inclusive), either may be null. One definition for `applyFilter` and for the
  * export's parameters, so the file can never cover a different window than the
- * page shows. A custom range's `from` is the typed date at 00:00 UTC; its `to`
- * is the end of the typed day on the browser's clock, so a same-day range
- * includes that day's sessions.
+ * page shows. A custom range is whole days on the browser's own calendar: from
+ * 00:00 of the first typed day to the last millisecond of the last, so a
+ * same-day range is exactly that local day.
  */
 export function filterWindow(filter, now = new Date()) {
   const custom = filter.preset === 'custom';
-  const from = custom ? (filter.dateFrom ? new Date(filter.dateFrom) : null) : presetRange(filter.preset, now);
-  const to = custom && filter.dateTo ? new Date(`${filter.dateTo}T23:59:59.999`) : null;
+  const from = custom ? (filter.dateFrom ? localDayStart(filter.dateFrom) : null) : presetRange(filter.preset, now);
+  const to = custom && filter.dateTo ? localDayEnd(filter.dateTo) : null;
   return { from, to };
 }
 

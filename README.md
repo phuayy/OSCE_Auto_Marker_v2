@@ -299,6 +299,7 @@ Invoke-RestMethod http://localhost:8787/api/health/ready
 
 npm run test:api      # backend pytest suite
 npm run test:ui       # frontend node --test suite
+npm run test:e2e      # browser smoke tests; build first, needs Chrome and ffmpeg
 npm run build         # production frontend build
 ```
 
@@ -348,7 +349,7 @@ Then point the app at it in `.env` and restart the API:
 DATABASE_URL=postgresql://osce_app:osce_app_dev_password@localhost:5432/osce_marker
 ```
 
-Utilities: `npm run db:check` (connectivity + table sanity), `npm run db:reset`
+Utilities: `npm run db:check` (connectivity + schema revision; never migrates), `npm run db:reset`
 (wipe app tables, keep files), `npm run db:down` (stop the container).
 
 ### 8.2 Hatchet distributed queue (API and worker as separate processes)
@@ -470,19 +471,21 @@ for the providers actually named.
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /api/auth/login` · `/logout` · `GET /me` · `GET /stream-ticket` · `POST /password` | Auth (username or email); stream tickets keep the bearer token out of SSE/media URLs; change your own password |
-| `GET /api/auth/invitations/{token}` · `POST .../accept` · `POST /api/auth/password-reset/request` · `GET /api/auth/password-reset/{token}` · `POST .../confirm` | The emailed-link flows, reachable without a session; single-use, expiring tokens, per-IP throttled |
+| `POST /api/auth/invitations/describe` · `POST .../accept` · `POST /api/auth/password-reset/request` · `POST /api/auth/password-reset/describe` · `POST .../confirm` | The emailed-link flows, reachable without a session; the token travels in the JSON body (never the path, which access logs keep); single-use, expiring tokens, per-IP throttled |
 | `GET/POST /api/admin/users` · `PATCH/DELETE .../{id}` · `POST .../{id}/resend-invite` · `/disable` · `/enable` · `/send-password-reset` | Account administration — administrators only (403 for a marker) |
 | `POST /api/uploads/initiate` → `PUT .../parts/{n}` → `POST .../complete` | Chunked resumable upload (video + case study); `local` or `gcs` transport |
 | `GET /api/sessions` · `GET /api/sessions/{id}` | Session list / detail (includes `pipeline.steps` for progress) |
 | `GET .../transcript` · `/scores` · `/communication-scores` · `/audio-professionalism` | Result payloads |
 | `POST .../auto-crop` · `.../clips/manual` · `.../clips/{cid}/recrop` · `.../clips/{cid}/assess` | Long-video clip workflow (all 202, queue-driven) |
 | `GET /api/sessions/{id}/clip-summaries` | Aggregate per-student summary for a long session |
-| `GET/PUT/PATCH /api/settings` · `/transcription-engines` · `/segmentation-presets` · `/llm-providers*` | Global settings: model routing, marking mode, transcription engine, custom providers, provider keys |
+| `GET/PUT/PATCH /api/settings` · `DELETE .../{key}` · `GET .../transcription-engines` · `/segmentation-presets` · `/llm-providers` | The account's own settings (model routing, marking mode, transcription engine, score display) over the deployment defaults |
+| `GET/PUT/PATCH /api/admin/settings` · `.../llm-providers*` | Deployment defaults, custom providers, provider keys — administrators only |
 | `GET /api/analytics/assessments` | Flat per-result rows for the analytics page, with session/student filters |
-| `GET/POST/PUT/DELETE /api/corpora` | Clinical term corpus CRUD (transcript correction) |
-| `GET/POST/PUT/DELETE /api/webhooks` | Outbound event webhook subscriptions (SSRF-guarded URL validation) |
+| `GET /api/corpora` · `POST/PUT/DELETE /api/admin/corpora` | Clinical term corpora (transcript correction): every marker reads, administrators write |
+| `GET/POST/PUT/DELETE /api/admin/webhooks` | Outbound event webhook subscriptions (SSRF-guarded URL validation) — administrators only, reads included |
 | `GET/POST /api/notifications` | Task-completion notification history |
-| `GET /api/health` · `GET /api/health/ready` | Liveness / readiness (DB, storage, ffmpeg, transcription engine, human detector, caches) |
+| `GET /api/health` · `GET /api/health/ready` | Liveness / readiness (database, change tracking, storage; no sign-in) |
+| `GET /api/admin/health/diagnostics` | The same checks plus ffmpeg, transcription engine, human detector, caches (administrators only) |
 | `GET /media/...` | Auth-gated static artifacts (videos, clips, transcripts, scores) |
 
 ---
@@ -514,7 +517,7 @@ Keep it fresh after a batch of edits with `codegraph sync .` (seconds, increment
 | API hangs / "Loading sessions..." forever | You probably launched two API stacks. `taskkill` stray `python.exe` processes and start one instance |
 | CUDA out-of-memory during transcription | `WHISPERX_COMPUTE_TYPE=int8` in `.env` (~1.5 GB, near-identical accuracy) |
 | "Could not locate rubric section in case-study PDF" | The uploaded PDF has no embedded "Analytical Checklist" section — wrong file or a scanned/image-only PDF |
-| Human detection job says fallback to bells | First run needs internet for the ~80 MB RT-DETR weights, or torch/transformers missing — check `GET /api/health/ready` → `humanDetector` |
+| Human detection job says fallback to bells | First run needs internet for the ~80 MB RT-DETR weights, or torch/transformers missing — check `GET /api/admin/health/diagnostics` → `checks.humanDetector` (administrators only) |
 | A session that selected Cohere Transcribe was transcribed with WhisperX | Its environment is missing or incomplete: `uv sync --frozen --project engines/cohere-transcribe` (`npm run py:sync:cohere`). Or `WHISPERX_LANGUAGE` is one it does not know; Settings → Transcription says which |
 | Hatchet jobs sit queued | Ensure the worker is running (`npm run dev:worker`) and `HATCHET_CLIENT_TOKEN` is valid; the worker's redispatch loop recovers undispatched jobs |
 | Backend edits not applied | `npm run dev:api` runs without auto-reload by default — Ctrl+C and rerun, or use `uv run python scripts/run_api.py --reload` |

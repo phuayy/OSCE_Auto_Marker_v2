@@ -7,7 +7,9 @@
 Uses your Application Default Credentials (``gcloud auth application-default
 login``). ``--profiles`` defaults to ``GATE_MACHINE_PROFILES``, then to an L4
 with a T4 fallback. Exit code 0 when the VM is starting (or already up), 1
-when no GPU could be had.
+when no GPU could be had or the start could not be confirmed. With an empty
+``--profiles ""`` the VM is started as it is, and 0 means only that Google
+Cloud took the request.
 """
 
 from __future__ import annotations
@@ -39,6 +41,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Skipped {label}: {reason}")
     if outcome.error:
         print(outcome.error, file=sys.stderr)
+        return 1
+    if not outcome.started and outcome.operation:
+        state = f"the VM is {outcome.status}" if outcome.status else "the VM's state could not be read"
+        print(f"Google Cloud took the start, but it is not confirmed: {state}. Run this again in a minute.", file=sys.stderr)
         return 1
     if not outcome.started:
         print(f"Not started: the VM is already {outcome.status}.")

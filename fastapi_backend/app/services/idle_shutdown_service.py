@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import shlex
+import subprocess
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -125,11 +126,18 @@ class IdleShutdownService:
             idle // 60,
             self.threshold_seconds // 60,
         )
+        # Before the command, not after it: the shutdown it starts can end this
+        # process while it is still returning. A command that did not work takes
+        # the stage back, or the start page would hide the link of a running app.
         await self.boot_stage.report(BootStage.STOPPING)
-        if await self._run_command():
-            self._shutdown_issued = True
-            return True
-        return False
+        try:
+            self._shutdown_issued = await self._run_command()
+        except Exception:
+            await self.boot_stage.report(BootStage.READY)
+            raise
+        if not self._shutdown_issued:
+            await self.boot_stage.report(BootStage.READY)
+        return self._shutdown_issued
 
     async def loop(self) -> None:
         """Template: ``core.tasks.periodic_loop`` —
@@ -148,10 +156,9 @@ class IdleShutdownService:
             logger.error("IDLE_SHUTDOWN_COMMAND is empty; nothing to run.")
             return False
         try:
-            process = await asyncio.create_subprocess_exec(
-                *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            _stdout, stderr = await process.communicate()
+            # On a thread: the event loop this app needs on Windows cannot start a
+            # subprocess itself.
+            process = await asyncio.to_thread(subprocess.run, argv, capture_output=True)
         except OSError as error:
             logger.error("Could not run IDLE_SHUTDOWN_COMMAND %r: %s", self.command, error)
             return False
@@ -161,7 +168,7 @@ class IdleShutdownService:
             logger.error(
                 "IDLE_SHUTDOWN_COMMAND exited %s: %s",
                 process.returncode,
-                stderr.decode(errors="replace").strip()[:500],
+                process.stderr.decode(errors="replace").strip()[:500],
             )
             return False
         return True

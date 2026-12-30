@@ -3,6 +3,11 @@
 // Run with: npm run test:ui  (node --test, no test framework dependency)
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { runnerImport } from 'vite';
 
 import {
   describeAgreement,
@@ -10,6 +15,7 @@ import {
   markerInitial,
   markerLabel,
   panelCsvColumns,
+  panelCsvRows,
   panelReport,
 } from '../src/lib/panelReport.js';
 
@@ -135,4 +141,76 @@ test('the CSV gains a votes column and a decided-by column', () => {
   assert.deepEqual(panelCsvColumns(report, 1), ['A: Yes / B: No', 'Adjudicated']);
   assert.deepEqual(panelCsvColumns(report, 9), ['', '']);
   assert.deepEqual(panelCsvColumns(null, 1), []);
+});
+
+test('a marker that gave no usable answer is shown as such, not as a No', () => {
+  const report = panelReport({
+    panel: {
+      markers: [{ key: 'a' }, { key: 'b' }],
+      criteria: [
+        { index: 0, votes: ['No answer', 'Yes'], resolution: 'sole_marker' },
+        { index: 1, votes: ['No answer', 'No answer'], resolution: 'unanswered' },
+      ],
+    },
+  });
+  assert.equal(report.disputedCount, 0);
+  assert.deepEqual(panelCsvColumns(report, 0), ['A: No answer / B: Yes', 'Single marker']);
+  assert.deepEqual(panelCsvColumns(report, 1), ['A: No answer / B: No answer', 'No marker answered']);
+  assert.equal(report.criteria.get(1).tone, 'warning');
+});
+
+// One marker's own sheet, shown because criterion 2 was left blank by all and
+// would have decided the verdict; marker c had died before that.
+const DEAD = 'Marker nvidia__c failed and was left out: exit code 1';
+const NO_KEY = 'Marker openai:d has no API key configured here and was dropped.';
+function degradedSheet(reason) {
+  return {
+    panel: {
+      markers: [{ key: 'nvidia__a', provider_id: 'nvidia', model: 'a' }],
+      adjudicator: { provider_id: 'nvidia', model: 'adj', called: true },
+      criteria: [
+        { index: 0, votes: ['Yes'], resolution: 'sole_marker' },
+        { index: 1, votes: ['No answer'], resolution: 'unanswered' },
+      ],
+      degraded: { reason, marker: 'nvidia__a' },
+      warnings: [DEAD, NO_KEY],
+    },
+  };
+}
+
+test('a dead or dropped marker is reported unless the degraded reason already says it', () => {
+  assert.deepEqual(panelReport(degradedSheet('A blank would decide.')).warnings, [DEAD, NO_KEY]);
+  assert.deepEqual(panelReport(degradedSheet(`Only one marker produced a sheet. ${DEAD}`)).warnings, [NO_KEY]);
+});
+
+test('the CSV carries the panel notes the screen shows', () => {
+  assert.deepEqual(panelCsvRows(panelReport(degradedSheet('A blank would decide.'))), [
+    [],
+    ['Panel'],
+    ['Markers', 'A: nvidia:a'],
+    ['Adjudicator', 'nvidia:adj'],
+    ['Agreement', ''],
+    ['Degraded', 'A blank would decide.'],
+    ['Note', DEAD],
+    ['Note', NO_KEY],
+  ]);
+  assert.deepEqual(panelCsvRows(panelReport(PANEL_SHEET)).slice(-2), [['Degraded', 'No'], ['Note', 'one note']]);
+  assert.deepEqual(panelCsvRows(null), []);
+});
+
+test('a blank on a one-marker sheet is said of that marker only', () => {
+  const report = panelReport(degradedSheet('A blank would decide.'));
+  assert.deepEqual(panelCsvColumns(report, 1), ['A: No answer', 'This marker did not answer']);
+});
+
+test('the degraded banner shows the dead marker and promises no reuse', async () => {
+  const src = fileURLToPath(new URL('../src', import.meta.url));
+  const { module } = await runnerImport(`${src}/PanelMarkingSummary.jsx`, { resolve: { alias: { '@': src } } });
+  const html = renderToStaticMarkup(
+    createElement(module.PanelMarkingSummary, { report: panelReport(degradedSheet('A blank would decide.')) }),
+  );
+  assert.ok(html.includes(DEAD));
+  assert.ok(html.includes(NO_KEY));
+  assert.ok(html.includes('Re-run the assessment to retry the panel.'));
+  assert.ok(!html.includes('reused'));
 });

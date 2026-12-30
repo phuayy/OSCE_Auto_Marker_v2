@@ -25,6 +25,7 @@ from app.core.artifacts import ArtifactMetadata, artifact_metadata
 from app.core.config import Settings
 from app.core.json_utils import extract_json_object, write_json_file
 from app.core.process import CommandRunner
+from app.llm.credentials import with_default_key
 from app.llm.panel import MarkingMode, TieBreak
 from app.llm.routing import LLMTarget, RoutingConfig
 from app.pipeline.marking.fingerprint import SHEET_INPUTS_KEY
@@ -126,14 +127,9 @@ class ContentMarkerRunner:
         self.auth = auth
 
     def python_env(self, extra_env: Mapping[str, str] | None = None) -> dict[str, str]:
-        """The subprocess environment every scorer starts from: the
-        deployment's Python settings, the in-memory NVIDIA key when one was
-        loaded from the platform secrets file, and whatever the caller adds."""
-        env = self.settings.subprocess_env()
-        if self.auth.runtime.nvidia_api_key:
-            env["NVIDIA_API_KEY"] = self.auth.runtime.nvidia_api_key
-        env.update(extra_env or {})
-        return env
+        """The environment of a scorer that calls a model: the deployment's
+        Python settings, the caller's routing, and the keys that go with it."""
+        return self.settings.subprocess_env() | with_default_key(extra_env or {}, self.auth.runtime.nvidia_api_key)
 
     async def run(
         self,

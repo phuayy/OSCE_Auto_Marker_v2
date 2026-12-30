@@ -15,7 +15,8 @@ from app.core.config import Settings
 # This app is a same-origin SPA: every script, style, image, font and API/media
 # call it makes is served by itself (see CLAUDE.md "One API client" / "Serve
 # the built frontend"). No third-party origin belongs in any directive here
-# unless the frontend starts loading one.
+# unless a feature that is switched on loads one (Google Drive import, the GCS
+# storage backend: below).
 
 # index.html runs exactly one inline classic script before anything else: the
 # theme boot, which adds the dark class in the same parse step as the document
@@ -69,8 +70,27 @@ GOOGLE_DRIVE_CSP_SOURCES = {
         "https://accounts.google.com",
         "https://content.googleapis.com",
     ],
-    "connect-src": ["https://www.googleapis.com", "https://content.googleapis.com", "https://accounts.google.com"],
+    # oauth2.googleapis.com: google.accounts.oauth2.revoke, called when the app
+    # signs out (src/lib/googleAuth.js forgetDriveAccess).
+    "connect-src": [
+        "https://www.googleapis.com",
+        "https://content.googleapis.com",
+        "https://accounts.google.com",
+        "https://oauth2.googleapis.com",
+    ],
     "img-src": ["https://*.googleusercontent.com", "https://ssl.gstatic.com", "https://www.gstatic.com"],
+}
+
+
+# STORAGE_BACKEND=gcs: the browser sends an upload's bytes straight to the
+# bucket (a PUT to the resumable session URI the server minted) and plays the
+# video, and shows its poster, from V4 signed URLs. All three are on this host
+# (google-cloud-storage's default signing endpoint). Only added on that
+# backend; scripts, styles and frames stay same-origin.
+GCS_CSP_SOURCES = {
+    "connect-src": ["https://storage.googleapis.com"],
+    "media-src": ["https://storage.googleapis.com"],
+    "img-src": ["https://storage.googleapis.com"],
 }
 
 
@@ -94,9 +114,12 @@ def build_content_security_policy(settings: Settings) -> str:
     """
     if settings.content_security_policy_override:
         return settings.content_security_policy_override
+    policy = DEFAULT_CONTENT_SECURITY_POLICY
     if settings.google_drive_import_enabled:
-        return _with_sources(DEFAULT_CONTENT_SECURITY_POLICY, GOOGLE_DRIVE_CSP_SOURCES)
-    return DEFAULT_CONTENT_SECURITY_POLICY
+        policy = _with_sources(policy, GOOGLE_DRIVE_CSP_SOURCES)
+    if (settings.storage_backend or "").strip().lower() == "gcs":
+        policy = _with_sources(policy, GCS_CSP_SOURCES)
+    return policy
 
 
 def apply_security_headers(headers: object, settings: Settings) -> None:

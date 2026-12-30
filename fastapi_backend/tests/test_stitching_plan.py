@@ -33,7 +33,7 @@ def part(name: str = "A.mp4", *, container: str = "mp4", video: VideoTrack = VID
 
 def test_the_cap_and_copyable_containers() -> None:
     assert MAX_STITCH_PARTS == 20
-    assert COPY_JOIN_CONTAINERS == {"mp4", "mov", "matroska", "webm", "mpegts"}
+    assert COPY_JOIN_CONTAINERS == {"mp4", "mov", "matroska", "webm", "mpegts", "mpeg"}
 
 
 def test_identical_parts_copy() -> None:
@@ -116,6 +116,49 @@ def test_matching_parts_in_a_container_that_cannot_be_copied_reencode() -> None:
 
 def test_mpegts_parts_copy() -> None:
     assert plan_stitch([part("A.ts", container="mpegts"), part("B.ts", container="mpegts")]).method is StitchMethod.COPY
+
+
+def test_program_stream_parts_copy() -> None:
+    assert plan_stitch([part("A.mp4", container="mpeg"), part("B.mp4", container="mpeg")]).method is StitchMethod.COPY
+
+
+def test_matching_parts_with_sound_on_a_second_clock_are_rewrapped_whatever_the_container() -> None:
+    plain = [part("A.ts", container="mpegts"), part("B.ts", container="mpegts")]
+    assert not plan_stitch(plain).rewrap
+    plan = plan_stitch([plain[0], replace(plain[1], two_clocks=True)])
+    assert plan.method is StitchMethod.COPY and plan.rewrap
+
+
+def test_program_streams_with_frames_out_of_order_are_reencoded() -> None:
+    parts = [part("A.mpg", container="mpeg"), replace(part("B.mpg", container="mpeg"), reordered_frames=True)]
+    assert plan_stitch(parts).method is StitchMethod.REENCODE
+    mp4 = [replace(part(name), reordered_frames=True) for name in ("A.mp4", "B.mp4")]
+    assert plan_stitch(mp4).method is StitchMethod.COPY
+
+
+@pytest.mark.parametrize(
+    ("format_name", "sound_start", "file_length", "seconds"),
+    [
+        ("mpeg", 146.0, 106.0, 60.0),  # another clock: ffmpeg puts the sound back beside the picture
+        ("mpegts", 146.0, 106.0, 60.0),
+        ("mpeg", 101.5, 61.5, 61.5),  # a real offset, which ffmpeg keeps
+        ("mpegts", 101.5, 61.5, 61.5),
+        ("mov,mp4,m4a", 146.0, 106.0, 106.0),
+    ],
+)
+def test_a_parts_length_leaves_out_the_gap_between_two_clocks(
+    format_name: str, sound_start: float, file_length: float, seconds: float
+) -> None:
+    document = {"format": {"format_name": format_name, "duration": str(file_length)},
+                "streams": [{"codec_type": "video", "start_time": "100.0", "duration": "60.0"},
+                            {"codec_type": "audio", "start_time": str(sound_start), "duration": "59.9"}]}
+    assert part_facts_from_ffprobe(document, name="A", suffix=".mp4").duration_seconds == seconds
+
+
+def test_a_program_stream_whose_streams_state_no_length_uses_the_files() -> None:
+    document = {"format": {"format_name": "mpeg", "duration": "106.0"},
+                "streams": [{"codec_type": "video"}, {"codec_type": "audio", "start_time": "46.0"}]}
+    assert part_facts_from_ffprobe(document, name="A", suffix=".mpg").duration_seconds == 106.0
 
 
 def test_reasons_are_deduplicated() -> None:

@@ -223,6 +223,21 @@ def session_clips(session: dict[str, Any]) -> list[dict[str, Any]]:
     return clips if isinstance(clips, list) else []
 
 
+def is_superseded_clip(child: dict[str, Any], recording: dict[str, Any]) -> bool:
+    """Whether ``child`` assessed a clip its recording no longer has.
+
+    Splitting a recording again gives it new clips and keeps the sessions of the
+    old ones, so counting both would count a student twice. A child that names
+    no clip, and any child of a recording without a clip list, is not
+    superseded: no current split has replaced it. A re-cropped clip keeps its
+    id. ``AssessmentRepository._is_counted`` is the same rule in SQL.
+    """
+    clip_source = child.get("clipSource")
+    clip_id = clip_source.get("clipId") if isinstance(clip_source, dict) else None
+    current = {str(clip["id"]) for clip in session_clips(recording) if isinstance(clip, dict) and clip.get("id")}
+    return bool(clip_id and current) and str(clip_id) not in current
+
+
 def task_type_for_workflow(workflow: Any) -> TaskType:
     """The job that is the run of a session with this ``workflow``: segmentation
     for a long recording, the standard pipeline for everything else. The one
@@ -253,6 +268,7 @@ __all__ = [
     "ensure_source_video_kept",
     "existing_file",
     "find_clip",
+    "is_superseded_clip",
     "session_clips",
     "session_video_path",
     "source_video",

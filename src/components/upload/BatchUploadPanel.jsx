@@ -73,9 +73,10 @@ function BatchRow({ item, caseStudySize, locked, onRename, onRemove }) {
  * Several recordings under one case study. Everything stateful lives in
  * `batch` (lib/useBatchUpload.js), owned by the dashboard so a running batch
  * survives this panel unmounting; the workflow, segmentation and corpus
- * options are the dashboard's own controls and feed `batch` through its request.
+ * options are the dashboard's own controls and feed `batch` through its request;
+ * `children` are the ones shown between the list and the upload button.
  */
-export function BatchUploadPanel({ batch, caseStudy }) {
+export function BatchUploadPanel({ batch, caseStudy, children }) {
   const inputRef = useRef(null);
   const { limits, limitsError, items, rejected, running, error, summary } = batch;
 
@@ -156,6 +157,8 @@ export function BatchUploadPanel({ batch, caseStudy }) {
           <p className="text-sm text-slate-600" role="status">{summary.text}</p>
         </>
       ) : null}
+
+      {children}
 
       {error ? (
         <div role="alert" className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-sm text-rose-700">{error}</div>

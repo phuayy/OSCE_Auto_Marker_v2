@@ -4,6 +4,7 @@
 // upload form is unmounted.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { signInSignal } from '../auth.js';
 import { apiJson } from './apiFetch.js';
 import { ITEM_STATUS, planBatch, resetFailed, runBatch, summarizeBatch } from './batchUpload.js';
 import { submitUpload } from './uploadSubmission.js';
@@ -84,6 +85,8 @@ export function useBatchUpload({ enabled, caseStudy, buildRequest, tracker, tran
       const options = optionsRef.current;
       const controller = new AbortController();
       controllerRef.current = controller;
+      const uploadSignal = signInSignal();
+      uploadSignal.addEventListener('abort', () => controller.abort(), { once: true });
       setRunning(true);
       setError('');
       setRejected([]);
@@ -99,6 +102,7 @@ export function useBatchUpload({ enabled, caseStudy, buildRequest, tracker, tran
           transports: options.transports,
           batch: batchRef.current,
           signal: controller.signal,
+          uploadSignal,
           onChange: commit,
           onSessionCreated: (session) => options.onSessionCreated?.(session),
           onItemFinished: (item) => options.onItemFinished?.(item),

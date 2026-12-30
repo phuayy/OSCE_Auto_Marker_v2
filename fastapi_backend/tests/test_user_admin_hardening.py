@@ -283,8 +283,8 @@ def test_a_new_reset_request_voids_only_the_earlier_reset_link(tmp_path) -> None
 
     first, second = asyncio.run(request_twice())
     assert first != second
-    assert client.get(f"/api/auth/password-reset/{first}").json()["reason"] == "used"
-    assert client.get(f"/api/auth/password-reset/{second}").json()["valid"] is True
+    assert client.post("/api/auth/password-reset/describe", json={"token": first}).json()["reason"] == "used"
+    assert client.post("/api/auth/password-reset/describe", json={"token": second}).json()["valid"] is True
 
 
 def test_resending_an_invite_still_voids_the_previous_invite(tmp_path) -> None:
@@ -294,8 +294,8 @@ def test_resending_an_invite_still_voids_the_previous_invite(tmp_path) -> None:
     created = _invite(client, admin_token)
     first = mailer.last_token()
     assert client.post(f"/api/admin/users/{created.json()['user']['id']}/resend-invite", headers=_headers(admin_token)).status_code == 200
-    assert client.get(f"/api/auth/invitations/{first}").json()["valid"] is False
-    assert client.get(f"/api/auth/invitations/{mailer.last_token()}").json()["valid"] is True
+    assert client.post("/api/auth/invitations/describe", json={"token": first}).json()["valid"] is False
+    assert client.post("/api/auth/invitations/describe", json={"token": mailer.last_token()}).json()["valid"] is True
 
 
 def test_an_issued_reset_token_does_not_void_a_live_invite_at_the_repository(tmp_path) -> None:

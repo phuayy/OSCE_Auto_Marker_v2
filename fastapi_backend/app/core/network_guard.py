@@ -35,7 +35,11 @@ import httpx
 
 @dataclass(frozen=True)
 class AddressPolicy:
-    """Which non-public IP address classes a guard refuses to reach."""
+    """Which non-public IP address classes a guard refuses to reach.
+
+    ``block_private`` covers everything that is not globally routable, not only
+    RFC1918; a policy without it still refuses the classes named below it.
+    """
 
     block_private: bool = True
     block_loopback: bool = True
@@ -56,7 +60,9 @@ class AddressPolicy:
         except ValueError:
             return False
         return bool(
-            (self.block_private and parsed.is_private)
+            # Not ``is_private``: carrier-grade NAT (100.64.0.0/10) is neither
+            # private nor global. Site-local IPv6 is reported as global.
+            (self.block_private and (not parsed.is_global or getattr(parsed, "is_site_local", False)))
             or (self.block_loopback and parsed.is_loopback)
             or (self.block_link_local and parsed.is_link_local)
             or (self.block_multicast and parsed.is_multicast)

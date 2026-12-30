@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from app.api.dependencies import get_container
+from app.api.dependencies import get_auth_payload, get_container
 from app.services.container import AppContainer
 
 
@@ -11,7 +11,7 @@ router = APIRouter(tags=["events"])
 
 
 @router.get("/events")
-async def change_events(container: AppContainer = Depends(get_container)) -> StreamingResponse:
+async def change_events(request: Request, container: AppContainer = Depends(get_container)) -> StreamingResponse:
     """Global change stream that replaces the frontend's polling loops.
 
     Emits one event per committed write to a tracked table. On PostgreSQL these
@@ -19,10 +19,11 @@ async def change_events(container: AppContainer = Depends(get_container)) -> Str
     reaches the browser without the API ever polling for it.
 
     Authenticated like the per-session stream: ``EventSource`` cannot send an
-    Authorization header, so the URL carries a short-lived stream ticket.
+    Authorization header, so the URL carries a short-lived stream ticket. It
+    ends when the session that opened it does (``AuthService.guard_stream``).
     """
     return StreamingResponse(
-        container.changes.stream(),
+        container.auth.guard_stream(get_auth_payload(request) or {}, container.changes.stream()),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache, no-transform",

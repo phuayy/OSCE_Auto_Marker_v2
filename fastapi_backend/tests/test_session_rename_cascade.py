@@ -205,9 +205,10 @@ def test_clip_label_rename_renames_its_child_and_snapshot(tmp_path) -> None:
         try:
             await clips.rename_clip("p", "cb", "Zed")
             state = await _names(db)
-            assert state["sessions"]["kb"] == "Long - Zed 2"
-            assert state["assessments"]["kb"] == "Long - Zed 2"
-            assert state["students"]["kb"] == "Long - Zed 2"
+            # The " 2" told two "Student B" apart; nobody else is called Zed.
+            assert state["sessions"]["kb"] == "Long - Zed"
+            assert state["assessments"]["kb"] == "Long - Zed"
+            assert state["students"]["kb"] == "Long - Zed"
             assert state["sessions"]["ka"] == "Long - Student A"
         finally:
             await db.engine.dispose()
@@ -215,19 +216,22 @@ def test_clip_label_rename_renames_its_child_and_snapshot(tmp_path) -> None:
     asyncio.run(run())
 
 
-def test_clip_label_rename_conflict_keeps_label_and_child_name(tmp_path, caplog) -> None:
+def test_clip_label_rename_numbers_a_taken_name_rather_than_keep_the_old_label(tmp_path) -> None:
     async def run() -> None:
         clips, repo, db = await _clip_world(tmp_path)
         try:
             await repo.write({"id": "z", "name": "long - zed"})
             out = await clips.rename_clip("p", "ca", "Zed")
             assert out["clip"]["label"] == "Zed"
-            assert (await _names(db))["sessions"]["ka"] == "Long - Student A"
+            state = await _names(db)
+            assert state["sessions"]["ka"] == "Long - Zed 2"
+            assert state["assessments"]["ka"] == "Long - Zed 2"
+            assert state["students"]["ka"] == "Long - Zed 2"
+            assert state["sessions"]["z"] == "long - zed"
         finally:
             await db.engine.dispose()
 
     asyncio.run(run())
-    assert any("keeps its old name" in r.getMessage() for r in caplog.records)
 
 
 # --- route contract ------------------------------------------------------------------
@@ -260,7 +264,7 @@ def test_rename_route_contract(tmp_path) -> None:
 
     conflict = client.patch(f"/api/sessions/{second}/name", json={"name": "alpha  "}, headers=h)
     assert conflict.status_code == 409
-    assert conflict.json()["detail"] == 'A session named "alpha" already exists.'
+    assert conflict.json()["error"] == 'A session named "alpha" already exists.'
 
     missing = client.patch("/api/sessions/nope/name", json={"name": "Whatever"}, headers=h)
     assert missing.status_code == 404

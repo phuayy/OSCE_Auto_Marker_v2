@@ -67,10 +67,15 @@ const SEGMENTATION_SPAN = [PROCESSING_FLOOR, 0.95];
 
 // Joining several uploaded recordings runs as its own job before the
 // workflow's, so its own 0-100% sits between `queued` and the processing
-// floor: the bar never drops when the next job starts, and a finished join
-// (which stays in `steps`) is simply not a step this gauge credits.
+// floor: the bar never drops when the next job starts. A finished join (which
+// stays in `steps`) is not a step this gauge credits, but it holds the bar at
+// the floor while the next job is queued.
 const STITCH_SPAN = [QUEUED_FRACTION, PROCESSING_FLOOR];
 const STITCH_LABEL = 'Joining recordings';
+
+function stepStatus(steps, step) {
+  return String(steps?.[step]?.status || '').toLowerCase();
+}
 
 function placeInSpan([floor, ceiling], share) {
   return floor + (ceiling - floor) * share;
@@ -153,12 +158,13 @@ function stageFromSteps(steps) {
   return { label, fraction, stepPercent: null };
 }
 
-// The join's stage while its step is running, else null. Evidence only: a
-// running join that has reported nothing sits at the start of its span.
+// The join's stage until its step is completed, else null. Evidence only: a
+// join that has reported nothing, or is about to be retried, sits at the start
+// of its span.
 function stitchStage(steps) {
-  const state = steps?.[PipelineStep.STITCHING];
-  if (String(state?.status || '').toLowerCase() !== StepStatus.RUNNING) return null;
-  const percent = normalizePercent(state?.progress);
+  const status = stepStatus(steps, PipelineStep.STITCHING);
+  if (!status || status === StepStatus.COMPLETED) return null;
+  const percent = status === StepStatus.RUNNING ? normalizePercent(steps[PipelineStep.STITCHING].progress) : null;
   return {
     label: STITCH_LABEL,
     fraction: placeInSpan(STITCH_SPAN, (percent ?? 0) / 100),
@@ -175,13 +181,18 @@ export function describeProcessingStage(entry) {
     return { label: 'Assembling upload', fraction: ASSEMBLING_FRACTION, stepPercent: null };
   }
   if (status === SessionStatus.QUEUED) {
-    return { label: 'Queued for processing', fraction: QUEUED_FRACTION, stepPercent: null };
+    const joined = stepStatus(entry.steps, PipelineStep.STITCHING) === StepStatus.COMPLETED;
+    return { label: 'Queued for processing', fraction: joined ? PROCESSING_FLOOR : QUEUED_FRACTION, stepPercent: null };
   }
   if (status !== SessionStatus.PROCESSING) {
     return null;
   }
   const joining = stitchStage(entry?.steps);
   if (joining) return joining;
+  const hasSteps = Boolean(entry?.steps) && typeof entry.steps === 'object' && Object.keys(entry.steps).length > 0;
+  // A claimed job that has recorded no step yet may still turn out to be a join,
+  // whose span starts at `queued`.
+  const floor = hasSteps || entry?.currentStep ? PROCESSING_FLOOR : QUEUED_FRACTION;
   if (entry?.workflow === Workflow.LONG) {
     const segmentationStep = canonicalStepId(entry?.currentStep);
     const label = SEGMENTATION_STEPS.get(segmentationStep) || DEFAULT_SEGMENTATION_LABEL;
@@ -189,7 +200,7 @@ export function describeProcessingStage(entry) {
     const percent = SEGMENTATION_STEPS.has(segmentationStep) ? readStepPercent(entry) : null;
     return {
       label,
-      fraction: placeInSpan(SEGMENTATION_SPAN, (percent ?? 0) / 100),
+      fraction: percent === null ? floor : placeInSpan(SEGMENTATION_SPAN, percent / 100),
       stepPercent: percent === null ? null : Math.round(percent),
     };
   }
@@ -198,7 +209,7 @@ export function describeProcessingStage(entry) {
   // ever describe one of two branches that may be running at once. Legacy
   // rows and rows from before this projection existed carry no `steps` (or
   // an empty one) and fall through to the pair below unchanged.
-  if (entry?.steps && typeof entry.steps === 'object' && Object.keys(entry.steps).length > 0) {
+  if (hasSteps) {
     return stageFromSteps(entry.steps);
   }
   const currentStep = canonicalStepId(entry?.currentStep);
@@ -212,7 +223,7 @@ export function describeProcessingStage(entry) {
       stepPercent: stepPercent === null ? null : Math.round(stepPercent),
     };
   }
-  return { label: 'Processing', fraction: PROCESSING_FLOOR, stepPercent: null };
+  return { label: 'Processing', fraction: floor, stepPercent: null };
 }
 
 // Single line for the card and the clip run rows: the stage, plus its own

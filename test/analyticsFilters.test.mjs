@@ -309,3 +309,63 @@ test('a 23:30Z row is judged on its UTC instant in a UTC+8 browser, as the serve
     else process.env.TZ = previous;
   }
 });
+
+// A custom range names whole days of the examiner's own calendar: from local
+// midnight of the first to the last millisecond of the last. The start used to
+// be read as UTC midnight (`new Date('YYYY-MM-DD')`) while the end was local, so
+// outside UTC the window was neither the typed days nor UTC days.
+function inTimeZone(tz, body) {
+  const previous = process.env.TZ;
+  process.env.TZ = tz;
+  try {
+    body();
+  } finally {
+    if (previous === undefined) delete process.env.TZ;
+    else process.env.TZ = previous;
+  }
+}
+
+test('a custom range keeps the morning of its first local day, east of UTC', () => {
+  inTimeZone('Asia/Singapore', () => {
+    // 07:30 on 20 Nov in Singapore is 23:30Z on the 19th.
+    const morning = row({ sessionId: 'morning', rootSessionId: 'morning', createdAt: '2026-11-19T23:30:00Z' });
+    const evening = row({ sessionId: 'evening', rootSessionId: 'evening', createdAt: '2026-11-19T15:30:00Z' });
+    const filter = { ...emptyFilter(), preset: 'custom', dateFrom: '2026-11-20', dateTo: '2026-11-20' };
+    assert.equal(filterWindow(filter).from.toISOString(), '2026-11-19T16:00:00.000Z');
+    assert.deepEqual(applyFilter([morning, evening], filter).map((r) => r.sessionId), ['morning']);
+  });
+});
+
+test('a custom range leaves out the evening before its first local day, west of UTC', () => {
+  inTimeZone('America/New_York', () => {
+    // 20:00 on 19 Nov in New York is 01:00Z on the 20th.
+    const before = row({ sessionId: 'before', rootSessionId: 'before', createdAt: '2026-11-20T01:00:00Z' });
+    const during = row({ sessionId: 'during', rootSessionId: 'during', createdAt: '2026-11-20T06:00:00Z' });
+    const filter = { ...emptyFilter(), preset: 'custom', dateFrom: '2026-11-20', dateTo: '2026-11-20' };
+    const { from, to } = filterWindow(filter);
+    assert.equal(from.toISOString(), '2026-11-20T05:00:00.000Z');
+    assert.equal(to.toISOString(), '2026-11-21T04:59:59.999Z');
+    assert.deepEqual(applyFilter([before, during], filter).map((r) => r.sessionId), ['during']);
+  });
+});
+
+test('consecutive custom days leave no gap where clocks fall back at midnight', () => {
+  inTimeZone('America/Santiago', () => {
+    // Chile leaves summer time at 24:00 on 4 Apr 2026, so 23:00-23:59 happens
+    // twice; a day ending at 23:59:59.999 left its second pass out of both days.
+    const day = (date) => filterWindow({ ...emptyFilter(), preset: 'custom', dateFrom: date, dateTo: date });
+    assert.equal(day('2026-04-05').from.getTime() - day('2026-04-04').to.getTime(), 1);
+    // 00:00 on 6 Sep does not exist (spring forward); the day starts at 01:00.
+    assert.equal(day('2026-09-06').from.getTime() - day('2026-09-05').to.getTime(), 1);
+    const repeatedHour = row({ sessionId: 'late', rootSessionId: 'late', createdAt: '2026-04-05T03:30:00Z' });
+    assert.deepEqual(applyFilter([repeatedHour], { ...emptyFilter(), preset: 'custom', dateFrom: '2026-04-04', dateTo: '2026-04-04' }).map((r) => r.sessionId), ['late']);
+  });
+});
+
+test('a half-typed custom day is no bound at all', () => {
+  const kept = row({ sessionId: 'a', rootSessionId: 'a', createdAt: '2026-11-20T06:00:00Z' });
+  for (const typed of ['2026-11-2', 'garbage']) {
+    const filter = { ...emptyFilter(), preset: 'custom', dateFrom: typed, dateTo: typed };
+    assert.deepEqual(applyFilter([kept], filter).map((r) => r.sessionId), ['a']);
+  }
+});

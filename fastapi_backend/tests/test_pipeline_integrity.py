@@ -10,8 +10,11 @@ the executable statement of the contracts that replaced those behaviours.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 from app.core.config import Settings
 from app.database.orm import OrmDatabase
@@ -73,6 +76,9 @@ def test_a_retried_export_still_adopts_its_own_finished_clips(tmp_path) -> None:
 
 def test_a_clip_renamed_mid_export_keeps_its_name(tmp_path) -> None:
     service, sessions, _events, media, _jobs = build_clip_harness(tmp_path)
+    sessions.repository = SimpleNamespace(
+        locked_family=lambda _session_id: nullcontext(), rename_clip_children=AsyncMock(return_value=[]),
+    )
     asyncio.run(service.request_clip_export("sess-1", [200.0, 400.0], [], None))
 
     original_crop = media.crop_video_segment
@@ -228,7 +234,7 @@ class _RecordingPipeline:
     async def process_session_by_id(self, _session_id: str, *, allow_processing: bool = False) -> dict[str, Any]:
         return {"ok": True}
 
-    async def mark_session_failed(self, session_id: str, _error: Exception) -> None:
+    async def mark_session_failed(self, session_id: str, _error: Exception, **_only_if: Any) -> None:
         self.failed.append(session_id)
 
 

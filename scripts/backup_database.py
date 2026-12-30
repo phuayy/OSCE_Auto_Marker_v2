@@ -3,13 +3,15 @@
 SQLite uses the sqlite3 online backup API (``Connection.backup``), which is
 safe against a live WAL writer — a plain file copy is not (see
 docs/deployment-vm.md "Backup and data retention"). PostgreSQL shells out to
-``pg_dump`` / ``pg_restore``.
+``pg_dump``, ``pg_restore`` and ``psql``.
 
 Exit codes:
   0  success
   1  backup produced but failed integrity_check (SQLite only)
-  2  usage error (missing --confirm on restore, missing pg_dump/pg_restore binary,
-     or a SQLite backup that is empty, corrupt or not an app database)
+  2  usage error (missing --confirm on restore, --prune-days below 1, a missing
+     pg_dump/pg_restore/psql binary), or a restore that was refused or rolled
+     back (an unreadable or corrupt backup, or one that is not a migrated
+     database of this app): the database is unchanged
   5  SQLite restore refused because the API port is currently serving (use --force)
 """
 
@@ -22,6 +24,8 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -328,20 +332,52 @@ def restore_sqlite(backup_file: Path, *, force: bool) -> Path | None:
     finally:
         backup_conn.close()
 
-    # Stale WAL/SHM sidecars from the pre-restore database describe pages that
-    # no longer match the file we just overwrote; drop them now that both
-    # connections above are closed so nothing reopens them mid-restore.
-    for suffix in ("-wal", "-shm"):
-        sidecar = live_path.with_name(live_path.name + suffix)
-        if sidecar.exists():
-            sidecar.unlink()
-
+    # Leave -wal/-shm alone: with another connection open (--force) the restored
+    # pages are still in the -wal, and SQLite removes both on the last close.
     _assert_integrity_ok(live_path)
     _prune_safety_copies(live_path, safety_path)
     return safety_path
 
 
+# The dump only drops what it contains. Tables a later migration added would stay
+# behind, and their foreign keys and triggers would block dropping the older ones.
+_DROP_ALL_TABLES_SQL = """\
+DO $$
+DECLARE name text;
+BEGIN
+  FOR name IN SELECT tablename FROM pg_tables WHERE schemaname = current_schema() LOOP
+    EXECUTE format('DROP TABLE IF EXISTS %I CASCADE', name);
+  END LOOP;
+END $$;
+"""
+
+# The rule validate_sqlite_backup has, asked of the result inside the transaction:
+# a dump of an empty or foreign database would leave nothing where the tables were.
+# RESET, because the dump emptied search_path for its session.
+_CHECK_RESTORED_SQL = """\
+RESET search_path;
+DO $$
+BEGIN
+  IF to_regclass('alembic_version') IS NOT NULL THEN
+    PERFORM 1 FROM alembic_version;
+    IF FOUND THEN RETURN; END IF;
+  END IF;
+  RAISE EXCEPTION 'the backup has no alembic_version row, so it is not an OSCE Marker database';
+END $$;
+"""
+
+
 def restore_postgres(backup_file: Path) -> None:
+    """Make the live database what the dump holds, or leave it exactly as it was.
+
+    ``pg_restore`` first writes the whole dump out as SQL, so a truncated or
+    corrupt one is refused before the database is touched; ``psql`` then drops
+    the current tables, runs that SQL and checks the result in one transaction.
+    ``pg_restore --single-transaction`` alone cannot restore a dump from an
+    older schema: it stops on the first object a newer table depends on.
+    Grants are left out (``--no-privileges``): one to a role this server lacks
+    would undo the whole restore.
+    """
     if not backup_file.exists():
         raise BackupError(f"Backup file does not exist: {backup_file}")
 
@@ -351,6 +387,10 @@ def restore_postgres(backup_file: Path) -> None:
         raise MissingBinaryError(
             f"pg_restore binary not found ({pg_restore_bin!r}); set PG_RESTORE_BIN or add it to PATH."
         )
+    # The psql beside pg_restore is the one that understands its output.
+    psql_bin = shutil.which("psql", path=str(Path(resolved_bin).parent)) or shutil.which("psql")
+    if psql_bin is None:
+        raise MissingBinaryError(f"psql binary not found beside {resolved_bin} or on PATH.")
 
     normalized_url = OrmDatabase._normalize_url(settings.resolved_database_source)
     libpq_url, password = libpq_url_and_password(normalized_url)
@@ -361,11 +401,43 @@ def restore_postgres(backup_file: Path) -> None:
     else:
         env.pop("PGPASSWORD", None)
 
-    subprocess.run(
-        [resolved_bin, "--clean", "--if-exists", "--no-owner", f"--dbname={libpq_url}", str(backup_file)],
-        check=True,
-        env=env,
-    )
+    with tempfile.TemporaryDirectory(prefix="osce-restore-") as work_dir:
+        drop_script = Path(work_dir) / "drop.sql"
+        drop_script.write_text(_DROP_ALL_TABLES_SQL, encoding="utf-8")
+        restore_script = Path(work_dir) / "restore.sql"
+        check_script = Path(work_dir) / "check.sql"
+        check_script.write_text(_CHECK_RESTORED_SQL, encoding="utf-8")
+        read = subprocess.run(
+            [
+                resolved_bin,
+                "--clean",
+                "--if-exists",
+                "--no-owner",
+                "--no-privileges",
+                f"--file={restore_script}",
+                str(backup_file),
+            ],
+            env=env,
+        )
+        if read.returncode != 0:
+            raise BackupError(f"pg_restore could not read {backup_file} (exit {read.returncode}); nothing was restored.")
+        applied = subprocess.run(
+            [
+                psql_bin,
+                "--no-psqlrc",
+                "--quiet",
+                "--set=ON_ERROR_STOP=1",
+                "--single-transaction",
+                f"--dbname={libpq_url}",
+                f"--file={drop_script}",
+                f"--file={restore_script}",
+                f"--file={check_script}",
+            ],
+            env=env,
+            stdout=subprocess.DEVNULL,
+        )
+        if applied.returncode != 0:
+            raise BackupError(f"The restore failed and was rolled back (psql exit {applied.returncode}); nothing was restored.")
 
 
 class PortServingError(RuntimeError):
@@ -381,20 +453,28 @@ def do_restore(backup_file: Path, *, force: bool) -> Path | None:
     return None
 
 
-def prune(dest_dir: Path, days: int) -> list[Path]:
-    if not dest_dir.exists():
-        return []
-    import time
+def _prune_days(value: str) -> int:
+    days = int(value)
+    if days < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1 day, got {days}")
+    return days
 
+
+def prune(dest_dir: Path, days: int, *, keep: Path) -> list[str]:
+    """Delete backups older than ``days`` (never ``keep``); returns what could not be deleted."""
     cutoff = time.time() - days * 86400
-    removed: list[Path] = []
+    errors: list[str] = []
     for entry in sorted(dest_dir.glob(f"{FILENAME_PREFIX}*")):
-        if not entry.is_file():
-            continue
-        if entry.stat().st_mtime < cutoff:
+        try:
+            if entry == keep or not entry.is_file() or entry.stat().st_mtime >= cutoff:
+                continue
             entry.unlink()
-            removed.append(entry)
-    return removed
+        except OSError as exc:
+            errors.append(str(exc))
+            print(f"Could not prune: {exc}", file=sys.stderr)
+        else:
+            print(f"Pruned: {entry}", file=sys.stderr)
+    return errors
 
 
 def main() -> int:
@@ -409,9 +489,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--prune-days",
-        type=int,
+        type=_prune_days,
         default=None,
-        help="With --dest: delete backup files in dest older than this many days.",
+        help="With --dest: delete backup files in dest older than this many days (at least 1).",
     )
     args = parser.parse_args()
 
@@ -473,13 +553,15 @@ def main() -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    print(json.dumps(result))
-
     if args.prune_days is not None:
-        removed = prune(args.dest, args.prune_days)
-        for entry in removed:
-            print(f"Pruned: {entry}", file=sys.stderr)
+        if result["revision"]:
+            result["pruneErrors"] = prune(args.dest, args.prune_days, keep=Path(result["path"]))
+        else:
+            # An empty or wrong database, night after night, would age out every good backup.
+            result["pruneErrors"] = ["the database has no schema revision, so no older backup was deleted"]
+            print(f"Warning: {result['pruneErrors'][0]}", file=sys.stderr)
 
+    print(json.dumps(result))
     return 0
 
 

@@ -139,3 +139,30 @@ test('Escape cancels without the blur it triggers saving the draft', () => {
   const commit = dashboard.slice(dashboard.indexOf('function commitSessionRename'), dashboard.indexOf('function commitSessionRename') + 400);
   assert.match(commit, /cancelledRenameRef\.current === sessionEntry\.id/);
 });
+
+test('leaving the field without changing it sends nothing, even after a rename elsewhere', () => {
+  const focused = beginEdit(createRenameState(), 'a', 'Old');
+  assert.deepEqual(commitPlan(focused, 'a', 'Renamed elsewhere'), { action: 'none' });
+  const typedBack = editDraft(editDraft(focused, 'a', 'Olds'), 'a', 'Old ');
+  assert.deepEqual(commitPlan(typedBack, 'a', 'Renamed elsewhere'), { action: 'none' });
+  assert.equal(displayValue(cancelEdit(focused, 'a'), 'a', 'Renamed elsewhere'), 'Renamed elsewhere');
+});
+
+test('a real edit still wins over a rename made elsewhere meanwhile', () => {
+  const state = editDraft(beginEdit(createRenameState(), 'a', 'Old'), 'a', 'Mine');
+  assert.deepEqual(commitPlan(state, 'a', 'Renamed elsewhere'), { action: 'save', name: 'Mine' });
+});
+
+test('putting the original name back in a later edit is a rename', () => {
+  const left = cancelEdit(beginEdit(createRenameState(), 'a', 'Old'), 'a');
+  const again = editDraft(beginEdit(left, 'a', 'Renamed elsewhere'), 'a', 'Old');
+  assert.deepEqual(commitPlan(again, 'a', 'Renamed elsewhere'), { action: 'save', name: 'Old' });
+});
+
+test('text typed after a save landed is not compared with the name the finished edit began at', () => {
+  // Refocused while saving: the finished save clears the draft under the focused field.
+  let state = markSaving(editDraft(beginEdit(createRenameState(), 'a', 'Old'), 'a', 'New'), 'a');
+  state = resolveSaved(beginEdit(state, 'a', 'Old'), 'a');
+  state = editDraft(state, 'a', 'Old');
+  assert.deepEqual(commitPlan(state, 'a', 'New'), { action: 'save', name: 'Old' });
+});

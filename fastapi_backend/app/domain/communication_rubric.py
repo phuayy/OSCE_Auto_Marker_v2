@@ -30,8 +30,10 @@ MAX_LEVEL_POINTS = 100
 MIN_CRITERIA = 2
 MAX_CRITERIA = 60
 MAX_INDICATORS_PER_CRITERION = 30
-MAX_LABEL_CHARS = 300
-MAX_INDICATOR_CHARS = 500
+# The longest wording in the shipped rubric is 211 characters. Past these a
+# criterion was not split where its document splits it.
+MAX_LABEL_CHARS = 1000
+MAX_INDICATOR_CHARS = 1000
 MAX_TITLE_CHARS = 200
 MAX_SECTION_CHARS = 200
 MAX_NOTES_CHARS = 5000
@@ -97,11 +99,10 @@ def normalize_whitespace(value: Any) -> str:
 
 def canonicalize_section_name(raw_name: str) -> str:
     """Known section spellings map to one canonical name; others are
-    whitespace-normalised and capitalised; blank -> ``UNCATEGORIZED``."""
-    cleaned = normalize_whitespace(raw_name).lower()
-    if cleaned in CANONICAL_SECTION_NAMES:
-        return CANONICAL_SECTION_NAMES[cleaned]
-    return normalize_whitespace(raw_name).capitalize() or UNCATEGORIZED
+    whitespace-normalised and keep the author's spelling ("OSCE Skills"); blank
+    -> ``UNCATEGORIZED``."""
+    name = normalize_whitespace(raw_name)
+    return CANONICAL_SECTION_NAMES.get(name.lower(), name) or UNCATEGORIZED
 
 
 def score_bounds(criterion_count: int, scale: dict[str, int]) -> tuple[int, int]:
@@ -185,13 +186,21 @@ def build_rubric_payload(
     ``indicators``; ordered by id. Returns ``{schema, title, scoring_scale,
     max_score = len(criteria) * scale["All"], pass_threshold (given, else
     default_pass_threshold), criteria_count, sections: [{name, criteria_ids}]
-    (None section grouped as UNCATEGORIZED, first-appearance order), criteria,
+    (None section grouped as UNCATEGORIZED, first-appearance order; names that
+    differ only in case are one section, under the first spelling), criteria,
     notes}``. Must reproduce the previous parser output exactly for the
     default scale (the shipped PHR1012 rubric: 7 criteria, 21, 11).
     """
     scale = normalize_scoring_scale(scoring_scale)
     ordered = sorted(criteria, key=lambda item: int(item.get("id", 0)))
 
+    spellings = {UNCATEGORIZED.lower(): UNCATEGORIZED}
+    ordered = [
+        {**item, "section": spellings.setdefault(item["section"].lower(), item["section"])}
+        if item.get("section")
+        else item
+        for item in ordered
+    ]
     section_to_criteria: dict[str, list[int]] = {}
     for criterion in ordered:
         name = criterion.get("section") or UNCATEGORIZED
