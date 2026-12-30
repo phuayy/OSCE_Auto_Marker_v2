@@ -176,7 +176,10 @@ class VideoRecord(Base):
     session_id: Mapped[str] = mapped_column(String(36), nullable=False)
     original_name: Mapped[str] = mapped_column(String(512), nullable=False)
     safe_name: Mapped[str] = mapped_column(String(512), nullable=False)
-    size_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Over 2 GB for a joined or long recording; SQLite's INTEGER is 64-bit already.
+    size_bytes: Mapped[int | None] = mapped_column(
+        BigInteger().with_variant(Integer, "sqlite"), nullable=True
+    )
     mime_type: Mapped[str | None] = mapped_column(String(255), nullable=True)
     storage_provider: Mapped[str] = mapped_column(String(64), nullable=False, default="local")
     storage_key: Mapped[str | None] = mapped_column(Text, nullable=True)

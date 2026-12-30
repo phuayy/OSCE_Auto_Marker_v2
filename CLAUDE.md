@@ -136,7 +136,8 @@ OSCE-AI-FYP/
 │   │       ├── 0017_communication_rubric_versions.py # the communication rubric's version history (one active row)
 │   │       ├── 0018_sessions_name_key.py        # sessions.name_key + unique index; dedupes legacy names (oldest keeps)
 │   │       ├── 0019_fixed_width_job_timestamps.py # job timestamps rewritten as fixed-width text (data only)
-│   │       └── 0020_assessment_student_index.py # index behind assessment_sessions.student_id (a delete's foreign-key check)
+│   │       ├── 0020_assessment_student_index.py # index behind assessment_sessions.student_id (a delete's foreign-key check)
+│   │       └── 0021_video_size_bigint.py        # source_videos.size_bytes is BIGINT on PostgreSQL (a joined recording passes 2 GB)
 │   └── app/
 │       ├── main.py             # FastAPI app, middleware, startup/shutdown
 │       ├── core/
@@ -1534,6 +1535,11 @@ directories.
 "Queue owns session status" also governs failure: for an owned task, exhausted
 retries mark the session terminally failed. `export_clips` opts out because a
 failed export must not bury a session whose clip list is still perfectly good. It also decides what keeps a session in flight (see the orphan sweep below).
+
+**A value the database refuses is not retried.** `is_retryable_failure` counts
+SQLAlchemy's `DataError` (a number too large for its column) as permanent: the
+next attempt sends the same value, after repeating all the work before it. A
+3.7 GB join was made three times to fail on one 32-bit size column.
 
 **A failure is announced once, by the queue, when no retry follows.** A
 handler never writes `failed` or emits `session.failed` itself: it raises, and
