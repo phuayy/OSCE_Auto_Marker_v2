@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from sqlalchemy.exc import DataError
+
 
 class AppError(Exception):
     """A failure the application recognises and describes for the caller.
@@ -162,10 +164,12 @@ def is_retryable_failure(error: BaseException) -> bool:
     speech. Re-running it burns the job's remaining attempts and delays the
     error the user needs to see. A few 5xx conditions are permanent for the
     same reason even though the server is at fault (a model the host has no
-    memory to load), and say so through ``AppError.retryable``. Everything else
+    memory to load), and say so through ``AppError.retryable``. A value the
+    database refuses (``DataError``: a number too large for its column) is
+    refused again next time, after all the work before it is repeated. Everything else
     (subprocess crash, upstream 5xx, transient I/O) is treated as transient and
     retried.
     """
     if isinstance(error, AppError):
         return error.retryable
-    return True
+    return not isinstance(error, DataError)
