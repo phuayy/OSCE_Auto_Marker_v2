@@ -208,6 +208,7 @@ jobs:
             fastapi_backend/tests/test_job_run_lease.py \
             fastapi_backend/tests/test_repository_write_races.py \
             fastapi_backend/tests/test_deleted_session_student.py \
+            fastapi_backend/tests/test_large_video_size.py \
             fastapi_backend/tests/test_api_timestamps_are_utc.py \
             fastapi_backend/tests/test_superseded_clips.py \
             fastapi_backend/tests/test_backup_restore_safety.py \
