@@ -449,8 +449,10 @@ def test_postgres_bootstrap_matches_cli_and_tracking_is_enforced() -> None:
             "WHERE n.nspname = current_schema() AND c.relkind = 'r' "
             "AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum"
         ).all()
-        indexes = {table: _comparable_indexes(inspector, table) for table in inspector.get_table_names()}
-        foreign_keys = {table: inspector.get_foreign_keys(table) for table in inspector.get_table_names()}
+        # PostgreSQL lists tables in no fixed order, and the text below keeps it.
+        tables = sorted(inspector.get_table_names())
+        indexes = {table: _comparable_indexes(inspector, table) for table in tables}
+        foreign_keys = {table: inspector.get_foreign_keys(table) for table in tables}
         return repr((columns, indexes, foreign_keys)).replace(schema, "test_schema")
 
     async def scenario() -> None:
