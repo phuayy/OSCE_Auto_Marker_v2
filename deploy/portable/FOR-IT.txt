@@ -1,0 +1,97 @@
+OSCE AI Marker - what the PC needs, for whoever manages it
+=========================================================
+
+One visit from an administrator is enough. Unzip the bundle to C:\OSCE-Marker
+(short path, not Program Files, not OneDrive), then right-click
+Prepare-PC.cmd > Run as administrator. It does every item in part A below,
+skips anything already in place, and ends with a table of what it did.
+Safe to run again. Its log is prepare-pc.log in the same folder.
+
+Check-PC.cmd lists what is still missing without changing anything and
+without administrator rights, so a teacher can run it first and send you
+the result.
+
+After that, ordinary accounts start the app with Start.cmd. The app is a
+local web page (http://127.0.0.1:8787) served by a Python process that runs
+from the bundle folder. Nothing is installed into Program Files or the
+system PATH, and no Windows service is created unless you ask for one.
+
+
+A. Done by Prepare-PC.cmd (needs administrator rights)
+------------------------------------------------------
+1. Long file paths enabled
+   HKLM\SYSTEM\CurrentControlSet\Control\FileSystem  LongPathsEnabled = 1
+2. Microsoft Visual C++ 2015-2022 Redistributable (x64), needed by PyTorch.
+   Downloaded from https://aka.ms/vs/17/release/vc_redist.x64.exe
+3. NVIDIA graphics driver, 528.33 or newer (570 or newer recommended).
+   Checked always. Installed silently only if you pass the installer:
+     Prepare-PC.cmd -NvidiaDriverInstaller D:\path\to\nvidia-driver.exe
+   Without an NVIDIA card the app still works, but transcription runs on
+   the CPU and takes many times longer.
+4. BUILTIN\Users get Modify on the bundle folder (uploads, results and the
+   database are written there by whoever starts the app).
+5. "Downloaded from the internet" marks removed from the bundle's files, so
+   SmartScreen does not block the launchers, uv.exe, ffmpeg.exe or Python.
+6. The app itself installed: Install.cmd runs with no prompts. From an
+   offline bundle this needs no internet.
+7. Windows Firewall: inbound TCP 8787 (Domain and Private profiles), and
+   the bundled python.exe, allowed. Harmless on its own: the app listens on
+   this PC only until someone sets API_HOST=0.0.0.0 in app\.env to share it
+   with other PCs on the network.
+
+Optional, add the switch (or -Everything for all of them) from a command
+prompt in the bundle folder:
+  -StartAtBoot        Scheduled task "OSCE AI Marker", runs Start.cmd /server
+                      as SYSTEM one minute after Windows starts.
+  -KeepAwake          powercfg: no sleep or hibernate on AC power.
+  -DefenderExclusion  Microsoft Defender exclusion for the bundle folder
+                      (faster install and start; your policy may refuse it).
+  -ServerStack        PostgreSQL 17, WSL, Docker Desktop and cloudflared via
+                      winget. Only for the larger always-on server setup in
+                      docs/deployment-self-hosted-pc.md; the portable app
+                      does not use any of them.
+
+
+B. Network access the app uses (allow these through the school proxy/firewall)
+-------------------------------------------------------------------------------
+Always:
+  huggingface.co, *.huggingface.co, *.hf.co
+      speech models (about 3 GB), downloaded once into C:\OSCE-Marker\models
+      on the first start. Needs a HuggingFace token in app\.env.
+  integrate.api.nvidia.com
+      the default AI scoring model (NVIDIA API key in app\.env or Settings)
+
+Only if that provider is chosen in Settings > Scoring model:
+  api.openai.com, api.anthropic.com, api.deepseek.com,
+  generativelanguage.googleapis.com, openrouter.ai
+
+Only if "Import from Google Drive" is turned on:
+  accounts.google.com, apis.google.com, www.googleapis.com,
+  content.googleapis.com, oauth2.googleapis.com, docs.google.com,
+  drive.google.com, www.gstatic.com, ssl.gstatic.com,
+  *.googleusercontent.com
+
+Only if invitation emails are turned on: your SMTP server.
+
+Only to install from an online bundle (an offline bundle needs none):
+  pypi.org, files.pythonhosted.org, download.pytorch.org,
+  github.com, objects.githubusercontent.com
+
+
+C. Not needed
+-------------
+No Docker, Git, Node.js, system Python, database server or web server for
+the portable app. The web page, Python, every package and ffmpeg are inside
+the bundle folder.
+
+
+D. Hardware and disk
+--------------------
+- Windows 10 (1809+) or 11, 64-bit.
+- NVIDIA card with 6 GB or more recommended (4 GB works with
+  WHISPERX_COMPUTE_TYPE=int8 in app\.env).
+- 60 GB or more free on the bundle's drive: about 15 GB for the app and
+  models, and recordings are large. Joining five 3 GB videos into one
+  session needs about 45 GB free while it runs.
+- Videos larger than 2 GB each are refused until MAX_VIDEO_UPLOAD_MB is
+  raised in app\.env (for example MAX_VIDEO_UPLOAD_MB=4096).

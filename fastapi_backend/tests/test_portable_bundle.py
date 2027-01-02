@@ -54,6 +54,7 @@ def test_online_bundle_layout(inputs):
     bundle = inputs["out"]
     for rel in (
         "Install.cmd", "Start.cmd", "README.txt", "bundle.json",
+        "Prepare-PC.cmd", "Prepare-PC.ps1", "Check-PC.cmd", "FOR-IT.txt",
         "tools/uv/uv.exe", "tools/ffmpeg/bin/ffmpeg.exe", "tools/ffmpeg/bin/ffprobe.exe",
         "app/pyproject.toml", "app/uv.lock", "app/.python-version", "app/.env.example",
         "app/scripts/run_api.py", "app/dist/index.html",
@@ -119,3 +120,32 @@ def test_launchers_never_ignore_project_config():
     # index, package = false) and install the wrong torch.
     for name in build_portable.TEMPLATES:
         assert "UV_NO_CONFIG" not in (build_portable.TEMPLATE_DIR / name).read_text(encoding="utf-8")
+
+
+def test_admin_setup_script_is_plain_ascii():
+    # Windows PowerShell 5.1 reads a BOM-less script as the ANSI code page, so
+    # one non-ASCII character would corrupt a string or break the parse.
+    text = (build_portable.TEMPLATE_DIR / "Prepare-PC.ps1").read_bytes()
+    assert text.isascii()
+
+
+def test_admin_setup_drives_the_launchers_without_prompts():
+    # Prepare-PC.ps1 installs the app in the same administrator run and can
+    # register Start.cmd as a boot task: neither may wait for a key press.
+    template = build_portable.TEMPLATE_DIR
+    prepare = (template / "Prepare-PC.ps1").read_text(encoding="utf-8")
+    install = (template / "Install.cmd").read_text(encoding="utf-8")
+    start = (template / "Start.cmd").read_text(encoding="utf-8")
+    assert "@('/quiet')" in prepare and '"/quiet"' in install
+    assert "/server" in prepare and '"/server"' in start
+    for line in install.splitlines():
+        if line.strip() == "pause" or "notepad" in line:
+            assert "if not defined QUIET" in line, line
+    for line in start.splitlines():
+        if line.strip() == "pause" or "start http" in line:
+            assert "if not defined SERVER" in line, line
+
+
+def test_speech_models_are_shared_by_every_account():
+    start = (build_portable.TEMPLATE_DIR / "Start.cmd").read_text(encoding="utf-8")
+    assert 'if not defined HF_HOME set "HF_HOME=%BUNDLE%\\models"' in start

@@ -2,7 +2,10 @@
 rem OSCE AI Marker - one-click install. No administrator rights needed:
 rem Python and every package go into this folder, nothing into Program Files,
 rem the registry or the system PATH. Safe to run again (it repairs the install).
+rem Install.cmd /quiet skips Notepad and the pauses (Prepare-PC.ps1 uses it).
 setlocal
+set "QUIET="
+if /i "%~1"=="/quiet" set "QUIET=1"
 set "BUNDLE=%~dp0"
 set "BUNDLE=%BUNDLE:~0,-1%"
 set "UV=%BUNDLE%\tools\uv\uv.exe"
@@ -40,12 +43,12 @@ echo Installed. Next:
 echo   1. Notepad is opening app\.env - fill in WHISPERX_HF_TOKEN and NVIDIA_API_KEY, then save.
 echo   2. Double-click Start.cmd.
 echo   3. Sign in as admin / change-me and change the password on the Account page.
-start "" notepad "%BUNDLE%\app\.env"
-pause
+if not defined QUIET start "" notepad "%BUNDLE%\app\.env"
+if not defined QUIET pause
 exit /b 0
 
 :failed
 echo.
 echo Install failed. Scroll up for the error.
-pause
+if not defined QUIET pause
 exit /b 1

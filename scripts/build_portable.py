@@ -3,11 +3,15 @@
 Run this on a Windows x64 machine that has internet, uv, git and Node (your
 own development PC). It produces one folder (and optionally one zip) that is
 copied to a PC with none of those: the target only double-clicks
-``Install.cmd`` then ``Start.cmd``. Nothing on the target needs administrator
-rights, because nothing is installed outside the bundle folder:
+``Install.cmd`` then ``Start.cmd``. The app needs no administrator rights,
+because nothing is installed outside the bundle folder. What the *PC* may need
+(a GPU driver, the Visual C++ runtime, a firewall rule) is done in one
+administrator run of ``Prepare-PC.cmd``, listed in ``FOR-IT.txt``:
 
   OSCE-Marker/
     Install.cmd  Start.cmd  README.txt   from deploy/portable/
+    Prepare-PC.cmd/.ps1  Check-PC.cmd    the one-time administrator setup
+    FOR-IT.txt                           what the PC needs, for its administrator
     bundle.json                          what was packed, from which commit
     tools/uv/uv.exe                      the uv that built uv-cache/
     tools/ffmpeg/bin/ffmpeg.exe, ffprobe.exe
@@ -44,7 +48,7 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 TEMPLATE_DIR = ROOT_DIR / "deploy" / "portable"
-TEMPLATES = ("Install.cmd", "Start.cmd", "README.txt")
+TEMPLATES = ("Install.cmd", "Start.cmd", "README.txt", "Prepare-PC.cmd", "Prepare-PC.ps1", "Check-PC.cmd", "FOR-IT.txt")
 ENGINES_PLACEHOLDER = "__ENGINES__"
 
 # gyan.dev's "release essentials" build: a static ffmpeg + ffprobe for Windows
