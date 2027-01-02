@@ -37,6 +37,7 @@ from app.database.orm import OrmDatabase
 from app.domain.actors import PROVENANCE_KEY, provenance_of, provenance_user_id
 from app.domain.enums import Workflow
 from app.domain.session_filters import SessionListFilter
+from app.domain.run_estimates import StepHistory
 from app.domain.sessions import SESSION_PAYLOAD_SCHEMA_VERSION, SessionStatus, validate_session_payload
 
 logger = logging.getLogger(__name__)
@@ -192,8 +193,8 @@ def _compact_steps(value: Any) -> dict[str, Any] | None:
     Under ``PARALLEL_SCORING`` more than one step can be ``running`` at once
     (the content and communication branches), so the card needs every step's
     own reading — not just the single ``currentStep``/``stepProgress`` pair —
-    to gauge them independently. Metadata, error text and timestamps are
-    dropped: the cards have no use for them, and shipping them would turn a
+    to gauge them independently. Metadata, error text and every timestamp
+    but ``startedAt`` are dropped: the cards have no use for them, and shipping them would turn a
     lightweight list poll back into the megabyte-per-row read this projection
     exists to avoid.
 
@@ -211,6 +212,9 @@ def _compact_steps(value: Any) -> dict[str, Any] | None:
         compact[str(name)] = {
             "status": state.get("status"),
             "progress": _optional_float(state.get("progress")),
+            # When the step began: with its progress, what the card's
+            # finish estimate extrapolates from.
+            "startedAt": state.get("startedAt") or None,
         }
     return compact
 
@@ -752,6 +756,26 @@ class SessionRepository:
                 }
             )
         return projections
+
+    async def read_step_history(self, *, limit: int) -> list[StepHistory]:
+        """The ``pipeline.steps`` of the most recently finished sessions, with
+        each recording's length, for :func:`typical_step_durations`.
+
+        Path-extracted like the list projection, never the whole payload.
+        """
+        payload = SessionRecord.payload
+        statement = (
+            select(
+                payload["pipeline", "steps"].as_json().label("steps"),
+                payload["files", "video", "media", "durationSeconds"].as_float().label("duration"),
+            )
+            .where(SessionRecord.status.in_((SessionStatus.COMPLETED.value, SessionStatus.CROPPED.value)))
+            .order_by(SessionRecord.updated_at.desc(), SessionRecord.id.desc())
+            .limit(limit)
+        )
+        async with self.database.session() as db_session:
+            rows = (await db_session.execute(statement)).all()
+        return [StepHistory(steps=row.steps, duration_seconds=_optional_float(row.duration)) for row in rows]
 
     async def list_child_ids(self, parent_session_id: str) -> list[str]:
         """Ids of every session whose parent is ``parent_session_id`` (clip

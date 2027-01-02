@@ -41,7 +41,8 @@ OSCE-AI-FYP/
 │   ├── RubricVersionHistory.jsx # Rubric page card: every rubric version, view one, restore a retired one (admins)
 │   ├── dashboard/              # Presentational pieces of the dashboard list (entry chunk)
 │   │   ├── SessionCard.jsx         # One "Saved sessions" row; leading / media / body / trailing regions
-│   │   └── SessionCardActions.jsx  # Start / Re-run / Open / in-flight button for a row
+│   │   ├── SessionCardActions.jsx  # Start / Re-run / Open / in-flight button for a row
+│   │   └── RunEstimateSummary.jsx  # "N tasks in progress or queued · all done within 1 h" above the list
 │   ├── workspace/              # The opened-session view — its own chunk, loaded by the click that opens a session
 │   │   ├── SessionWorkspace.jsx        # Chunk root: results model, player/download handlers, the whole subtree
 │   │   ├── ManualTimelineEditor.jsx    # Manual crop timeline (separators, labels, Export clips)
@@ -100,6 +101,8 @@ OSCE-AI-FYP/
 │   │   ├── lookupTable.js      # lookupTable({...}): the null-prototype frozen table every key -> value table is built with (pure)
 │   │   ├── clipExportOutcome.js # What the editor does when an export/recrop job lands (pure)
 │   │   ├── processingStage.js  # Session card's stage gauge, from the projection's `steps` (pure)
+│   │   ├── runEstimate.js      # Time left per in-flight run + when all of them finish, in rough words (pure)
+│   │   ├── useRunEstimates.js  # Fetches /api/sessions/run-estimates after each index refresh; ticks the countdowns
 │   │   ├── navigation.js       # parseRoute / buildRoute (hash-based deep links); PUBLIC_VIEWS / ADMIN_VIEWS
 │   │   ├── authz.js            # canManageUsers / roleLabel — what an identity may open (pure)
 │   │   ├── provenance.js       # creatorName / describeCreator — who created a session, in words (pure)
@@ -172,6 +175,7 @@ OSCE-AI-FYP/
 │       │   ├── settings_scope.py  # USER_SCOPED_KEYS — which settings keys are per-account vs. deployment-wide
 │       │   ├── communication_rubric.py  # The communication-rubric-v1 document: scale, max, pass mark, validation of an edited rubric
 │       │   ├── clip_summaries.py  # Pure cohort-summary rows for a long recording's Analytics view
+│       │   ├── run_estimates.py   # Each step's usual length here, medians over recent finished runs (pure)
 │       │   ├── results_export.py  # Whole-exam CSV export: filter, rows, long/wide layouts (pure)
 │       │   └── mark_sheet.py      # Examiners' Excel mark sheet as data: tabs, student numbers, grades (pure)
 │       ├── mail/               # Outbound email: one contract, one backend per deployment
@@ -2351,6 +2355,24 @@ exactly that.
   which is what stops the card ever pairing one step's name with another step's
   percentage. A row with no `steps` (a session recorded before this) falls back
   to the scalar path unchanged.
+- **Each in-flight card says how long is left, and the list says when all of
+  it is done.** `GET /api/sessions/run-estimates` (any signed-in user, cached
+  on the `sessions` counter) answers each step's usual length on this
+  deployment (`typical_step_durations` in
+  [domain/run_estimates.py](fastapi_backend/app/domain/run_estimates.py):
+  medians of `runtimeSeconds` over the last finished runs, and per minute of
+  recording for the steps that scale with it), every session in flight (clip
+  runs included, oldest first) and `workerSlots` / `gpuSlots`. The list
+  projection's `steps` carry each step's `startedAt` for it.
+  [lib/runEstimate.js](src/lib/runEstimate.js) adds up the steps a run has
+  left (a running step blends its own pace with its usual length, by how far
+  it is; the two scoring branches count side by side), places every run on
+  the worker slots (running first, then the queue in order, so a queued
+  card's time includes its wait) and never finishes sooner than the GPU can
+  get through the transcription and detection left. With no history yet it
+  extrapolates the gauge from the run's elapsed time, else says nothing. The
+  words are rough on purpose (`formatEstimate`): "about 45 s", "within
+  7 min", then half hours ("within 1 h 30 min").
 - Live state is **pushed, not polled**. The backend announces a write on the
   change feed (`/api/events`, `useChangeStream`) and the app refetches the
   session index, which drives both the cards and the per-clip run rows inside a

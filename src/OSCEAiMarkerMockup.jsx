@@ -101,6 +101,8 @@ import {
   seedTimelineFromClips,
 } from '@/lib/timelineSeed';
 import { SessionCard } from '@/dashboard/SessionCard.jsx';
+import { RunEstimateSummary } from '@/dashboard/RunEstimateSummary.jsx';
+import { useRunEstimates } from '@/lib/useRunEstimates';
 import { SessionCardMedia } from '@/components/video/SessionCardMedia.jsx';
 import { SessionCardActions } from '@/dashboard/SessionCardActions.jsx';
 import { workspaceBelongsToUpload } from '@/lib/uploadCompletion';
@@ -918,6 +920,10 @@ export default function OSCEAiMarkerMockup({
       sessionIndex.some((entry) => IN_FLIGHT_STATUSES.has(String(entry?.status)) || hasPendingMedia(entry)),
     [sessionIndex, sessionFilter],
   );
+
+  // Finish estimates for the cards and the total above the list; refetched
+  // after every index refresh (see lib/useRunEstimates.js).
+  const runEstimates = useRunEstimates(sessionIndex, !showWorkspace);
 
   useEffect(() => {
     if (!hasInFlightSessions) {
@@ -2542,6 +2548,8 @@ export default function OSCEAiMarkerMockup({
                     }}
                   />
 
+                  <RunEstimateSummary total={runEstimates.total} now={runEstimates.now} />
+
                   {/* First load only: rows in outline until the index answers.
                       A later refresh keeps the rows it has and dims the list
                       (below); the coalesced background refreshes are silent
@@ -2597,6 +2605,8 @@ export default function OSCEAiMarkerMockup({
                         // answers; once the upload is committed it stands
                         // down and the server-derived stage takes over.
                         stage={uploadTracker.describe(sessionEntry.id) || describeProcessingStage(sessionEntry)}
+                        estimate={uploadTracker.isActive(sessionEntry.id) ? null : runEstimates.estimateFor(sessionEntry)}
+                        now={runEstimates.now}
                         uploadError={uploadTracker.tracks[sessionEntry.id]?.error}
                         nameValue={displayValue(renameState, sessionEntry.id, sessionEntry.name)}
                         nameSaving={isSaving(renameState, sessionEntry.id)}

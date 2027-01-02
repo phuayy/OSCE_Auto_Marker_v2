@@ -7,6 +7,7 @@ import { SessionStatusBadge } from '@/components/SessionStatusBadge.jsx';
 import { SessionStatus } from '@/lib/enums';
 import { formatRuntime } from '@/lib/format';
 import { formatProcessingStageLabel } from '@/lib/processingStage';
+import { formatEstimate, formatFinishClock } from '@/lib/runEstimate';
 import { creatorName } from '@/lib/provenance';
 import { errorNeedsToggle } from '@/lib/sessionCardLayout';
 import { SESSION_NAME_MAX_LENGTH } from '@/lib/sessionName';
@@ -27,6 +28,8 @@ export function SessionCard({
   entry,
   uploading,
   stage,
+  estimate = null,
+  now,
   uploadError,
   nameValue,
   nameSaving,
@@ -144,6 +147,14 @@ export function SessionCard({
                 className="mt-1 h-1.5"
                 label={`${formatProcessingStageLabel(stage)} progress`}
               />
+              {!failed && estimate ? (
+                // How long the run has left, as rough as the estimate is
+                // (lib/runEstimate.js): seconds, minutes, then half hours.
+                <div className="mt-1 text-[11px] text-slate-500">
+                  Time left: {formatEstimate(estimate.seconds)}
+                  {estimate.seconds >= 60 ? ` · done around ${formatFinishClock(estimate.seconds, now)}` : ''}
+                </div>
+              ) : null}
               {failed && uploadError ? (
                 <div className="mt-1 text-[11px] text-rose-600">{uploadError}</div>
               ) : null}

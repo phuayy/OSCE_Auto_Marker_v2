@@ -60,6 +60,13 @@ async def list_sessions(
         raise HTTPException(status_code=422, detail=str(error)) from error
 
 
+@router.get("/run-estimates")
+async def run_estimates(container: AppContainer = Depends(get_container)) -> dict[str, object]:
+    """Usual step lengths, the runs in flight and the slots they share: what
+    the dashboard's finish estimates are computed from (any signed-in user)."""
+    return await container.sessions.run_estimates()
+
+
 @router.post("/bulk")
 async def bulk_sessions(
     payload: BulkSessionsRequest,

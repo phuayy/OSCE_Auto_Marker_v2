@@ -20,14 +20,18 @@ from app.core.versioned_cache import VersionedCache
 from app.core.session_cursor import decode_cursor, encode_cursor
 from app.domain.actors import PROVENANCE_KEY, provenance_of
 from app.domain.constants import SESSION_NAME_ADJECTIVES, SESSION_NAME_NOUNS
+from app.domain.run_estimates import HISTORY_LIMIT, typical_step_durations
 from app.domain.session_filters import SessionListFilter
-from app.domain.sessions import validate_session_payload
+from app.domain.sessions import IN_FLIGHT_STATUSES, validate_session_payload
 from app.repositories.session_repository import RenameResult, SessionEntry, SessionRepository
 from app.services.change_feed_service import ChangeFeedService
 
 logger = logging.getLogger(__name__)
 
 SESSION_INDEX_CACHE_KEY = "session_index"
+RUN_ESTIMATES_CACHE_KEY = "run_estimates"
+# More runs than an exam day queues; past it the total is a lower bound.
+RUN_ESTIMATE_IN_FLIGHT_LIMIT = 500
 
 # A mutation applied to a freshly-read session document. Return ``False`` to
 # say "nothing to write" (the document is returned as read); anything else
@@ -212,6 +216,37 @@ class SessionService:
         # key with a filtered one.
         key = repr((limit, after, parent_session_id, roots_only, filters))
         return await self.cache.get_or_build(f"{SESSION_INDEX_CACHE_KEY}:{key}", token, build, tables=("sessions",))
+
+    async def run_estimates(self) -> dict[str, Any]:
+        """What the dashboard needs to say when the work in flight will finish.
+
+        ``typical``: each step's usual length here (:func:`typical_step_durations`).
+        ``inFlight``: every session in flight, clip children included (the
+        dashboard's own list shows recordings only, and a batch of clip runs is
+        most of an exam day's queue), oldest first, the order the queue takes
+        them. ``workerSlots`` / ``gpuSlots``: how many runs may overlap, and
+        how many of them may transcribe at once. Cached on the ``sessions``
+        counter like the list pages.
+        """
+
+        async def build() -> dict[str, Any]:
+            history = await self.repository.read_step_history(limit=HISTORY_LIMIT)
+            in_flight = await self.repository.read_index_projection(
+                limit=RUN_ESTIMATE_IN_FLIGHT_LIMIT,
+                filters=SessionListFilter.parse(statuses=sorted(IN_FLIGHT_STATUSES)),
+            )
+            in_flight.reverse()
+            return {
+                "typical": typical_step_durations(history),
+                "inFlight": in_flight,
+                "workerSlots": max(1, int(self.settings.job_worker_concurrency or 1)),
+                "gpuSlots": max(0, int(self.settings.gpu_slots or 0)),
+            }
+
+        if self.cache is None or self.changes is None:
+            return await build()
+        token = await self.changes.token(("sessions",))
+        return await self.cache.get_or_build(RUN_ESTIMATES_CACHE_KEY, token, build, tables=("sessions",))
 
     async def list_sessions(self) -> list[dict[str, Any]]:
         """The session-list projection, served from cache while nothing changed.
