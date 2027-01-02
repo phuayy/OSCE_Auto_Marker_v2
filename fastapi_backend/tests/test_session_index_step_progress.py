@@ -113,13 +113,14 @@ def test_steps_is_projected_as_a_compact_status_and_progress_map(tmp_path: Path)
 
     # Both branches' own status/progress travel, independently of currentStep.
     assert row["steps"] == {
-        "audio_extraction": {"status": "completed", "progress": None},
-        "communication_scoring": {"status": "running", "progress": None},
-        "content_scoring": {"status": "running", "progress": 40.0},
+        "audio_extraction": {"status": "completed", "progress": None, "startedAt": "2026-01-01T00:00:00Z"},
+        "communication_scoring": {"status": "running", "progress": None, "startedAt": None},
+        "content_scoring": {"status": "running", "progress": 40.0, "startedAt": None},
     }
-    # Metadata/timestamps are dropped — the cards have no use for them and
-    # shipping them would defeat the point of a lightweight list projection.
-    assert "startedAt" not in row["steps"]["audio_extraction"]
+    # Metadata and every other timestamp are dropped — shipping them would
+    # defeat the point of a lightweight list projection. `startedAt` stays:
+    # the card's finish estimate extrapolates from it.
+    assert "endedAt" not in row["steps"]["audio_extraction"]
     assert "runtimeSeconds" not in row["steps"]["audio_extraction"]
 
 
